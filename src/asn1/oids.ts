@@ -1,0 +1,95 @@
+export const OID = {
+    // Digest algorithms
+    SHA1: '1.3.14.3.2.26',
+    SHA256: '2.16.840.1.101.3.4.2.1',
+    SHA384: '2.16.840.1.101.3.4.2.2',
+    SHA512: '2.16.840.1.101.3.4.2.3',
+
+    // Public key & signature algorithms
+    RSA_ENCRYPTION: '1.2.840.113549.1.1.1',
+    SHA1_WITH_RSA: '1.2.840.113549.1.1.5',
+    SHA256_WITH_RSA: '1.2.840.113549.1.1.11',
+    SHA384_WITH_RSA: '1.2.840.113549.1.1.12',
+    SHA512_WITH_RSA: '1.2.840.113549.1.1.13',
+    RSASSA_PSS: '1.2.840.113549.1.1.10',
+    MGF1: '1.2.840.113549.1.1.8',
+    EC_PUBLIC_KEY: '1.2.840.10045.2.1',
+    ECDSA_WITH_SHA256: '1.2.840.10045.4.3.2',
+    ECDSA_WITH_SHA384: '1.2.840.10045.4.3.3',
+    ECDSA_WITH_SHA512: '1.2.840.10045.4.3.4',
+
+    // CMS ContentTypes
+    DATA: '1.2.840.113549.1.7.1',
+    SIGNED_DATA: '1.2.840.113549.1.7.2',
+    TST_INFO: '1.2.840.113549.1.9.16.1.4',
+
+    // CMS / CAdES Attributes
+    CONTENT_TYPE: '1.2.840.113549.1.9.3',
+    MESSAGE_DIGEST: '1.2.840.113549.1.9.4',
+    SIGNING_TIME: '1.2.840.113549.1.9.5',
+    SIGNING_CERTIFICATE: '1.2.840.113549.1.9.16.2.12',
+    SIGNING_CERTIFICATE_V2: '1.2.840.113549.1.9.16.2.47',
+    SIGNATURE_TIMESTAMP_TOKEN: '1.2.840.113549.1.9.16.2.14',
+
+    // X.509 Extensions
+    SUBJECT_KEY_IDENTIFIER: '2.5.29.14',
+    KEY_USAGE: '2.5.29.15',
+    BASIC_CONSTRAINTS: '2.5.29.19',
+    CRL_DISTRIBUTION_POINTS: '2.5.29.31',
+    AUTHORITY_KEY_IDENTIFIER: '2.5.29.35',
+    EXTENDED_KEY_USAGE: '2.5.29.37',
+    AUTHORITY_INFO_ACCESS: '1.3.6.1.5.5.7.1.1',
+    AD_OCSP: '1.3.6.1.5.5.7.48.1',
+    AD_CA_ISSUERS: '1.3.6.1.5.5.7.48.2',
+
+    // Extended Key Usage purposes
+    EKU_TIME_STAMPING: '1.3.6.1.5.5.7.3.8',
+    EKU_OCSP_SIGNING: '1.3.6.1.5.5.7.3.9',
+
+    // OCSP
+    OCSP_BASIC: '1.3.6.1.5.5.7.48.1.1',
+    OCSP_NONCE: '1.3.6.1.5.5.7.48.1.2',
+} as const;
+
+export type HashAlgorithmName = 'sha256' | 'sha384' | 'sha512';
+
+export function hashNameToOid(hash: HashAlgorithmName | 'sha1'): string {
+    switch (hash) {
+        case 'sha1':
+            return OID.SHA1;
+        case 'sha256':
+            return OID.SHA256;
+        case 'sha384':
+            return OID.SHA384;
+        case 'sha512':
+            return OID.SHA512;
+    }
+}
+
+export function oidToHashName(oid: string): HashAlgorithmName | 'sha1' | undefined {
+    switch (oid) {
+        case OID.SHA1:
+            return 'sha1';
+        case OID.SHA256:
+            return 'sha256';
+        case OID.SHA384:
+            return 'sha384';
+        case OID.SHA512:
+            return 'sha512';
+        default:
+            return undefined;
+    }
+}
+
+export function hashByteLength(hash: HashAlgorithmName | 'sha1'): number {
+    switch (hash) {
+        case 'sha1':
+            return 20;
+        case 'sha256':
+            return 32;
+        case 'sha384':
+            return 48;
+        case 'sha512':
+            return 64;
+    }
+}

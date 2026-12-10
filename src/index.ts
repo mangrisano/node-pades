@@ -1,0 +1,43 @@
+// Public PAdES API
+export { signPdf, addLtv, addDocTimestamp } from './pades/sign.js';
+export { verifyPdf } from './pades/verify.js';
+
+// Built-in RFC 3161 TSA & OCSP/CRL Revocation clients
+export { HttpTsaClient, buildTimeStampReq, parseTimeStampResp } from './tsp/client.js';
+export {
+    HttpRevocationProvider,
+    buildOcspRequest,
+    isOcspResponseSuccessful,
+} from './revocation/client.js';
+export {
+    verifyCrlForCertificate,
+    verifyOcspForCertificate,
+    type RevocationCheckResult,
+    type RevocationStatus,
+} from './revocation/verify.js';
+
+// Certificate & CMS utilities
+export { parseCertificate, pemToDer, type ParsedCertificate } from './asn1/x509.js';
+export { parseCmsSignedData, verifyTimestampToken, type ParsedCmsSignedData, type ParsedTstInfo } from './cms/parser.js';
+
+// Types
+export type {
+    AddDocTimestampOptions,
+    AddLtvOptions,
+    HashAlgorithmName,
+    HttpTsaOptions,
+    PadesLevel,
+    RevocationProvider,
+    SignatureAlgorithm,
+    SignatureVerificationDetail,
+    Signer,
+    SignInput,
+    SignPdfOptions,
+    TimestampVerificationDetail,
+    TsaClient,
+    ValidationDataBundle,
+    VerificationResult,
+    VerifyPdfOptions,
+    VisibleSignatureImage,
+    VisibleSignatureOptions,
+} from './pades/types.js';

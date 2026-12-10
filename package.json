@@ -1,0 +1,67 @@
+{
+    "name": "node-pades",
+    "version": "0.1.0",
+    "description": "Zero-dependency Node.js TypeScript library for PAdES (B-B, B-T, B-LT, B-LTA) PDF digital signatures with custom async signers, visible signatures, incremental multi-signing, and verification.",
+    "type": "module",
+    "main": "./dist/index.cjs",
+    "module": "./dist/index.js",
+    "types": "./dist/index.d.ts",
+    "exports": {
+        ".": {
+            "import": {
+                "types": "./dist/index.d.ts",
+                "default": "./dist/index.js"
+            },
+            "require": {
+                "types": "./dist/index.d.cts",
+                "default": "./dist/index.cjs"
+            }
+        }
+    },
+    "files": [
+        "dist",
+        "README.md"
+    ],
+    "engines": {
+        "node": ">=20.0.0"
+    },
+    "scripts": {
+        "build": "tsup",
+        "typecheck": "tsc --noEmit",
+        "test": "vitest run",
+        "test:watch": "vitest",
+        "demo": "npm run build && node examples/generate-demo.mjs",
+        "demo:ui": "npm run build && node examples/visual-signer.mjs"
+    },
+    "keywords": [
+        "pades",
+        "pdf",
+        "signature",
+        "cades",
+        "etsi",
+        "eidas",
+        "rfc3161",
+        "timestamp",
+        "dss",
+        "ltv",
+        "lta",
+        "hsm",
+        "remote-signing"
+    ],
+    "license": "MIT",
+    "repository": {
+        "type": "git",
+        "url": "https://github.com/mangrisano/node-pades.git"
+    },
+    "homepage": "https://github.com/mangrisano/node-pades#readme",
+    "bugs": {
+        "url": "https://github.com/mangrisano/node-pades/issues"
+    },
+    "devDependencies": {
+        "@types/node": "^22.0.0",
+        "pdf-lib": "^1.17.1",
+        "tsup": "^8.4.0",
+        "typescript": "^5.8.0",
+        "vitest": "^3.1.0"
+    }
+}
