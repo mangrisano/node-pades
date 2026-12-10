@@ -20,7 +20,8 @@
     },
     "files": [
         "dist",
-        "README.md"
+        "README.md",
+        "LICENSE"
     ],
     "engines": {
         "node": ">=20.0.0"
@@ -30,6 +31,7 @@
         "typecheck": "tsc --noEmit",
         "test": "vitest run",
         "test:watch": "vitest",
+        "prepublishOnly": "npm run typecheck && npm test && npm run build",
         "demo": "npm run build && node examples/generate-demo.mjs",
         "demo:ui": "npm run build && node examples/visual-signer.mjs"
     },
@@ -48,6 +50,7 @@
         "hsm",
         "remote-signing"
     ],
+    "author": "Michele Angrisano <michele.angrisano@gmail.com>",
     "license": "MIT",
     "repository": {
         "type": "git",
