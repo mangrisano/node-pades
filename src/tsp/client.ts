@@ -12,7 +12,11 @@ import {
 } from '../asn1/der.js';
 import { hashNameToOid, type HashAlgorithmName } from '../asn1/oids.js';
 import { verifyTimestampToken } from '../cms/parser.js';
+import { PadesError } from '../errors.js';
+import { fetchBytesWithPolicy } from '../http/client.js';
 import type { HttpTsaOptions, TsaClient } from '../pades/types.js';
+
+const DEFAULT_MAX_TSA_RESPONSE_BYTES = 1024 * 1024; // 1 MiB
 
 /**
  * Builds an RFC 3161 TimeStampReq DER structure.
@@ -62,7 +66,7 @@ export function parseTimeStampResp(respDer: Buffer): Buffer {
 }
 
 /**
- * Built-in HTTP RFC 3161 Time-Stamping Authority client using Node.js global fetch.
+ * Built-in HTTP RFC 3161 Time-Stamping Authority client with injectable fetch transport.
  */
 export class HttpTsaClient implements TsaClient {
     private readonly options: HttpTsaOptions;
@@ -97,36 +101,38 @@ export class HttpTsaClient implements TsaClient {
             headers['Authorization'] = `Basic ${creds}`;
         }
 
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), this.options.timeoutMs ?? 15000);
-        try {
-            const response = await fetch(this.options.url, {
-                method: 'POST',
-                headers,
-                body: new Uint8Array(reqDer),
-                signal: controller.signal,
+        const res = await fetchBytesWithPolicy(this.options.url, {
+            method: 'POST',
+            headers,
+            body: new Uint8Array(reqDer),
+            timeoutMs: this.options.timeoutMs ?? 15000,
+            maxResponseBytes: this.options.maxResponseBytes ?? DEFAULT_MAX_TSA_RESPONSE_BYTES,
+            fetchFn: this.options.fetchFn,
+        });
+
+        if (!res.ok || !res.body) {
+            throw new PadesError(`TSA HTTP error ${res.status} ${res.statusText}`, {
+                code: 'TSA_HTTP_ERROR',
+                retryable: res.status >= 500 || res.status === 429,
             });
-
-            if (!response.ok) {
-                throw new Error(`TSA HTTP error ${response.status} ${response.statusText}`);
-            }
-
-            const respBuf = Buffer.from(await response.arrayBuffer());
-            const tokenDer = parseTimeStampResp(respBuf);
-
-            // RFC 3161 §2.4.2: verify returned messageImprint, nonce, and TSA signature
-            const check = verifyTimestampToken(tokenDer, digest, {
-                expectedNonce,
-                isPreHashed: true,
-            });
-            if (!check.valid) {
-                throw new Error(`Invalid RFC 3161 TimeStampToken from TSA: ${check.error}`);
-            }
-
-            return tokenDer;
-        } finally {
-            clearTimeout(timeout);
         }
+
+        const tokenDer = parseTimeStampResp(res.body);
+
+        // RFC 3161 §2.4.2: verify returned messageImprint, hashAlgorithm, policy, nonce, and TSA signature
+        const check = verifyTimestampToken(tokenDer, digest, {
+            expectedNonce,
+            isPreHashed: true,
+            expectedHashAlgorithm: hashAlgorithm,
+            expectedPolicyOid: this.options.policyOid,
+        });
+        if (!check.valid) {
+            throw new PadesError(`Invalid RFC 3161 TimeStampToken from TSA: ${check.error}`, {
+                code: 'INVALID_TIMESTAMP',
+            });
+        }
+
+        return tokenDer;
     }
 }
 

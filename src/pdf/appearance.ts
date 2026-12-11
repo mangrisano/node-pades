@@ -1,7 +1,9 @@
 import { deflateSync, inflateSync } from 'node:zlib';
 import type { VisibleSignatureImage, VisibleSignatureOptions } from '../pades/types.js';
-import { applyPngUnfilter, encodePdfLiteralString } from './parser.js';
+import { applyPngUnfilter, encodeWinAnsiPdfLiteralString } from './encoding.js';
 import { buildEmbeddedTtfObjects } from './ttf.js';
+
+const MAX_PNG_INFLATE_BYTES = 50 * 1024 * 1024; // 50 MiB zip-bomb protection
 
 export interface PdfIndirectObject {
     objNum: number;
@@ -42,6 +44,7 @@ export function buildVisibleSignatureAppearance(
     allocateObjNum: () => number,
     defaultTextLines: string[],
     pdfA = false,
+    pageRotate = 0,
 ): AppearanceBuildResult {
     const [, , width, height] = options.rect;
     const objects: PdfIndirectObject[] = [];
@@ -127,7 +130,7 @@ export function buildVisibleSignatureAppearance(
         ops.push(`${textLeftPadding.toFixed(2)} ${startY.toFixed(2)} Td`);
         ops.push(`${lineHeight.toFixed(2)} TL`);
         for (let i = 0; i < lines.length; i++) {
-            const escaped = encodePdfLiteralString(lines[i]!);
+            const escaped = encodeWinAnsiPdfLiteralString(lines[i]!);
             if (i === 0) {
                 ops.push(`${escaped} Tj`);
             } else {
@@ -145,9 +148,20 @@ export function buildVisibleSignatureAppearance(
     if (imageObjNum !== undefined) {
         resourceParts.push(`/XObject << /Im1 ${imageObjNum} 0 R >>`);
     }
+    // Counter-rotate Form XObject /Matrix when placed on a rotated page (/Rotate 90/180/270)
+    let matrixPart = '';
+    if (pageRotate === 90) {
+        matrixPart = `/Matrix [0 1 -1 0 ${height} 0] `;
+    } else if (pageRotate === 180) {
+        matrixPart = `/Matrix [-1 0 0 -1 ${width} ${height}] `;
+    } else if (pageRotate === 270) {
+        matrixPart = `/Matrix [0 -1 1 0 0 ${width}] `;
+    }
+
     const formDict =
         `<< /Type /XObject /Subtype /Form /FormType 1 ` +
         `/BBox [0 0 ${width} ${height}] ` +
+        matrixPart +
         `/Resources << ${resourceParts.join(' ')} >> ` +
         `/Length ${streamBytes.length} >>`;
 
@@ -276,6 +290,7 @@ function decodePngForPdf(
     let height = 0;
     let bitDepth = 8;
     let colorType = 2;
+    let interlaceMethod = 0;
     const idatChunks: Buffer[] = [];
 
     let pos = 8;
@@ -288,6 +303,7 @@ function decodePngForPdf(
             height = data.readUInt32BE(4);
             bitDepth = data[8]!;
             colorType = data[9]!;
+            interlaceMethod = data[12] ?? 0;
         } else if (type === 'IDAT') {
             idatChunks.push(data);
         } else if (type === 'IEND') {
@@ -299,13 +315,21 @@ function decodePngForPdf(
     if (bitDepth !== 8) {
         throw new Error(`Unsupported PNG bit depth ${bitDepth}; only 8-bit PNG is supported`);
     }
+    if (interlaceMethod !== 0) {
+        throw new Error(`Unsupported interlaced PNG (interlace method ${interlaceMethod}); use non-interlaced PNG`);
+    }
+    if (width === 0 || height === 0 || width > 16384 || height > 16384 || width * height > 64_000_000) {
+        throw new Error(`Invalid or excessive PNG dimensions (${width}x${height})`);
+    }
 
     const channels = colorType === 0 ? 1 : colorType === 2 ? 3 : colorType === 4 ? 2 : colorType === 6 ? 4 : 0;
     if (channels === 0) {
         throw new Error(`Unsupported PNG color type ${colorType}; use RGB, RGBA, Grayscale, or Grayscale+Alpha`);
     }
 
-    const inflated = inflateSync(Buffer.concat(idatChunks));
+    const inflated = inflateSync(Buffer.concat(idatChunks), {
+        maxOutputLength: MAX_PNG_INFLATE_BYTES,
+    });
     const rawPixels = applyPngUnfilter(inflated, width * channels, channels);
 
     if (colorType === 0 || colorType === 2) {

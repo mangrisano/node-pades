@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { parseCertificate } from '../asn1/x509.js';
 import { buildPadesCms } from '../cms/builder.js';
-import { parseCmsSignedData } from '../cms/parser.js';
+import { parseCmsSignedData, verifyTimestampToken } from '../cms/parser.js';
 import {
     appendDssIncrementalUpdate,
     extractSignedBytes,
@@ -9,7 +9,11 @@ import {
     prepareIncrementalSignature,
     type VriEntryInput,
 } from '../pdf/incremental.js';
-import { extractExistingSignatures, parsePdfDocument } from '../pdf/parser.js';
+import {
+    collectAllFieldNames,
+    extractExistingSignatures,
+    parsePdfDocument,
+} from '../pdf/parser.js';
 import { HttpRevocationProvider } from '../revocation/client.js';
 import { resolveTsaClient } from '../tsp/client.js';
 import type {
@@ -38,11 +42,10 @@ export async function signPdf(pdf: Buffer, options: SignPdfOptions): Promise<Buf
         throw new Error(`PAdES level "${level}" requires options.tsa (TsaClient or HttpTsaOptions)`);
     }
 
-    // Determine unique signature field name (safe for incremental multi-signing)
+    // Determine unique signature field name across ALL AcroForm fields (safe for incremental multi-signing)
     const parsedDoc = parsePdfDocument(pdf);
-    const existingSigs = extractExistingSignatures(parsedDoc);
-    const existingNames = new Set(existingSigs.map((s) => s.fieldName));
-    const fieldName = options.fieldName ?? generateUniqueFieldName(existingNames, 'Signature');
+    const existingNames = collectAllFieldNames(parsedDoc);
+    const fieldName = resolveUniqueFieldName(options.fieldName, existingNames, 'Signature');
 
     // Inspect signer certificate early for default visible signature text if needed
     const signerCert = parseCertificate(await options.signer.getCertificate());
@@ -85,7 +88,15 @@ export async function signPdf(pdf: Buffer, options: SignPdfOptions): Promise<Buf
             needsTsa && tsaClient
                 ? async (signatureValue: Buffer) => {
                       const sigDigest = createHash(hashAlgorithm).update(signatureValue).digest();
-                      return tsaClient.getTimestampToken(sigDigest, hashAlgorithm);
+                      const tokenDer = await tsaClient.getTimestampToken(sigDigest, hashAlgorithm);
+                      const check = verifyTimestampToken(tokenDer, sigDigest, {
+                          isPreHashed: true,
+                          expectedHashAlgorithm: hashAlgorithm,
+                      });
+                      if (!check.valid) {
+                          throw new Error(`TSA returned an invalid signature timestamp token: ${check.error}`);
+                      }
+                      return tokenDer;
                   }
                 : undefined,
     });
@@ -214,8 +225,8 @@ export async function addDocTimestamp(
     const signatureLength = options.signatureLength ?? DEFAULT_DOC_TIMESTAMP_LENGTH;
 
     const parsedDoc = parsePdfDocument(pdf);
-    const existingNames = new Set(extractExistingSignatures(parsedDoc).map((s) => s.fieldName));
-    const fieldName = options.fieldName ?? generateUniqueFieldName(existingNames, 'DocTimeStamp');
+    const existingNames = collectAllFieldNames(parsedDoc);
+    const fieldName = resolveUniqueFieldName(options.fieldName, existingNames, 'DocTimeStamp');
 
     const prepared = prepareIncrementalSignature(pdf, {
         type: 'DocTimeStamp',
@@ -227,11 +238,31 @@ export async function addDocTimestamp(
     const signedBytes = extractSignedBytes(prepared.buffer, prepared.byteRange);
     const digest = createHash(hashAlgorithm).update(signedBytes).digest();
     const timestampTokenDer = await tsaClient.getTimestampToken(digest, hashAlgorithm);
+    const check = verifyTimestampToken(timestampTokenDer, digest, {
+        isPreHashed: true,
+        expectedHashAlgorithm: hashAlgorithm,
+    });
+    if (!check.valid) {
+        throw new Error(`TSA returned an invalid DocTimeStamp token: ${check.error}`);
+    }
 
     return injectSignatureIntoPreparedPdf(prepared, timestampTokenDer);
 }
 
-function generateUniqueFieldName(existing: Set<string>, prefix: string): string {
+function resolveUniqueFieldName(
+    requested: string | undefined,
+    existing: Set<string>,
+    prefix: string,
+): string {
+    if (requested !== undefined) {
+        if (requested.trim().length === 0 || requested.includes('.')) {
+            throw new Error(`Invalid signature fieldName "${requested}": must be non-empty and must not contain "."`);
+        }
+        if (existing.has(requested)) {
+            throw new Error(`Signature fieldName "${requested}" already exists in the PDF AcroForm`);
+        }
+        return requested;
+    }
     let i = 1;
     while (existing.has(`${prefix}${i}`)) {
         i++;

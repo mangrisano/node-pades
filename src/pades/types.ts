@@ -60,6 +60,10 @@ export interface HttpTsaOptions {
     headers?: Record<string, string>;
     /** Request timeout in milliseconds (default: 15000) */
     timeoutMs?: number;
+    /** Maximum allowed TSA response size in bytes (default: 1048576 = 1 MiB) */
+    maxResponseBytes?: number;
+    /** Optional custom fetch implementation (for corporate proxies, mTLS, or testing) */
+    fetchFn?: typeof fetch;
     /** Optional TSA policy OID */
     policyOid?: string;
 }
@@ -227,12 +231,27 @@ export interface AddDocTimestampOptions {
 
 export interface VerifyPdfOptions {
     /**
-     * Optional list of trusted root/CA certificates (DER Buffer or PEM string).
-     * When provided, each signer certificate chain is also checked against these trust anchors.
+     * List of trusted root/CA certificates (DER Buffer or PEM string).
+     * Required for `valid: true` unless `allowUntrusted: true` is explicitly set.
      */
     trustedCertificates?: Array<Buffer | string>;
-    /** Reference date for certificate validity checks (default: timestamp time if present, else now) */
+    /** Reference date for certificate validity checks (default: trusted timestamp time if present, else now) */
     validationDate?: Date;
+    /**
+     * When true, permits cryptographic-only verification without `trustedCertificates`
+     * (still emits a warning that chain trust was not verified). Defaults to false (fail-closed).
+     */
+    allowUntrusted?: boolean;
+    /**
+     * When true, expired or not-yet-valid signer certificates produce warnings instead of failing validation.
+     * Defaults to false (strict validity window enforcement).
+     */
+    allowExpiredCertificates?: boolean;
+    /**
+     * When true, allows legacy SHA-1 digests and RSA keys < 2048 bits during verification.
+     * Defaults to false (rejects SHA-1 and weak keys).
+     */
+    allowWeakAlgorithms?: boolean;
 }
 
 export interface TimestampVerificationDetail {

@@ -7,6 +7,7 @@ import {
     decodeOctetString,
     decodeOid,
     encodeAlgorithmIdentifier,
+    encodeContext,
     encodeOctetString,
     encodeSequence,
     type DerNode,
@@ -40,12 +41,16 @@ export interface ParsedCertificate {
     subjectPublicKeyBytes: Buffer;
     /** Subject Key Identifier bytes (RFC 5280 §4.2.1.2) */
     subjectKeyIdentifier?: Buffer;
+    /** Whether the certificate contains a BasicConstraints extension (RFC 5280 §4.2.1.9) */
+    hasBasicConstraints: boolean;
     /** BasicConstraints CA flag (RFC 5280 §4.2.1.9) */
     isCa: boolean;
     /** BasicConstraints pathLenConstraint, if present */
     pathLenConstraint?: number;
     /** Parsed KeyUsage bits (RFC 5280 §4.2.1.3), undefined if extension absent */
     keyUsage?: ParsedKeyUsage;
+    /** True if the certificate contained a KeyUsage extension that could not be parsed (fail-closed) */
+    keyUsageMalformed: boolean;
     /** ExtendedKeyUsage purpose OIDs (RFC 5280 §4.2.1.12) */
     extendedKeyUsage: string[];
     /** Whether ExtendedKeyUsage extension is marked critical */
@@ -108,9 +113,11 @@ export function parseCertificate(input: Buffer | string): ParsedCertificate {
     const caIssuersUrls: string[] = [];
     const crlUrls: string[] = [];
     let subjectKeyIdentifier: Buffer | undefined;
+    let hasBasicConstraints = false;
     let isCa = false;
     let pathLenConstraint: number | undefined;
     let keyUsage: ParsedKeyUsage | undefined;
+    let keyUsageMalformed = false;
     const extendedKeyUsage: string[] = [];
     let extendedKeyUsageCritical = false;
 
@@ -140,11 +147,15 @@ export function parseCertificate(input: Buffer | string): ParsedCertificate {
                         // ignore malformed
                     }
                 } else if (extOid === OID.BASIC_CONSTRAINTS) {
+                    hasBasicConstraints = true;
                     const bc = parseBasicConstraints(valueNode.content);
                     isCa = bc.isCa;
                     pathLenConstraint = bc.pathLenConstraint;
                 } else if (extOid === OID.KEY_USAGE) {
                     keyUsage = parseKeyUsage(valueNode.content);
+                    if (!keyUsage) {
+                        keyUsageMalformed = true;
+                    }
                 } else if (extOid === OID.EXTENDED_KEY_USAGE) {
                     extendedKeyUsageCritical = isCritical;
                     parseExtendedKeyUsage(valueNode.content, extendedKeyUsage);
@@ -169,9 +180,11 @@ export function parseCertificate(input: Buffer | string): ParsedCertificate {
         spkiDer: spkiNode.bytes,
         subjectPublicKeyBytes,
         subjectKeyIdentifier,
+        hasBasicConstraints,
         isCa,
         pathLenConstraint,
         keyUsage,
+        keyUsageMalformed,
         extendedKeyUsage,
         extendedKeyUsageCritical,
         ocspUrls,
@@ -289,24 +302,9 @@ export function buildEssCertIdV2(
     items.push(encodeOctetString(certHash));
     // IssuerSerial ::= SEQUENCE { issuer GeneralNames, serialNumber CertificateSerialNumber }
     // GeneralName [4] EXPLICIT directoryName (Name)
-    const directoryName = Buffer.concat([
-        Buffer.from([0xa4]),
-        encodeDerLength(cert.issuerDer.length),
-        cert.issuerDer,
-    ]);
+    const directoryName = encodeContext(4, cert.issuerDer, true);
     const generalNames = encodeSequence([directoryName]);
     const issuerSerial = encodeSequence([generalNames, cert.serialNumberDer]);
     items.push(issuerSerial);
     return encodeSequence(items);
-}
-
-function encodeDerLength(len: number): Buffer {
-    if (len < 0x80) return Buffer.from([len]);
-    const bytes: number[] = [];
-    let n = len;
-    while (n > 0) {
-        bytes.unshift(n & 0xff);
-        n = Math.floor(n / 256);
-    }
-    return Buffer.from([0x80 | bytes.length, ...bytes]);
 }

@@ -9,8 +9,14 @@ import {
 } from '../asn1/der.js';
 import { OID } from '../asn1/oids.js';
 import { parseCertificate, pemToDer, type ParsedCertificate } from '../asn1/x509.js';
+import { assertSafeHttpUrl, fetchBytesWithPolicy } from '../http/client.js';
 import type { RevocationProvider, ValidationDataBundle } from '../pades/types.js';
-import { verifyOcspForCertificate } from './verify.js';
+import { verifyCrlForCertificate, verifyOcspForCertificate } from './verify.js';
+
+const DEFAULT_MAX_OCSP_BYTES = 1024 * 1024; // 1 MiB
+const DEFAULT_MAX_CRL_BYTES = 10 * 1024 * 1024; // 10 MiB
+
+export { assertSafeHttpUrl as assertSafeRevocationUrl };
 
 /**
  * Builds an RFC 6960 OCSPRequest DER for a subject certificate and its issuer certificate.
@@ -51,11 +57,29 @@ export function isOcspResponseSuccessful(respDer: Buffer): boolean {
     }
 }
 
+function isValidDerSequence(buf: Buffer): boolean {
+    try {
+        const node = decodeDer(buf);
+        return node.tag === TAG.SEQUENCE && node.children.length >= 3;
+    } catch {
+        return false;
+    }
+}
+
 export interface HttpRevocationProviderOptions {
     /** HTTP request timeout in ms (default: 10000) */
     timeoutMs?: number;
     /** Optional custom fetch implementation */
     fetchFn?: typeof fetch;
+    /**
+     * Allow fetching OCSP/CRL/AIA URLs that resolve to private/loopback IP ranges.
+     * Defaults to false (blocks SSRF against internal networks and cloud metadata endpoints).
+     */
+    allowPrivateNetworks?: boolean;
+    /** Maximum allowed OCSP/AIA response body size in bytes (default: 1 MiB) */
+    maxOcspResponseBytes?: number;
+    /** Maximum allowed CRL response body size in bytes (default: 10 MiB) */
+    maxCrlResponseBytes?: number;
 }
 
 /**
@@ -65,10 +89,16 @@ export interface HttpRevocationProviderOptions {
 export class HttpRevocationProvider implements RevocationProvider {
     private readonly timeoutMs: number;
     private readonly fetchFn: typeof fetch;
+    private readonly allowPrivateNetworks: boolean;
+    private readonly maxOcspResponseBytes: number;
+    private readonly maxCrlResponseBytes: number;
 
     constructor(options?: HttpRevocationProviderOptions) {
         this.timeoutMs = options?.timeoutMs ?? 10000;
         this.fetchFn = options?.fetchFn ?? fetch;
+        this.allowPrivateNetworks = options?.allowPrivateNetworks ?? false;
+        this.maxOcspResponseBytes = options?.maxOcspResponseBytes ?? DEFAULT_MAX_OCSP_BYTES;
+        this.maxCrlResponseBytes = options?.maxCrlResponseBytes ?? DEFAULT_MAX_CRL_BYTES;
     }
 
     async collectValidationData(certificatesDer: Buffer[]): Promise<ValidationDataBundle> {
@@ -105,23 +135,24 @@ export class HttpRevocationProvider implements RevocationProvider {
                 const ocspReq = buildOcspRequest(cert, issuer);
                 for (const url of cert.ocspUrls) {
                     try {
-                        const resp = await this.fetchWithTimeout(url, {
-                            method: 'POST',
-                            headers: {
-                                'Content-Type': 'application/ocsp-request',
-                                Accept: 'application/ocsp-response',
+                        const respDer = await this.fetchBytesSafely(
+                            url,
+                            {
+                                method: 'POST',
+                                headers: {
+                                    'Content-Type': 'application/ocsp-request',
+                                    Accept: 'application/ocsp-response',
+                                },
+                                body: new Uint8Array(ocspReq),
                             },
-                            body: new Uint8Array(ocspReq),
-                        });
-                        if (resp.ok) {
-                            const respDer = Buffer.from(await resp.arrayBuffer());
-                            if (isOcspResponseSuccessful(respDer)) {
-                                const verified = verifyOcspForCertificate(respDer, cert, issuer);
-                                if (verified?.signatureValid) {
-                                    ocsps.push(respDer);
-                                    gotOcsp = true;
-                                    break;
-                                }
+                            this.maxOcspResponseBytes,
+                        );
+                        if (respDer && isOcspResponseSuccessful(respDer)) {
+                            const verified = verifyOcspForCertificate(respDer, cert, issuer);
+                            if (verified?.signatureValid) {
+                                ocsps.push(respDer);
+                                gotOcsp = true;
+                                break;
                             }
                         }
                     } catch {
@@ -135,11 +166,18 @@ export class HttpRevocationProvider implements RevocationProvider {
                 for (const url of cert.crlUrls) {
                     if (fetchedCrlUrls.has(url)) continue;
                     try {
-                        const resp = await this.fetchWithTimeout(url, { method: 'GET' });
-                        if (resp.ok) {
-                            const rawCrl = Buffer.from(await resp.arrayBuffer());
+                        const rawCrl = await this.fetchBytesSafely(
+                            url,
+                            { method: 'GET' },
+                            this.maxCrlResponseBytes,
+                        );
+                        if (rawCrl) {
                             const crlBuf = pemToDer(rawCrl);
-                            if (crlBuf.length > 0) {
+                            // Validate CRL structure and signature so HTML error pages are never embedded
+                            const isValidCrl = issuer
+                                ? Boolean(verifyCrlForCertificate(crlBuf, cert, issuer)?.signatureValid)
+                                : isValidDerSequence(crlBuf);
+                            if (crlBuf.length > 0 && isValidCrl) {
                                 fetchedCrlUrls.add(url);
                                 crls.push(crlBuf);
                                 break;
@@ -179,12 +217,14 @@ export class HttpRevocationProvider implements RevocationProvider {
 
                 for (const url of cert.caIssuersUrls) {
                     if (fetchedUrls.has(url)) continue;
-                    if (!url.startsWith('http://') && !url.startsWith('https://')) continue;
                     fetchedUrls.add(url);
                     try {
-                        const resp = await this.fetchWithTimeout(url, { method: 'GET' });
-                        if (!resp.ok) continue;
-                        const buf = Buffer.from(await resp.arrayBuffer());
+                        const buf = await this.fetchBytesSafely(
+                            url,
+                            { method: 'GET' },
+                            this.maxOcspResponseBytes,
+                        );
+                        if (!buf) continue;
                         const issuerCert = parseCertificate(pemToDer(buf));
                         if (!certMap.has(issuerCert.fingerprint256)) {
                             certMap.set(issuerCert.fingerprint256, issuerCert);
@@ -200,13 +240,19 @@ export class HttpRevocationProvider implements RevocationProvider {
         }
     }
 
-    private async fetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), this.timeoutMs);
-        try {
-            return await this.fetchFn(url, { ...init, signal: controller.signal });
-        } finally {
-            clearTimeout(timer);
-        }
+    private async fetchBytesSafely(
+        url: string,
+        init: { method: 'GET' | 'POST'; headers?: Record<string, string>; body?: Uint8Array },
+        maxBytes: number,
+    ): Promise<Buffer | undefined> {
+        const res = await fetchBytesWithPolicy(url, {
+            ...init,
+            timeoutMs: this.timeoutMs,
+            maxResponseBytes: maxBytes,
+            fetchFn: this.fetchFn,
+            enforceSsrfGuard: true,
+            allowPrivateNetworks: this.allowPrivateNetworks,
+        });
+        return res.ok ? res.body : undefined;
     }
 }

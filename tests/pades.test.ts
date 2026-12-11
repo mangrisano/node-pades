@@ -13,8 +13,20 @@ import {
     type RevocationProvider,
     type TsaClient,
 } from '../src/index.js';
+import { decodeDer, decodeIntegerBigInt, decodeOid, decodeTime, encodeOid, encodeTlv, TAG } from '../src/asn1/der.js';
+import { fetchBytesWithPolicy } from '../src/http/client.js';
+import { hasDuplicateDictKeys } from '../src/pdf/dict.js';
 import { extractSignedBytes } from '../src/pdf/incremental.js';
-import { extractExistingSignatures, parsePdfDocument } from '../src/pdf/parser.js';
+import {
+    decodePdfString,
+    encodeWinAnsiPdfLiteralString,
+    extractExistingSignatures,
+    parseNumberArray,
+    parsePdfDocument,
+    readBalancedDict,
+    setDictEntry,
+} from '../src/pdf/parser.js';
+import { assertSafeRevocationUrl } from '../src/revocation/client.js';
 import {
     createAsyncTestSigner,
     createClassicPdf,
@@ -593,6 +605,238 @@ describe('node-pades', () => {
             expect(ttfTail).toContain('/FontFile2');
             expect(ttfTail).not.toContain('/BaseFont /Helvetica');
         }
+    });
+
+    it('rejects unsigned trailing modifications after the last signature while allowing PAdES B-LT /DSS updates', async () => {
+        const signer = createAsyncTestSigner({
+            certPem: pki.rsaSignerCertPem,
+            keyPem: pki.rsaSignerKeyPem,
+            chainPems: [pki.rootCertPem],
+        });
+
+        const signed = await signPdf(classicPdf, { signer, level: 'B-B' });
+        const appended = Buffer.concat([signed, Buffer.from('\n% injected trailing data\n', 'ascii')]);
+        const res = verifyPdf(appended, { trustedCertificates: [pki.rootCertPem] });
+        expect(res.valid).toBe(false);
+        expect(res.signatures[0]!.coversWholeDocument).toBe(false);
+        expect(res.signatures[0]!.errors.some((e) => e.includes('Unsigned incremental update'))).toBe(true);
+    });
+
+    it('rejects expired signer certificates by default and supports allowExpiredCertificates opt-in', async () => {
+        const signer = createAsyncTestSigner({
+            certPem: pki.rsaSignerCertPem,
+            keyPem: pki.rsaSignerKeyPem,
+            chainPems: [pki.rootCertPem],
+        });
+
+        const signed = await signPdf(classicPdf, { signer, level: 'B-B' });
+        const farFuture = new Date('2099-01-01T00:00:00Z');
+
+        const strictRes = verifyPdf(signed, {
+            trustedCertificates: [pki.rootCertPem],
+            validationDate: farFuture,
+        });
+        expect(strictRes.valid).toBe(false);
+        expect(strictRes.signatures[0]!.signerCertificate?.expiredAtValidationTime).toBe(true);
+
+        const relaxedRes = verifyPdf(signed, {
+            trustedCertificates: [pki.rootCertPem],
+            validationDate: farFuture,
+            allowExpiredCertificates: true,
+        });
+        expect(relaxedRes.valid).toBe(true);
+        expect(relaxedRes.signatures[0]!.warnings.some((w) => w.includes('expired'))).toBe(true);
+    });
+
+    it('enforces DocMDP P=1 lock, rejects encrypted PDFs, and handles endobj inside /Reason & WinAnsi €', async () => {
+        const signer = createAsyncTestSigner({
+            certPem: pki.rsaSignerCertPem,
+            keyPem: pki.rsaSignerKeyPem,
+            chainPems: [pki.rootCertPem],
+        });
+
+        // 1. DocMDP P=1 forbids subsequent signatures
+        const certifiedP1 = await signPdf(classicPdf, {
+            signer,
+            level: 'B-B',
+            docMdpPermission: 1,
+            reason: 'Contains endobj inside literal string',
+        });
+        const verifyP1 = verifyPdf(certifiedP1, { trustedCertificates: [pki.rootCertPem] });
+        expect(verifyP1.valid).toBe(true);
+        expect(verifyP1.signatures[0]!.reason).toBe('Contains endobj inside literal string');
+
+        await expect(signPdf(certifiedP1, { signer, level: 'B-B' })).rejects.toThrow(/DocMDP P=1/);
+
+        // 2. Reject encrypted PDFs cleanly
+        const fakeEncrypted = Buffer.from(
+            classicPdf.toString('latin1').replace('/Root 1 0 R', '/Root 1 0 R /Encrypt 99 0 R'),
+            'latin1',
+        );
+        await expect(signPdf(fakeEncrypted, { signer, level: 'B-B' })).rejects.toThrow(/Encrypted PDFs/);
+
+        // 3. WinAnsi € (U+20AC) encodes as octal \200 (0x80), not corrupted latin1 0xAC
+        expect(encodeWinAnsiPdfLiteralString('Total: €100')).toBe('(Total: \\200100)');
+    });
+
+    it('blocks SSRF URLs in assertSafeRevocationUrl and protects ASN.1 decoder against deep nesting & signed integers', async () => {
+        await expect(assertSafeRevocationUrl('http://127.0.0.1/ocsp')).rejects.toThrow(/Blocked/);
+        await expect(assertSafeRevocationUrl('http://169.254.169.254/latest/meta-data')).rejects.toThrow(/Blocked/);
+        await expect(assertSafeRevocationUrl('http://localhost:8080/crl')).rejects.toThrow(/Blocked/);
+        await expect(assertSafeRevocationUrl('file:///etc/passwd')).rejects.toThrow(/Disallowed/);
+        await expect(assertSafeRevocationUrl('http://127.0.0.1/ocsp', true)).resolves.toBeInstanceOf(URL);
+
+        // Deeply nested ASN.1 SEQUENCE (depth 80 > MAX_ASN1_DEPTH 64)
+        let nested = Buffer.from([TAG.NULL, 0x00]);
+        for (let i = 0; i < 80; i++) {
+            nested = encodeTlv(TAG.SEQUENCE, nested);
+        }
+        expect(() => decodeDer(nested)).toThrow(/maximum nesting depth/);
+
+        // Signed negative ASN.1 INTEGER (-1 = 0xFF, -128 = 0x80)
+        expect(decodeIntegerBigInt(decodeDer(Buffer.from([TAG.INTEGER, 0x01, 0xff])))).toBe(-1n);
+        expect(decodeIntegerBigInt(decodeDer(Buffer.from([TAG.INTEGER, 0x01, 0x80])))).toBe(-128n);
+
+        // GeneralizedTime with timezone offset (+0200 -> 2 hours earlier in UTC)
+        const tzNode = decodeDer(encodeTlv(TAG.GENERALIZED_TIME, Buffer.from('20260501120000+0200', 'ascii')));
+        expect(decodeTime(tzNode).toISOString()).toBe('2026-05-01T10:00:00.000Z');
+
+        // Multi-byte base-128 first subidentifier in OID (root 2, second arc >= 80)
+        expect(decodeOid(decodeDer(encodeOid('2.999.3')))).toBe('2.999.3');
+        expect(() => encodeOid('1.40.1')).toThrow(/Invalid OID/);
+
+        // Reject bogus token returned by a custom TsaClient during signing
+        const signer = createAsyncTestSigner({
+            certPem: pki.rsaSignerCertPem,
+            keyPem: pki.rsaSignerKeyPem,
+            chainPems: [pki.rootCertPem],
+        });
+        const brokenTsa: TsaClient = {
+            async getTimestampToken() {
+                return Buffer.from([0x30, 0x00]);
+            },
+        };
+        await expect(signPdf(classicPdf, { signer, level: 'B-T', tsa: brokenTsa })).rejects.toThrow(
+            /invalid signature timestamp token/i,
+        );
+    });
+
+    it('handles Opus 5.5 review edge cases: hex-ending dicts, decimals, escapes, self-verify, duplicate fields, and DSS dedup', async () => {
+        // M1: readBalancedDict & setDictEntry with hex string ending before >>
+        expect(readBalancedDict('<</Type/Catalog/Foo <</Bar <AB>>>>>', 0)).toBe(
+            '<</Type/Catalog/Foo <</Bar <AB>>>>>',
+        );
+        expect(setDictEntry('<</Type/Annot/T <FEFF0041>>>', 'V', '5 0 R')).toBe(
+            '<</Type/Annot/T <FEFF0041>\n/V 5 0 R\n>>',
+        );
+
+        // M4: parseNumberArray with leading-dot decimals
+        expect(parseNumberArray('[0 0 .5 -.25]')).toEqual([0, 0, 0.5, -0.25]);
+
+        // L4: decodePdfString escape order and octal sequences
+        expect(decodePdfString('(a\\\\n)')).toBe('a\\n');
+        expect(decodePdfString('(\\101B)')).toBe('AB');
+
+        // H3: self-verification rejects a broken signer returning invalid signature bytes
+        const badSigner = {
+            getCertificate: () => pki.rsaSignerCertPem,
+            sign: async () => Buffer.alloc(256, 0xab),
+        };
+        await expect(signPdf(classicPdf, { signer: badSigner, level: 'B-B' })).rejects.toThrow(
+            /failed cryptographic verification/i,
+        );
+
+        // M5: reject duplicate or dotted fieldName
+        const signer = createAsyncTestSigner({
+            certPem: pki.rsaSignerCertPem,
+            keyPem: pki.rsaSignerKeyPem,
+            chainPems: [pki.rootCertPem],
+        });
+        await expect(
+            signPdf(classicPdf, { signer, level: 'B-B', fieldName: 'Bad.Name' }),
+        ).rejects.toThrow(/Invalid signature fieldName/);
+        const first = await signPdf(classicPdf, { signer, level: 'B-B', fieldName: 'Approval1' });
+        await expect(
+            signPdf(first, { signer, level: 'B-B', fieldName: 'Approval1' }),
+        ).rejects.toThrow(/already exists/);
+
+        // L8: repeated addLtv deduplicates existing /DSS streams
+        const blt1 = await signPdf(classicPdf, { signer, level: 'B-LT', tsa, revocationProvider });
+        const count1 = verifyPdf(blt1, { trustedCertificates: [pki.rootCertPem] }).dssCounts;
+        const blt2 = await addLtv(blt1, { revocationProvider });
+        const count2 = verifyPdf(blt2, { trustedCertificates: [pki.rootCertPem] }).dssCounts;
+        expect(count2.certs).toBe(count1.certs);
+        expect(count2.crls).toBe(count1.crls);
+    });
+
+    it('blocks C1 (backward xref redirect in DSS update), C2 (shadow attack between signatures), H1 (fail-closed trust), L5, and M6/L1', async () => {
+        const signer = createAsyncTestSigner({
+            certPem: pki.rsaSignerCertPem,
+            keyPem: pki.rsaSignerKeyPem,
+            chainPems: [pki.rootCertPem],
+        });
+
+        // H1: verifyPdf without trustedCertificates fails closed by default
+        const signed = await signPdf(classicPdf, { signer, level: 'B-B' });
+        const untrustedRes = verifyPdf(signed);
+        expect(untrustedRes.valid).toBe(false);
+        expect(untrustedRes.signatures[0]!.errors.some((e) => e.includes('No trustedCertificates'))).toBe(true);
+        const allowUntrustedRes = verifyPdf(signed, { allowUntrusted: true });
+        expect(allowUntrustedRes.valid).toBe(true);
+
+        // C2 PoC: victim signs -> attacker appends modified page content stream (obj 4) -> attacker counter-signs
+        const docAfterSign = parsePdfDocument(signed);
+        const evilStream = 'BT /F1 18 Tf 50 750 Td (PAY 999999 EUR) Tj ET\n';
+        const evilObjOffset = signed.length + 1;
+        const evilObj = `\n4 0 obj\n<< /Length ${evilStream.length} >>\nstream\n${evilStream}endstream\nendobj\n`;
+        const evilXrefOffset = signed.length + evilObj.length;
+        const evilXref =
+            `xref\n4 1\n${String(evilObjOffset).padStart(10, '0')} 00000 n \n` +
+            `trailer\n<< /Size ${docAfterSign.size} /Root 1 0 R /Prev ${docAfterSign.lastStartXref} >>\n` +
+            `startxref\n${evilXrefOffset}\n%%EOF\n`;
+        const modifiedBetweenSigs = Buffer.concat([signed, Buffer.from(evilObj + evilXref, 'latin1')]);
+        const counterSigned = await signPdf(modifiedBetweenSigs, { signer, level: 'B-B' });
+
+        const c2Res = verifyPdf(counterSigned, { trustedCertificates: [pki.rootCertPem] });
+        expect(c2Res.valid).toBe(false);
+        expect(c2Res.signatures[0]!.coversWholeDocument).toBe(false);
+        expect(c2Res.signatures[0]!.errors.some((e) => e.includes('modified in a later revision'))).toBe(true);
+
+        // C1 PoC: backward xref redirect of obj 4 inside a DSS-looking trailing update
+        const dssObjNum = docAfterSign.size;
+        const dssObjOffset = signed.length + 1;
+        const dssObj = `\n${dssObjNum} 0 obj\n<< /Certs [] >>\nendobj\n`;
+        const c1XrefOffset = signed.length + dssObj.length;
+        const c1Xref =
+            `xref\n4 1\n${String(10).padStart(10, '0')} 00000 n \n` +
+            `${dssObjNum} 1\n${String(dssObjOffset).padStart(10, '0')} 00000 n \n` +
+            `trailer\n<< /Size ${dssObjNum + 1} /Root 1 0 R /Prev ${docAfterSign.lastStartXref} >>\n` +
+            `startxref\n${c1XrefOffset}\n%%EOF\n`;
+        const c1Forged = Buffer.concat([signed, Buffer.from(dssObj + c1Xref, 'latin1')]);
+        const c1Res = verifyPdf(c1Forged, { trustedCertificates: [pki.rootCertPem] });
+        expect(c1Res.valid).toBe(false);
+        expect(c1Res.signatures[0]!.coversWholeDocument).toBe(false);
+
+        // L5: duplicate dictionary keys detection
+        expect(hasDuplicateDictKeys('<< /Type /Catalog /Pages 99 0 R /Pages 2 0 R >>')).toBe(true);
+        expect(hasDuplicateDictKeys('<< /Type /Catalog /Pages 2 0 R >>')).toBe(false);
+
+        // L1 & M6: extended IP blocklist + HTTPS->HTTP redirect downgrade refusal
+        await expect(assertSafeRevocationUrl('http://198.18.0.1/crl')).rejects.toThrow(/Blocked/);
+        await expect(assertSafeRevocationUrl('http://[64:ff9b::1]/ocsp')).rejects.toThrow(/Blocked/);
+        await expect(
+            fetchBytesWithPolicy('https://tsa.example.com/ts', {
+                method: 'POST',
+                headers: { Authorization: 'Basic secret' },
+                timeoutMs: 5000,
+                maxResponseBytes: 1024,
+                fetchFn: async () =>
+                    new Response(null, {
+                        status: 302,
+                        headers: { location: 'http://tsa.example.com/downgraded' },
+                    }),
+            }),
+        ).rejects.toThrow(/HTTPS-to-HTTP redirect/);
     });
 });
 

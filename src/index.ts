@@ -1,6 +1,7 @@
 // Public PAdES API
 export { signPdf, addLtv, addDocTimestamp } from './pades/sign.js';
 export { verifyPdf } from './pades/verify.js';
+export { PadesError, type PadesErrorCode, type PadesErrorOptions } from './errors.js';
 
 // Built-in RFC 3161 TSA & OCSP/CRL Revocation clients
 export { HttpTsaClient, buildTimeStampReq, parseTimeStampResp } from './tsp/client.js';

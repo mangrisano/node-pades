@@ -1,0 +1,40 @@
+/**
+ * Stable machine-readable error codes for enterprise observability and retry handling.
+ */
+export type PadesErrorCode =
+    | 'INVALID_PDF'
+    | 'ENCRYPTED_PDF_UNSUPPORTED'
+    | 'DOCMDP_VIOLATION'
+    | 'PDFA_VIOLATION'
+    | 'PLACEHOLDER_OVERFLOW'
+    | 'INVALID_ASN1'
+    | 'INVALID_CMS'
+    | 'INVALID_TIMESTAMP'
+    | 'TSA_HTTP_ERROR'
+    | 'REVOCATION_HTTP_ERROR'
+    | 'SSRF_BLOCKED'
+    | 'RESPONSE_TOO_LARGE'
+    | 'UNSUPPORTED_ALGORITHM'
+    | 'SIGNER_ERROR'
+    | 'CONFIGURATION_ERROR';
+
+export interface PadesErrorOptions {
+    code: PadesErrorCode;
+    retryable?: boolean;
+    cause?: unknown;
+}
+
+/**
+ * Base typed error class for all node-pades errors.
+ */
+export class PadesError extends Error {
+    readonly code: PadesErrorCode;
+    readonly retryable: boolean;
+
+    constructor(message: string, options: PadesErrorOptions) {
+        super(message, options.cause !== undefined ? { cause: options.cause } : undefined);
+        this.name = 'PadesError';
+        this.code = options.code;
+        this.retryable = options.retryable ?? false;
+    }
+}

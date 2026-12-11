@@ -42,7 +42,7 @@ export interface ParsedCmsSignedData {
         messageDigest?: Buffer;
         contentTypeAttrOid?: string;
         signingTime?: Date;
-        essCertIdV2Hashes: Array<{ hashAlg: HashAlgorithmName | 'sha1'; certHash: Buffer }>;
+        essCertIdV2Hashes: Array<{ hashAlg?: HashAlgorithmName | 'sha1'; certHash: Buffer }>;
         essCertIdV1Hashes: Buffer[];
         signatureTimestampTokenDer?: Buffer;
     };
@@ -100,6 +100,11 @@ export function parseCmsSignedData(cmsDer: Buffer): ParsedCmsSignedData {
     if (!signerInfosSet || signerInfosSet.children.length === 0) {
         throw new Error('CMS SignedData contains no SignerInfo');
     }
+    if (signerInfosSet.children.length !== 1) {
+        throw new Error(
+            `CMS SignedData must contain exactly 1 SignerInfo for PAdES, found ${signerInfosSet.children.length}`,
+        );
+    }
 
     const si = signerInfosSet.children[0]!;
     let siIdx = 0;
@@ -125,7 +130,7 @@ export function parseCmsSignedData(cmsDer: Buffer): ParsedCmsSignedData {
     let messageDigest: Buffer | undefined;
     let contentTypeAttrOid: string | undefined;
     let signingTime: Date | undefined;
-    const essCertIdV2Hashes: Array<{ hashAlg: HashAlgorithmName | 'sha1'; certHash: Buffer }> = [];
+    const essCertIdV2Hashes: Array<{ hashAlg?: HashAlgorithmName | 'sha1'; certHash: Buffer }> = [];
     const essCertIdV1Hashes: Buffer[] = [];
 
     if (si.children[siIdx]?.tagClass === 2 && si.children[siIdx]?.tagNumber === 0) {
@@ -155,10 +160,10 @@ export function parseCmsSignedData(cmsDer: Buffer): ParsedCmsSignedData {
                 if (certsSeq) {
                     for (const ess of certsSeq.children) {
                         if (ess.children.length === 0) continue;
-                        let hashAlg: HashAlgorithmName | 'sha1' = 'sha256';
+                        let hashAlg: HashAlgorithmName | 'sha1' | undefined = 'sha256';
                         let hashNode = ess.children[0]!;
                         if (hashNode.tag === TAG.SEQUENCE && hashNode.children[0]?.tag === TAG.OID) {
-                            hashAlg = oidToHashName(decodeOid(hashNode.children[0]!)) ?? 'sha256';
+                            hashAlg = oidToHashName(decodeOid(hashNode.children[0]!));
                             hashNode = ess.children[1]!;
                         }
                         if (hashNode && hashNode.tag === TAG.OCTET_STRING) {
@@ -197,7 +202,7 @@ export function parseCmsSignedData(cmsDer: Buffer): ParsedCmsSignedData {
         }
     }
 
-    // Match signer certificate by IssuerAndSerialNumber or SubjectKeyIdentifier
+    // Match signer certificate strictly by IssuerAndSerialNumber or SubjectKeyIdentifier
     let signerCertificate: ParsedCertificate | undefined;
     if (issuerDer && serialNumberDer) {
         signerCertificate = certificates.find(
@@ -207,9 +212,6 @@ export function parseCmsSignedData(cmsDer: Buffer): ParsedCmsSignedData {
         signerCertificate = certificates.find(
             (c) => c.subjectKeyIdentifier && c.subjectKeyIdentifier.equals(subjectKeyIdentifier),
         );
-    }
-    if (!signerCertificate && certificates.length === 1) {
-        signerCertificate = certificates[0];
     }
 
     return {
@@ -240,12 +242,99 @@ export function parseCmsSignedData(cmsDer: Buffer): ParsedCmsSignedData {
 }
 
 /**
+ * Validates that CMS signatureAlgorithm OID is compatible with the public key type and digestAlgorithm.
+ */
+function isSignatureAlgorithmConsistent(
+    sigAlgOid: string,
+    digestAlg: HashAlgorithmName | 'sha1',
+    keyType: string | undefined,
+): boolean {
+    switch (sigAlgOid) {
+        case OID.RSA_ENCRYPTION:
+            return keyType === 'rsa';
+        case OID.SHA1_WITH_RSA:
+            return keyType === 'rsa' && digestAlg === 'sha1';
+        case OID.SHA256_WITH_RSA:
+            return keyType === 'rsa' && digestAlg === 'sha256';
+        case OID.SHA384_WITH_RSA:
+            return keyType === 'rsa' && digestAlg === 'sha384';
+        case OID.SHA512_WITH_RSA:
+            return keyType === 'rsa' && digestAlg === 'sha512';
+        case OID.RSASSA_PSS:
+            return keyType === 'rsa' || keyType === 'rsa-pss';
+        case OID.EC_PUBLIC_KEY:
+            return keyType === 'ec';
+        case OID.ECDSA_WITH_SHA256:
+            return keyType === 'ec' && digestAlg === 'sha256';
+        case OID.ECDSA_WITH_SHA384:
+            return keyType === 'ec' && digestAlg === 'sha384';
+        case OID.ECDSA_WITH_SHA512:
+            return keyType === 'ec' && digestAlg === 'sha512';
+        default:
+            return false;
+    }
+}
+
+/**
+ * Checks whether a certificate's public key meets modern minimum strength requirements
+ * (RSA >= 2048 bits, EC curve >= 256 bits).
+ */
+export function isPublicKeyStrongEnough(cert: ParsedCertificate): boolean {
+    const pubKey = cert.x509.publicKey;
+    const keyType = pubKey.asymmetricKeyType;
+    const details = pubKey.asymmetricKeyDetails;
+    if (keyType === 'rsa' || keyType === 'rsa-pss') {
+        return (details?.modulusLength ?? 0) >= 2048;
+    }
+    if (keyType === 'ec') {
+        const curve = details?.namedCurve ?? '';
+        // Reject curves smaller than 256 bits (e.g., secp192r1, secp224r1)
+        return (
+            curve === 'prime256v1' ||
+            curve === 'P-256' ||
+            curve === 'secp256k1' ||
+            curve === 'secp384r1' ||
+            curve === 'P-384' ||
+            curve === 'secp521r1' ||
+            curve === 'P-521' ||
+            curve === 'brainpoolP256r1' ||
+            curve === 'brainpoolP384r1' ||
+            curve === 'brainpoolP512r1'
+        );
+    }
+    return false;
+}
+
+/**
  * Verifies the cryptographic signature of a parsed CMS SignedData against its signer certificate.
  */
-export function verifyCmsCrypto(parsed: ParsedCmsSignedData, detachedContent?: Buffer): boolean {
+export function verifyCmsCrypto(
+    parsed: ParsedCmsSignedData,
+    detachedContent?: Buffer,
+    options?: { allowWeakAlgorithms?: boolean },
+): boolean {
     const cert = parsed.signerCertificate;
     const si = parsed.signerInfo;
     if (!cert || !si.digestAlgorithm) {
+        return false;
+    }
+
+    if (!options?.allowWeakAlgorithms) {
+        if (si.digestAlgorithm === 'sha1' || si.signatureAlgorithmOid === OID.SHA1_WITH_RSA) {
+            return false;
+        }
+        if (!isPublicKeyStrongEnough(cert)) {
+            return false;
+        }
+    }
+
+    const pubKey = cert.x509.publicKey;
+    if (!isSignatureAlgorithmConsistent(si.signatureAlgorithmOid, si.digestAlgorithm, pubKey.asymmetricKeyType)) {
+        return false;
+    }
+
+    // RFC 5652 §11.1: when signedAttrs are present, content-type attribute MUST match encapContentInfo.eContentType
+    if (si.signedAttrsRawSet && si.contentTypeAttrOid !== parsed.encapContentTypeOid) {
         return false;
     }
 
@@ -254,15 +343,32 @@ export function verifyCmsCrypto(parsed: ParsedCmsSignedData, detachedContent?: B
         return false;
     }
 
-    const pubKey = cert.x509.publicKey;
     if (si.signatureAlgorithmOid === OID.RSASSA_PSS) {
-        let saltLength = cryptoConstants.RSA_PSS_SALTLEN_AUTO;
+        let saltLength = 20; // RFC 4055 §3.1 default saltLength when omitted
+        let pssHashAlg: HashAlgorithmName | 'sha1' = 'sha1'; // RFC 4055 default when omitted
+        let mgfHashAlg: HashAlgorithmName | 'sha1' = 'sha1'; // RFC 4055 default when omitted
         if (si.signatureAlgorithmParams?.tag === TAG.SEQUENCE) {
             for (const p of si.signatureAlgorithmParams.children) {
-                if (p.tagClass === 2 && p.tagNumber === 2 && p.children[0]) {
+                if (p.tagClass === 2 && p.tagNumber === 0 && p.children[0]?.children[0]) {
+                    const parsedHash = oidToHashName(decodeOid(p.children[0]!.children[0]!));
+                    if (!parsedHash) return false;
+                    pssHashAlg = parsedHash;
+                } else if (p.tagClass === 2 && p.tagNumber === 1 && p.children[0]?.children[0]) {
+                    const mgfOid = decodeOid(p.children[0]!.children[0]!);
+                    if (mgfOid !== OID.MGF1) return false;
+                    const mgfParam = p.children[0]!.children[1];
+                    if (mgfParam?.tag === TAG.SEQUENCE && mgfParam.children[0]) {
+                        const parsedMgfHash = oidToHashName(decodeOid(mgfParam.children[0]!));
+                        if (!parsedMgfHash) return false;
+                        mgfHashAlg = parsedMgfHash;
+                    }
+                } else if (p.tagClass === 2 && p.tagNumber === 2 && p.children[0]) {
                     saltLength = Number(decodeIntegerBigInt(p.children[0]!));
                 }
             }
+        }
+        if (pssHashAlg !== si.digestAlgorithm || mgfHashAlg !== si.digestAlgorithm) {
+            return false;
         }
         return cryptoVerify(
             si.digestAlgorithm,
@@ -289,6 +395,7 @@ export function verifyEssCertId(parsed: ParsedCmsSignedData): boolean {
 
     if (essCertIdV2Hashes.length > 0) {
         const first = essCertIdV2Hashes[0]!;
+        if (!first.hashAlg) return false;
         const expected = createHash(first.hashAlg).update(cert.rawDer).digest();
         return expected.equals(first.certHash);
     }
@@ -340,12 +447,18 @@ export function parseTstInfo(tstInfoDer: Buffer): ParsedTstInfo {
 
 /**
  * Verifies an RFC 3161 TimeStampToken (DER CMS SignedData) against the expected message data.
- * Enforces RFC 3161 §2.3 (TSA id-kp-timeStamping EKU) and optional §2.4.2 nonce matching.
+ * Enforces RFC 3161 §2.3 (TSA id-kp-timeStamping EKU) and optional §2.4.2 nonce/hash/policy matching.
  */
 export function verifyTimestampToken(
     tokenDer: Buffer,
     expectedData: Buffer,
-    options?: { expectedNonce?: bigint; isPreHashed?: boolean },
+    options?: {
+        expectedNonce?: bigint;
+        isPreHashed?: boolean;
+        expectedHashAlgorithm?: HashAlgorithmName | 'sha1';
+        expectedPolicyOid?: string;
+        allowWeakAlgorithms?: boolean;
+    },
 ): { valid: boolean; tstInfo?: ParsedTstInfo; tsaCert?: ParsedCertificate; error?: string } {
     try {
         const cms = parseCmsSignedData(tokenDer);
@@ -359,6 +472,33 @@ export function verifyTimestampToken(
                 valid: false,
                 tstInfo,
                 error: `Unsupported timestamp hash OID: ${tstInfo.hashAlgorithmOid}`,
+            };
+        }
+
+        if (!options?.allowWeakAlgorithms && tstInfo.hashAlgorithm === 'sha1') {
+            return {
+                valid: false,
+                tstInfo,
+                tsaCert: cms.signerCertificate,
+                error: 'Timestamp uses weak SHA-1 hash algorithm (rejected by default)',
+            };
+        }
+
+        if (options?.expectedHashAlgorithm && tstInfo.hashAlgorithm !== options.expectedHashAlgorithm) {
+            return {
+                valid: false,
+                tstInfo,
+                tsaCert: cms.signerCertificate,
+                error: `Timestamp hash algorithm mismatch: expected ${options.expectedHashAlgorithm}, got ${tstInfo.hashAlgorithm}`,
+            };
+        }
+
+        if (options?.expectedPolicyOid && tstInfo.policyOid !== options.expectedPolicyOid) {
+            return {
+                valid: false,
+                tstInfo,
+                tsaCert: cms.signerCertificate,
+                error: `Timestamp policy OID mismatch: expected ${options.expectedPolicyOid}, got ${tstInfo.policyOid}`,
             };
         }
 
@@ -400,8 +540,16 @@ export function verifyTimestampToken(
             };
         }
 
-        // 4. Check CMS messageDigest over encapContent (TSTInfo)
-        if (cms.signerInfo.messageDigest && cms.signerInfo.digestAlgorithm) {
+        // 4. Check CMS messageDigest over encapContent (TSTInfo) — mandatory when signedAttrs are present (RFC 5652 §5.3)
+        if (cms.signerInfo.signedAttrsRawSet) {
+            if (!cms.signerInfo.messageDigest || !cms.signerInfo.digestAlgorithm) {
+                return {
+                    valid: false,
+                    tstInfo,
+                    tsaCert: cms.signerCertificate,
+                    error: 'Timestamp CMS SignedAttributes missing required messageDigest',
+                };
+            }
             const tstDigest = createHash(cms.signerInfo.digestAlgorithm).update(cms.encapContent).digest();
             if (!tstDigest.equals(cms.signerInfo.messageDigest)) {
                 return {
@@ -414,7 +562,9 @@ export function verifyTimestampToken(
         }
 
         // 5. Check cryptographic signature of TSA
-        const cryptoOk = verifyCmsCrypto(cms);
+        const cryptoOk = verifyCmsCrypto(cms, undefined, {
+            allowWeakAlgorithms: options?.allowWeakAlgorithms,
+        });
         if (!cryptoOk) {
             return {
                 valid: false,

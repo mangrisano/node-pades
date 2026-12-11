@@ -112,6 +112,22 @@ export function encodeBitString(data: Buffer, unusedBits = 0): Buffer {
     return encodeTlv(TAG.BIT_STRING, Buffer.concat([Buffer.from([unusedBits]), data]));
 }
 
+function pushBase128(out: number[], value: number): void {
+    if (value === 0) {
+        out.push(0);
+        return;
+    }
+    const stack: number[] = [];
+    let val = value;
+    while (val > 0) {
+        stack.push(val & 0x7f);
+        val = Math.floor(val / 128);
+    }
+    for (let j = stack.length - 1; j >= 0; j--) {
+        out.push(j === 0 ? stack[j]! : stack[j]! | 0x80);
+    }
+}
+
 export function encodeOid(oid: string): Buffer {
     const parts = oid.split('.').map((p) => {
         const n = Number(p);
@@ -123,21 +139,13 @@ export function encodeOid(oid: string): Buffer {
     if (parts.length < 2) {
         throw new Error(`Invalid OID "${oid}"`);
     }
-    const out: number[] = [parts[0]! * 40 + parts[1]!];
+    if (parts[0]! > 2 || (parts[0]! < 2 && parts[1]! >= 40)) {
+        throw new Error(`Invalid OID root/second arc in "${oid}"`);
+    }
+    const out: number[] = [];
+    pushBase128(out, parts[0]! * 40 + parts[1]!);
     for (let i = 2; i < parts.length; i++) {
-        let val = parts[i]!;
-        if (val === 0) {
-            out.push(0);
-            continue;
-        }
-        const stack: number[] = [];
-        while (val > 0) {
-            stack.push(val & 0x7f);
-            val = Math.floor(val / 128);
-        }
-        for (let j = stack.length - 1; j >= 0; j--) {
-            out.push(j === 0 ? stack[j]! : stack[j]! | 0x80);
-        }
+        pushBase128(out, parts[i]!);
     }
     return encodeTlv(TAG.OID, Buffer.from(out));
 }
@@ -169,7 +177,12 @@ export function encodeAlgorithmIdentifier(oid: string, params?: Buffer | null): 
     return encodeSequence(items);
 }
 
-export function decodeDer(buf: Buffer, offset = 0, limit = buf.length): DerNode {
+const MAX_ASN1_DEPTH = 64;
+
+export function decodeDer(buf: Buffer, offset = 0, limit = buf.length, depth = 0): DerNode {
+    if (depth > MAX_ASN1_DEPTH) {
+        throw new Error(`ASN.1 maximum nesting depth (${MAX_ASN1_DEPTH}) exceeded`);
+    }
     if (offset >= limit) {
         throw new Error(`ASN.1 decode out of bounds at offset ${offset}`);
     }
@@ -244,7 +257,7 @@ export function decodeDer(buf: Buffer, offset = 0, limit = buf.length): DerNode 
                     children,
                 };
             }
-            const child = decodeDer(buf, cursor, limit);
+            const child = decodeDer(buf, cursor, limit, depth + 1);
             children.push(child);
             cursor = child.end;
         }
@@ -258,7 +271,7 @@ export function decodeDer(buf: Buffer, offset = 0, limit = buf.length): DerNode 
         if (constructed) {
             let cursor = contentStart;
             while (cursor < contentEnd) {
-                const child = decodeDer(buf, cursor, contentEnd);
+                const child = decodeDer(buf, cursor, contentEnd, depth + 1);
                 children.push(child);
                 cursor = child.end;
             }
@@ -283,23 +296,36 @@ export function decodeDer(buf: Buffer, offset = 0, limit = buf.length): DerNode 
 export function decodeOid(node: DerNode): string {
     const b = node.content;
     if (b.length === 0) throw new Error('Empty OID');
-    const first = b[0]!;
-    const parts: number[] = [Math.floor(first / 40), first % 40];
+    const subids: number[] = [];
     let val = 0;
-    for (let i = 1; i < b.length; i++) {
+    let inSubid = false;
+    for (let i = 0; i < b.length; i++) {
         const octet = b[i]!;
         val = val * 128 + (octet & 0x7f);
+        inSubid = true;
         if ((octet & 0x80) === 0) {
-            parts.push(val);
+            subids.push(val);
             val = 0;
+            inSubid = false;
         }
     }
-    return parts.join('.');
+    if (inSubid || subids.length === 0) {
+        throw new Error('Truncated OID encoding');
+    }
+    const first = subids[0]!;
+    const arc0 = first < 40 ? 0 : first < 80 ? 1 : 2;
+    const arc1 = first - arc0 * 40;
+    return [arc0, arc1, ...subids.slice(1)].join('.');
 }
 
 export function decodeIntegerBigInt(node: DerNode): bigint {
     if (node.content.length === 0) return 0n;
-    return BigInt('0x' + node.content.toString('hex'));
+    const unsigned = BigInt('0x' + node.content.toString('hex'));
+    // Handle two's complement negative ASN.1 INTEGER
+    if ((node.content[0]! & 0x80) !== 0) {
+        return unsigned - (1n << BigInt(node.content.length * 8));
+    }
+    return unsigned;
 }
 
 export function decodeBitString(node: DerNode): Buffer {
@@ -315,34 +341,48 @@ export function decodeOctetString(node: DerNode): Buffer {
     return Buffer.concat(node.children.map((c) => decodeOctetString(c)));
 }
 
+function parseTimezoneOffsetMs(tz: string): number {
+    if (tz === 'Z') return 0;
+    const sign = tz[0] === '+' ? 1 : -1;
+    const hours = Number(tz.slice(1, 3));
+    const minutes = Number(tz.slice(3, 5));
+    // RFC: local time = UTC + offset => UTC = local - offset
+    return -sign * (hours * 60 + minutes) * 60_000;
+}
+
 export function decodeTime(node: DerNode): Date {
     const str = node.content.toString('ascii');
     if (node.tag === TAG.UTC_TIME) {
-        // YYMMDDHHMM[SS]Z
-        const m = /^(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})?Z$/.exec(str);
+        // YYMMDDHHMM[SS](Z|±HHMM)
+        const m = /^(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})?(Z|[+-]\d{4})$/.exec(str);
         if (!m) throw new Error(`Invalid UTCTime: ${str}`);
         const yy = Number(m[1]);
         const year = yy >= 50 ? 1900 + yy : 2000 + yy;
-        return new Date(
-            Date.UTC(year, Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6] ?? '0')),
+        const utcMs = Date.UTC(
+            year,
+            Number(m[2]) - 1,
+            Number(m[3]),
+            Number(m[4]),
+            Number(m[5]),
+            Number(m[6] ?? '0'),
         );
+        return new Date(utcMs + parseTimezoneOffsetMs(m[7]!));
     }
     if (node.tag === TAG.GENERALIZED_TIME) {
-        // YYYYMMDDHHMMSS[.fff]Z
-        const m = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?:\.(\d+))?Z$/.exec(str);
+        // YYYYMMDDHHMMSS[.fff](Z|±HHMM)
+        const m = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?:\.(\d+))?(Z|[+-]\d{4})$/.exec(str);
         if (!m) throw new Error(`Invalid GeneralizedTime: ${str}`);
         const ms = m[7] ? Number(m[7].padEnd(3, '0').slice(0, 3)) : 0;
-        return new Date(
-            Date.UTC(
-                Number(m[1]),
-                Number(m[2]) - 1,
-                Number(m[3]),
-                Number(m[4]),
-                Number(m[5]),
-                Number(m[6]),
-                ms,
-            ),
+        const utcMs = Date.UTC(
+            Number(m[1]),
+            Number(m[2]) - 1,
+            Number(m[3]),
+            Number(m[4]),
+            Number(m[5]),
+            Number(m[6]),
+            ms,
         );
+        return new Date(utcMs + parseTimezoneOffsetMs(m[8]!));
     }
     throw new Error(`Unexpected time tag: 0x${node.tag.toString(16)}`);
 }

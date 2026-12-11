@@ -45,23 +45,29 @@ function resolveSignatureDigestAlg(sigAlgOid: string, params?: DerNode): HashAlg
                     }
                 }
             }
-            return 'sha256';
+            // RFC 4055 §3.1: default hashAlgorithm when omitted is SHA-1
+            return 'sha1';
         }
         default:
             return undefined;
     }
 }
 
+const OID_CRL_DELTA_INDICATOR = '2.5.29.27';
+const OID_CRL_ISSUING_DIST_POINT = '2.5.29.28';
+
 function verifyAsn1Signature(
     tbsBytes: Buffer,
     sigAlgNode: DerNode,
     sigBitStringNode: DerNode,
     signerCert: ParsedCertificate,
+    allowWeakAlgorithms = false,
 ): boolean {
     if (!sigAlgNode.children[0]) return false;
     const sigAlgOid = decodeOid(sigAlgNode.children[0]!);
     const digestAlg = resolveSignatureDigestAlg(sigAlgOid, sigAlgNode.children[1]);
     if (!digestAlg) return false;
+    if (!allowWeakAlgorithms && digestAlg === 'sha1') return false;
 
     const sigBytes = decodeBitString(sigBitStringNode);
     if (sigAlgOid === OID.RSASSA_PSS) {
@@ -80,6 +86,44 @@ function verifyAsn1Signature(
 }
 
 /**
+ * Checks TBSCertList [0] EXPLICIT crlExtensions for delta-CRL or partitioned/indirect IDP
+ * so incomplete CRLs never produce a false "good" determination (RFC 5280 §5.2.4, §5.2.5).
+ */
+function hasUnsupportedCrlScopeExtension(tbsCertList: DerNode, startIdx: number): boolean {
+    for (let i = startIdx; i < tbsCertList.children.length; i++) {
+        const child = tbsCertList.children[i]!;
+        if (child.tagClass === 2 && child.tagNumber === 0 && child.children[0]) {
+            const extSeq = child.children[0]!;
+            for (const ext of extSeq.children) {
+                if (ext.children.length < 2) continue;
+                const extOid = decodeOid(ext.children[0]!);
+                if (extOid === OID_CRL_DELTA_INDICATOR) {
+                    return true; // Delta CRL is incomplete on its own
+                }
+                if (extOid === OID_CRL_ISSUING_DIST_POINT) {
+                    const valNode =
+                        ext.children.length >= 3 && ext.children[1]!.tag === TAG.BOOLEAN
+                            ? ext.children[2]!
+                            : ext.children[1]!;
+                    try {
+                        const idp = decodeDer(valNode.content);
+                        for (const field of idp.children) {
+                            // [1] onlyContainsUserCerts, [2] onlyContainsCACerts, [3] onlySomeReasons, [4] indirectCRL, [5] onlyContainsAttributeCerts
+                            if (field.tagClass === 2 && field.tagNumber >= 1 && field.tagNumber <= 5) {
+                                return true;
+                            }
+                        }
+                    } catch {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+/**
  * Parses and cryptographically verifies an RFC 5280 X.509 CRL (CertificateList)
  * against `issuerCert` and checks whether `subjectCert` is revoked.
  */
@@ -87,6 +131,7 @@ export function verifyCrlForCertificate(
     crlDer: Buffer,
     subjectCert: ParsedCertificate,
     issuerCert: ParsedCertificate,
+    options?: { allowWeakAlgorithms?: boolean },
 ): RevocationCheckResult | undefined {
     try {
         const root = decodeDer(crlDer);
@@ -136,6 +181,7 @@ export function verifyCrlForCertificate(
             sigAlgNode,
             sigValNode,
             issuerCert,
+            Boolean(options?.allowWeakAlgorithms),
         );
         if (!signatureValid) {
             return {
@@ -145,6 +191,18 @@ export function verifyCrlForCertificate(
                 thisUpdate,
                 nextUpdate,
                 error: 'CRL cryptographic signature verification failed',
+            };
+        }
+
+        // Reject delta-CRLs and partitioned/indirect CRLs (RFC 5280 §5.2.4, §5.2.5)
+        if (hasUnsupportedCrlScopeExtension(tbsCertList, idx)) {
+            return {
+                status: 'unknown',
+                source: 'crl',
+                signatureValid: true,
+                thisUpdate,
+                nextUpdate,
+                error: 'CRL is a delta-CRL or partitioned/indirect CRL (incomplete scope)',
             };
         }
 
@@ -189,6 +247,7 @@ export function verifyOcspForCertificate(
     ocspDer: Buffer,
     subjectCert: ParsedCertificate,
     issuerCert: ParsedCertificate,
+    options?: { allowWeakAlgorithms?: boolean },
 ): RevocationCheckResult | undefined {
     try {
         const root = decodeDer(ocspDer);
@@ -265,31 +324,6 @@ export function verifyOcspForCertificate(
 
         if (!matchedSingle) return undefined;
 
-        // Verify OCSP responder signature (RFC 6960 §4.2.2.2):
-        // Either signed directly by issuerCert, or by a delegated responder cert issued by issuerCert with id-kp-OCSPSigning EKU
-        let signatureValid = verifyAsn1Signature(
-            tbsResponseData.bytes,
-            sigAlgNode,
-            sigValNode,
-            issuerCert,
-        );
-        if (!signatureValid) {
-            for (const rc of responderCerts) {
-                const isAuthorizedDelegated =
-                    rc.extendedKeyUsage.includes(OID.EKU_OCSP_SIGNING) &&
-                    rc.x509.checkIssued(issuerCert.x509) &&
-                    rc.x509.verify(issuerCert.x509.publicKey);
-                const isSameAsIssuer = rc.fingerprint256 === issuerCert.fingerprint256;
-                if (
-                    (isAuthorizedDelegated || isSameAsIssuer) &&
-                    verifyAsn1Signature(tbsResponseData.bytes, sigAlgNode, sigValNode, rc)
-                ) {
-                    signatureValid = true;
-                    break;
-                }
-            }
-        }
-
         const certStatusNode = matchedSingle.children[1]!;
         const thisUpdate = decodeTime(matchedSingle.children[2]!);
         let nextUpdate: Date | undefined;
@@ -299,6 +333,43 @@ export function verifyOcspForCertificate(
             matchedSingle.children[3]?.children[0]
         ) {
             nextUpdate = decodeTime(matchedSingle.children[3]!.children[0]!);
+        }
+
+        // Verify OCSP responder signature (RFC 6960 §4.2.2.2):
+        // Either signed directly by issuerCert, or by a delegated responder cert issued by issuerCert
+        // with id-kp-OCSPSigning EKU and valid at thisUpdate
+        let signatureValid = verifyAsn1Signature(
+            tbsResponseData.bytes,
+            sigAlgNode,
+            sigValNode,
+            issuerCert,
+            Boolean(options?.allowWeakAlgorithms),
+        );
+        if (!signatureValid) {
+            for (const rc of responderCerts) {
+                const responderTimeValid =
+                    thisUpdate.getTime() >= rc.validFrom.getTime() &&
+                    thisUpdate.getTime() <= rc.validTo.getTime();
+                const isAuthorizedDelegated =
+                    responderTimeValid &&
+                    rc.extendedKeyUsage.includes(OID.EKU_OCSP_SIGNING) &&
+                    rc.x509.checkIssued(issuerCert.x509) &&
+                    rc.x509.verify(issuerCert.x509.publicKey);
+                const isSameAsIssuer = rc.fingerprint256 === issuerCert.fingerprint256;
+                if (
+                    (isAuthorizedDelegated || isSameAsIssuer) &&
+                    verifyAsn1Signature(
+                        tbsResponseData.bytes,
+                        sigAlgNode,
+                        sigValNode,
+                        rc,
+                        Boolean(options?.allowWeakAlgorithms),
+                    )
+                ) {
+                    signatureValid = true;
+                    break;
+                }
+            }
         }
 
         if (!signatureValid) {

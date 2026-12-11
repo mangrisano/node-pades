@@ -9,9 +9,11 @@ import {
     encodePdfLiteralString,
     extractDictEntry,
     extractDssInfo,
+    extractExistingSignatures,
     formatPdfDate,
     getObjectBody,
     getPageDimensions,
+    getStreamBytes,
     parsePdfDocument,
     parseRef,
     parseRefArray,
@@ -66,6 +68,26 @@ export function prepareIncrementalSignature(
     options: PrepareSignatureOptions,
 ): PreparedSignaturePdf {
     const doc = parsePdfDocument(originalPdf);
+    if (doc.isEncrypted) {
+        throw new Error('Encrypted PDFs (/Encrypt) are not supported for signing');
+    }
+
+    // Enforce ISO 32000-1 /DocMDP certification rules before modifying the document
+    const existingSigs = extractExistingSignatures(doc);
+    if (options.type === 'Sig') {
+        const lockedByP1 = existingSigs.some((s) => s.docMdpPermission === 1);
+        if (lockedByP1) {
+            throw new Error(
+                'Document is certified with DocMDP P=1 (no changes permitted); cannot add another signature',
+            );
+        }
+        if (options.docMdpPermission !== undefined && existingSigs.length > 0) {
+            throw new Error(
+                'Cannot add a DocMDP certification signature to a document that already contains signatures',
+            );
+        }
+    }
+
     let nextObjNum = doc.maxObjNum + 1;
     const allocateObjNum = (): number => nextObjNum++;
 
@@ -82,38 +104,72 @@ export function prepareIncrementalSignature(
 
     const newObjects: PdfIndirectObject[] = [];
 
-    // Resolve visible signature coordinates into PDF bottom-left points
+    // Resolve visible signature coordinates into PDF bottom-left points (accounting for page /Rotate)
     let resolvedVisibleRect: [number, number, number, number] | undefined;
+    let appearanceBoxSize: [number, number] | undefined;
+    let pageRotate = 0;
     if (options.visible) {
         const pageDims = getPageDimensions(doc, targetPageRef);
+        pageRotate = pageDims.rotate;
+        const isSwapped = pageRotate === 90 || pageRotate === 270;
+        const viewW = isSwapped ? pageDims.height : pageDims.width;
+        const viewH = isSwapped ? pageDims.width : pageDims.height;
+
         let [x, y, w, h] = options.visible.rect;
         if (options.visible.units === 'percent') {
-            x = x * pageDims.width;
-            y = y * pageDims.height;
-            w = w * pageDims.width;
-            h = h * pageDims.height;
+            x = x * viewW;
+            y = y * viewH;
+            w = w * viewW;
+            h = h * viewH;
         }
-        const pdfX = pageDims.originX + x;
-        const pdfY =
-            options.visible.origin === 'top-left'
-                ? pageDims.originY + (pageDims.height - y - h)
-                : pageDims.originY + y;
+        // Convert visual coordinates to visual bottom-left (vx, vy)
+        const vx = x;
+        const vy = options.visible.origin === 'top-left' ? viewH - y - h : y;
+        appearanceBoxSize = [Number(w.toFixed(2)), Number(h.toFixed(2))];
+
+        // Map visual bottom-left rectangle into unrotated PDF user space
+        let pdfX: number;
+        let pdfY: number;
+        let pdfW: number;
+        let pdfH: number;
+        if (pageRotate === 90) {
+            pdfX = pageDims.originX + vy;
+            pdfY = pageDims.originY + (pageDims.height - vx - w);
+            pdfW = h;
+            pdfH = w;
+        } else if (pageRotate === 180) {
+            pdfX = pageDims.originX + (pageDims.width - vx - w);
+            pdfY = pageDims.originY + (pageDims.height - vy - h);
+            pdfW = w;
+            pdfH = h;
+        } else if (pageRotate === 270) {
+            pdfX = pageDims.originX + (pageDims.width - vy - h);
+            pdfY = pageDims.originY + vx;
+            pdfW = h;
+            pdfH = w;
+        } else {
+            pdfX = pageDims.originX + vx;
+            pdfY = pageDims.originY + vy;
+            pdfW = w;
+            pdfH = h;
+        }
         resolvedVisibleRect = [
             Number(pdfX.toFixed(2)),
             Number(pdfY.toFixed(2)),
-            Number(w.toFixed(2)),
-            Number(h.toFixed(2)),
+            Number(pdfW.toFixed(2)),
+            Number(pdfH.toFixed(2)),
         ];
     }
 
     // 1. Appearance stream (/AP /N) — visible appearance or empty Form XObject (ISO 19005 PDF/A compliance)
     let appearanceObjNum: number;
-    if (options.visible && resolvedVisibleRect) {
+    if (options.visible && resolvedVisibleRect && appearanceBoxSize) {
         const ap = buildVisibleSignatureAppearance(
-            { ...options.visible, rect: resolvedVisibleRect },
+            { ...options.visible, rect: [0, 0, appearanceBoxSize[0], appearanceBoxSize[1]] },
             allocateObjNum,
             options.defaultVisibleTextLines ?? [],
             Boolean(options.pdfA),
+            pageRotate,
         );
         appearanceObjNum = ap.appearanceObjNum;
         newObjects.push(...ap.objects);
@@ -251,19 +307,15 @@ export function prepareIncrementalSignature(
             }
         }
         if (options.type === 'DocTimeStamp') {
-            updatedCatalogBody = setDictEntry(
-                updatedCatalogBody,
-                'Extensions',
-                '<< /ADBE << /BaseVersion /1.7 /ExtensionLevel 8 >> >>',
-            );
+            updatedCatalogBody = mergeAdbeExtension(doc, updatedCatalogBody, 8);
             catalogModified = true;
         }
         if (options.docMdpPermission !== undefined) {
-            updatedCatalogBody = setDictEntry(
-                updatedCatalogBody,
-                'Perms',
-                `<< /DocMDP ${sigObjNum} 0 R >>`,
-            );
+            const existingPerms = extractDictEntry(updatedCatalogBody, 'Perms');
+            const mergedPerms = existingPerms
+                ? setDictEntry(existingPerms, 'DocMDP', `${sigObjNum} 0 R`)
+                : `<< /DocMDP ${sigObjNum} 0 R >>`;
+            updatedCatalogBody = setDictEntry(updatedCatalogBody, 'Perms', mergedPerms);
             catalogModified = true;
         }
         if (catalogModified) {
@@ -280,18 +332,14 @@ export function prepareIncrementalSignature(
         });
         updatedCatalogBody = setDictEntry(updatedCatalogBody, 'AcroForm', `${acroObjNum} 0 R`);
         if (options.type === 'DocTimeStamp') {
-            updatedCatalogBody = setDictEntry(
-                updatedCatalogBody,
-                'Extensions',
-                '<< /ADBE << /BaseVersion /1.7 /ExtensionLevel 8 >> >>',
-            );
+            updatedCatalogBody = mergeAdbeExtension(doc, updatedCatalogBody, 8);
         }
         if (options.docMdpPermission !== undefined) {
-            updatedCatalogBody = setDictEntry(
-                updatedCatalogBody,
-                'Perms',
-                `<< /DocMDP ${sigObjNum} 0 R >>`,
-            );
+            const existingPerms = extractDictEntry(updatedCatalogBody, 'Perms');
+            const mergedPerms = existingPerms
+                ? setDictEntry(existingPerms, 'DocMDP', `${sigObjNum} 0 R`)
+                : `<< /DocMDP ${sigObjNum} 0 R >>`;
+            updatedCatalogBody = setDictEntry(updatedCatalogBody, 'Perms', mergedPerms);
         }
         newObjects.push({
             objNum: doc.rootRef.objNum,
@@ -388,6 +436,9 @@ export function appendDssIncrementalUpdate(
     vriEntries: VriEntryInput[] = [],
 ): Buffer {
     const doc = parsePdfDocument(originalPdf);
+    if (doc.isEncrypted) {
+        throw new Error('Encrypted PDFs (/Encrypt) are not supported for LTV/DSS updates');
+    }
     let nextObjNum = doc.maxObjNum + 1;
     const allocateObjNum = (): number => nextObjNum++;
 
@@ -405,8 +456,24 @@ export function appendDssIncrementalUpdate(
         return objNum;
     };
 
-    // Deduplicate new streams by hex content within this update
+    // Pre-populate streamCache with existing /DSS streams so repeated addLtv() calls never re-embed duplicates
     const streamCache = new Map<string, number>();
+    const existingCertObjNums = new Set<number>();
+    const existingOcspObjNums = new Set<number>();
+    const existingCrlObjNums = new Set<number>();
+    const indexExistingStreams = (refs: PdfRef[], targetSet: Set<number>): void => {
+        for (const r of refs) {
+            targetSet.add(r.objNum);
+            const bytes = getStreamBytes(doc, r.objNum);
+            if (bytes && bytes.length > 0) {
+                streamCache.set(bytes.toString('hex'), r.objNum);
+            }
+        }
+    };
+    indexExistingStreams(existingDss.certsRefs, existingCertObjNums);
+    indexExistingStreams(existingDss.ocspsRefs, existingOcspObjNums);
+    indexExistingStreams(existingDss.crlsRefs, existingCrlObjNums);
+
     const getOrCreateStream = (data: Buffer): number => {
         const key = data.toString('hex');
         const existing = streamCache.get(key);
@@ -416,13 +483,22 @@ export function appendDssIncrementalUpdate(
         return created;
     };
 
-    const newCertRefs = bundle.certs.map((c) => `${getOrCreateStream(c)} 0 R`);
-    const newOcspRefs = bundle.ocsps.map((o) => `${getOrCreateStream(o)} 0 R`);
-    const newCrlRefs = bundle.crls.map((c) => `${getOrCreateStream(c)} 0 R`);
+    const mergeUniqueRefs = (existingRefs: PdfRef[], existingSet: Set<number>, items: Buffer[]): string[] => {
+        const out = existingRefs.map((r) => `${r.objNum} ${r.genNum} R`);
+        const seen = new Set(existingSet);
+        for (const item of items) {
+            const objNum = getOrCreateStream(item);
+            if (!seen.has(objNum)) {
+                seen.add(objNum);
+                out.push(`${objNum} 0 R`);
+            }
+        }
+        return out;
+    };
 
-    const allCertRefs = [...existingDss.certsRefs.map((r) => `${r.objNum} ${r.genNum} R`), ...newCertRefs];
-    const allOcspRefs = [...existingDss.ocspsRefs.map((r) => `${r.objNum} ${r.genNum} R`), ...newOcspRefs];
-    const allCrlRefs = [...existingDss.crlsRefs.map((r) => `${r.objNum} ${r.genNum} R`), ...newCrlRefs];
+    const allCertRefs = mergeUniqueRefs(existingDss.certsRefs, existingCertObjNums, bundle.certs);
+    const allOcspRefs = mergeUniqueRefs(existingDss.ocspsRefs, existingOcspObjNums, bundle.ocsps);
+    const allCrlRefs = mergeUniqueRefs(existingDss.crlsRefs, existingCrlObjNums, bundle.crls);
 
     // Build /VRI entries
     let vriDictStr = existingDss.vriDictRaw ?? '<< >>';
@@ -469,12 +545,9 @@ export function appendDssIncrementalUpdate(
         updatedCatalog = setDictEntry(updatedCatalog, 'DSS', `${dssObjNum} 0 R`);
         catalogChanged = true;
     }
-    if (!extractDictEntry(updatedCatalog, 'Extensions')) {
-        updatedCatalog = setDictEntry(
-            updatedCatalog,
-            'Extensions',
-            '<< /ADBE << /BaseVersion /1.7 /ExtensionLevel 5 >> >>',
-        );
+    const mergedCatalog = mergeAdbeExtension(doc, updatedCatalog, 5);
+    if (mergedCatalog !== updatedCatalog) {
+        updatedCatalog = mergedCatalog;
         catalogChanged = true;
     }
     if (catalogChanged) {
@@ -485,6 +558,39 @@ export function appendDssIncrementalUpdate(
     }
 
     return appendIncrementalUpdate(doc, newObjects, allocateObjNum);
+}
+
+function mergeAdbeExtension(doc: ParsedPdfDocument, catalogBody: string, level: number): string {
+    const existingExtRaw = extractDictEntry(catalogBody, 'Extensions');
+    let existingExtDict: string | undefined;
+    if (existingExtRaw) {
+        const extRef = parseRef(existingExtRaw);
+        const resolved = extRef ? getObjectBody(doc, extRef.objNum) : existingExtRaw;
+        if (resolved && resolved.trim().startsWith('<<')) {
+            existingExtDict = resolved;
+        }
+    }
+
+    let effectiveLevel = level;
+    if (existingExtDict) {
+        const existingAdbe = extractDictEntry(existingExtDict, 'ADBE');
+        if (existingAdbe) {
+            const lvlMatch = /\/ExtensionLevel\s+(\d+)\b/.exec(existingAdbe);
+            if (lvlMatch) {
+                const currentLevel = parseInt(lvlMatch[1]!, 10);
+                if (currentLevel >= effectiveLevel) {
+                    return catalogBody; // Never downgrade an existing ADBE ExtensionLevel
+                }
+            }
+        }
+    }
+
+    const adbeDict = `<< /BaseVersion /1.7 /ExtensionLevel ${effectiveLevel} >>`;
+    if (existingExtDict) {
+        const merged = setDictEntry(existingExtDict, 'ADBE', adbeDict);
+        return setDictEntry(catalogBody, 'Extensions', merged);
+    }
+    return setDictEntry(catalogBody, 'Extensions', `<< /ADBE ${adbeDict} >>`);
 }
 
 /**
@@ -507,14 +613,16 @@ function appendIncrementalUpdate(
         currentOffset += nl.length;
     }
 
-    const offsets = new Map<number, number>();
+    const offsets = new Map<number, { offset: number; genNum: number }>();
     let highestObjNum = doc.maxObjNum;
 
     for (const obj of objects) {
-        offsets.set(obj.objNum, currentOffset);
+        const existing = doc.xref.get(obj.objNum);
+        const genNum = existing?.type === 'offset' ? existing.genNum : 0;
+        offsets.set(obj.objNum, { offset: currentOffset, genNum });
         if (obj.objNum > highestObjNum) highestObjNum = obj.objNum;
 
-        const header = Buffer.from(`${obj.objNum} 0 obj\n`, 'latin1');
+        const header = Buffer.from(`${obj.objNum} ${genNum} obj\n`, 'latin1');
         const footer = Buffer.from('\nendobj\n', 'latin1');
         chunks.push(header, obj.content, footer);
         currentOffset += header.length + obj.content.length + footer.length;
@@ -537,8 +645,10 @@ function appendIncrementalUpdate(
             }
             xrefLines.push(`${start} ${count}`);
             for (let j = 0; j < count; j++) {
-                const off = offsets.get(start + j)!;
-                xrefLines.push(`${String(off).padStart(10, '0')} 00000 n `);
+                const entry = offsets.get(start + j)!;
+                xrefLines.push(
+                    `${String(entry.offset).padStart(10, '0')} ${String(entry.genNum).padStart(5, '0')} n `,
+                );
             }
             i += count;
         }
@@ -566,14 +676,17 @@ function appendIncrementalUpdate(
     // PDF 1.5+ Cross-Reference Stream
     const xrefStreamObjNum = allocateObjNum();
     const xrefStreamOffset = currentOffset;
-    offsets.set(xrefStreamObjNum, xrefStreamOffset);
+    offsets.set(xrefStreamObjNum, { offset: xrefStreamOffset, genNum: 0 });
     if (xrefStreamObjNum > highestObjNum) highestObjNum = xrefStreamObjNum;
 
     const allXrefObjNums = [...offsets.keys()].sort((a, b) => a - b);
     const indexArray: number[] = [];
     const entryBuffers: Buffer[] = [];
 
-    // Use /W [1 4 2] (type 1 byte, offset 4 bytes big-endian, gen 2 bytes)
+    // Use 4-byte offsets normally, or 8-byte offsets if document exceeds 4 GiB
+    const offsetWidth = xrefStreamOffset > 0xffffffff ? 8 : 4;
+    const rowSize = 1 + offsetWidth + 2;
+
     let idx = 0;
     while (idx < allXrefObjNums.length) {
         const start = allXrefObjNums[idx]!;
@@ -583,11 +696,15 @@ function appendIncrementalUpdate(
         }
         indexArray.push(start, count);
         for (let j = 0; j < count; j++) {
-            const off = offsets.get(start + j)!;
-            const row = Buffer.alloc(7);
+            const entry = offsets.get(start + j)!;
+            const row = Buffer.alloc(rowSize);
             row[0] = 1; // type 1 = uncompressed object at byte offset
-            row.writeUInt32BE(off, 1);
-            row.writeUInt16BE(0, 5);
+            if (offsetWidth === 8) {
+                row.writeBigUInt64BE(BigInt(entry.offset), 1);
+            } else {
+                row.writeUInt32BE(entry.offset, 1);
+            }
+            row.writeUInt16BE(entry.genNum, 1 + offsetWidth);
             entryBuffers.push(row);
         }
         idx += count;
@@ -599,7 +716,7 @@ function appendIncrementalUpdate(
     const dictEntries: string[] = [
         '/Type /XRef',
         `/Size ${newSize}`,
-        '/W [1 4 2]',
+        `/W [1 ${offsetWidth} 2]`,
         `/Index [${indexArray.join(' ')}]`,
         `/Root ${doc.rootRef.objNum} ${doc.rootRef.genNum} R`,
         `/Prev ${doc.lastStartXref}`,

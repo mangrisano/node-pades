@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import {
+    TAG,
     encodeAlgorithmIdentifier,
     encodeContext,
     encodeInteger,
@@ -10,7 +11,9 @@ import {
 } from '../asn1/der.js';
 import { OID, hashByteLength, hashNameToOid, type HashAlgorithmName } from '../asn1/oids.js';
 import { buildEssCertIdV2, parseCertificate, type ParsedCertificate } from '../asn1/x509.js';
+import { PadesError } from '../errors.js';
 import type { SignatureAlgorithm, Signer } from '../pades/types.js';
+import { parseCmsSignedData, verifyCmsCrypto } from './parser.js';
 
 export interface BuildPadesCmsOptions {
     /** Digest of the PDF ByteRange bytes */
@@ -43,7 +46,8 @@ export interface BuildPadesCmsResult {
 function inferSignatureAlgorithm(cert: ParsedCertificate): SignatureAlgorithm {
     const keyType = cert.x509.publicKey.asymmetricKeyType;
     if (keyType === 'ec') return 'ecdsa';
-    if (keyType === 'rsa' || keyType === 'rsa-pss') return 'rsa-pkcs1v15';
+    if (keyType === 'rsa-pss') return 'rsa-pss';
+    if (keyType === 'rsa') return 'rsa-pkcs1v15';
     throw new Error(`Unsupported signer certificate public key type: ${String(keyType)}`);
 }
 
@@ -87,6 +91,23 @@ function encodeSignatureAlgorithmIdentifier(
 
 function encodeAttribute(oid: string, values: Buffer[]): Buffer {
     return encodeSequence([encodeOid(oid), encodeSet(values)]);
+}
+
+/**
+ * Normalizes IEEE P1363 raw ECDSA signatures (r || s of 64/96/132 bytes, as returned by WebCrypto / Azure Key Vault)
+ * into ASN.1 DER SEQUENCE { r INTEGER, s INTEGER } required by CMS (RFC 5753).
+ */
+function normalizeEcdsaSignatureToDer(sig: Buffer): Buffer {
+    if (sig.length > 0 && sig[0] === TAG.SEQUENCE) {
+        return sig;
+    }
+    if (sig.length === 64 || sig.length === 96 || sig.length === 132) {
+        const half = sig.length / 2;
+        const r = sig.subarray(0, half);
+        const s = sig.subarray(half);
+        return encodeSequence([encodeInteger(r), encodeInteger(s)]);
+    }
+    return sig;
 }
 
 /**
@@ -134,16 +155,23 @@ export async function buildPadesCms(options: BuildPadesCmsOptions): Promise<Buil
 
     // 2. Call the custom async signer
     const signedAttrsDigest = createHash(hashAlgorithm).update(signedAttrsSetDer).digest();
-    const signatureValue = await signer.sign({
+    const rawSignatureValue = await signer.sign({
         signedAttrsDer: signedAttrsSetDer,
         digest: signedAttrsDigest,
         hashAlgorithm,
         signatureAlgorithm,
     });
 
-    if (!Buffer.isBuffer(signatureValue) || signatureValue.length === 0) {
-        throw new Error('Signer returned an empty or invalid signature buffer');
+    if (!Buffer.isBuffer(rawSignatureValue) || rawSignatureValue.length === 0) {
+        throw new PadesError('Signer returned an empty or invalid signature buffer', {
+            code: 'SIGNER_ERROR',
+        });
     }
+
+    const signatureValue =
+        signatureAlgorithm === 'ecdsa'
+            ? normalizeEcdsaSignatureToDer(rawSignatureValue)
+            : rawSignatureValue;
 
     // 3. Optional PAdES B-T unsigned attribute: id-aa-signatureTimeStampToken
     let unsignedAttrsImplicit1: Buffer | undefined;
@@ -189,7 +217,9 @@ export async function buildPadesCms(options: BuildPadesCmsOptions): Promise<Buil
     // RFC 5652 §5.1: SignedData version MUST be 3 if any SignerInfo is version 3
     const signedDataVersion = signerInfoVersion === 3 ? 3 : 1;
     const encapContentInfo = encodeSequence([encodeOid(OID.DATA)]);
-    const certificatesImplicit0 = encodeContext(0, Buffer.concat(embeddedCertsDer), true);
+    // X.690 §11.6: CertificateSet is [0] IMPLICIT SET OF CertificateChoices — sort DER lexicographically
+    const sortedCertsDer = [...embeddedCertsDer].sort((a, b) => Buffer.compare(a, b));
+    const certificatesImplicit0 = encodeContext(0, Buffer.concat(sortedCertsDer), true);
 
     const signedData = encodeSequence([
         encodeInteger(signedDataVersion),
@@ -199,11 +229,19 @@ export async function buildPadesCms(options: BuildPadesCmsOptions): Promise<Buil
         encodeSet([signerInfo]), // signerInfos
     ]);
 
-    // 6. Wrap in ContentInfo
+    // 6. Wrap in ContentInfo and self-verify produced signature against signer certificate
     const cmsDer = encodeSequence([
         encodeOid(OID.SIGNED_DATA),
         encodeContext(0, signedData, true),
     ]);
+
+    if (!verifyCmsCrypto(parseCmsSignedData(cmsDer))) {
+        throw new PadesError(
+            'Signer produced a signature that failed cryptographic verification against its certificate ' +
+                '(check signing key, hash algorithm, or RSA-PSS/ECDSA encoding)',
+            { code: 'SIGNER_ERROR' },
+        );
+    }
 
     return {
         cmsDer,

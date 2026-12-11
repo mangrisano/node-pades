@@ -1,9 +1,39 @@
 import { inflateSync } from 'node:zlib';
+import {
+    extractDictEntry,
+    findDictEntrySpan,
+    parseDictEntries,
+    parseNumberArray,
+    parseRef,
+    parseRefArray,
+    readBalancedDict,
+    setDictEntry,
+    type PdfRef,
+} from './dict.js';
+import {
+    applyPngUnfilter,
+    decodePdfString,
+    encodePdfLiteralString,
+    encodeWinAnsiPdfLiteralString,
+    formatPdfDate,
+} from './encoding.js';
 
-export interface PdfRef {
-    objNum: number;
-    genNum: number;
-}
+export {
+    applyPngUnfilter,
+    decodePdfString,
+    encodePdfLiteralString,
+    encodeWinAnsiPdfLiteralString,
+    extractDictEntry,
+    findDictEntrySpan,
+    formatPdfDate,
+    parseDictEntries,
+    parseNumberArray,
+    parseRef,
+    parseRefArray,
+    readBalancedDict,
+    setDictEntry,
+    type PdfRef,
+};
 
 export type XrefEntry =
     | { type: 'free' }
@@ -20,6 +50,18 @@ export interface ParsedPdfDocument {
     trailerDict: string;
     infoRef?: PdfRef;
     idEntry?: string;
+    /** True if the PDF trailer declares an /Encrypt dictionary */
+    isEncrypted: boolean;
+    /** Byte offsets of all actual xref tables/streams visited in the startxref -> /Prev chain */
+    xrefOffsets: Set<number>;
+    /** Object numbers of actual XRef stream objects visited in the startxref -> /Prev chain */
+    xrefStreamObjNums: Set<number>;
+    /** Declared /Size of the latest trailer (minimum object number for new objects in subsequent revisions) */
+    size: number;
+    /** Cumulative decompressed byte counter across all streams in this document (zip-bomb protection) */
+    inflatedBytesTotal: number;
+    /** Per-document cache of decompressed /ObjStm streams (avoids module-level global state) */
+    objStmCache: Map<number, Map<number, string>>;
 }
 
 export interface ExtractedPdfSignature {
@@ -28,6 +70,8 @@ export interface ExtractedPdfSignature {
     type: string;
     subFilter: string;
     byteRange: [number, number, number, number];
+    /** Exact byte span [startOf'<', byteAfter'>'] of /Contents in the PDF buffer, if resolvable */
+    contentsSpan?: [number, number];
     contentsDer: Buffer;
     contentsHexRaw: string;
     reason?: string;
@@ -67,19 +111,42 @@ export function parsePdfDocument(pdf: Buffer): ParsedPdfDocument {
     let maxObjNum = 0;
 
     const visited = new Set<number>();
+    const xrefStreamObjNums = new Set<number>();
     let currentXrefOffset: number | undefined = startXref;
     let isFirst = true;
 
     while (currentXrefOffset !== undefined && !visited.has(currentXrefOffset)) {
         visited.add(currentXrefOffset);
         const section = parseXrefSection(pdf, currentXrefOffset);
+        if (section.xrefStreamObjNum !== undefined) {
+            xrefStreamObjNums.add(section.xrefStreamObjNum);
+        }
         if (isFirst) {
             usesXrefStream = section.isStream;
             firstTrailerDict = section.trailerDict;
             isFirst = false;
         }
-        // Older revisions must NOT overwrite newer entries
-        for (const [objNum, entry] of section.entries) {
+
+        // Build per-revision entries: in hybrid-reference PDFs, /XRefStm overrides
+        // the same revision's classic table entries (e.g. compressed objects in /ObjStm)
+        const revisionEntries = new Map<number, XrefEntry>(section.entries);
+        const xrefStmStr = extractDictEntry(section.trailerDict, 'XRefStm');
+        if (xrefStmStr) {
+            const stmOffset = parseInt(xrefStmStr.trim(), 10);
+            if (!Number.isNaN(stmOffset) && !visited.has(stmOffset)) {
+                visited.add(stmOffset);
+                const stmSection = parseXrefSection(pdf, stmOffset);
+                if (stmSection.xrefStreamObjNum !== undefined) {
+                    xrefStreamObjNums.add(stmSection.xrefStreamObjNum);
+                }
+                for (const [objNum, entry] of stmSection.entries) {
+                    revisionEntries.set(objNum, entry);
+                }
+            }
+        }
+
+        // Older revisions must NOT overwrite newer revisions
+        for (const [objNum, entry] of revisionEntries) {
             if (!xref.has(objNum)) {
                 xref.set(objNum, entry);
             }
@@ -92,21 +159,6 @@ export function parsePdfDocument(pdf: Buffer): ParsedPdfDocument {
             const size = parseInt(sizeStr.trim(), 10);
             if (!Number.isNaN(size) && size - 1 > maxObjNum) {
                 maxObjNum = size - 1;
-            }
-        }
-        // Also follow hybrid /XRefStm if present
-        const xrefStmStr = extractDictEntry(section.trailerDict, 'XRefStm');
-        if (xrefStmStr) {
-            const stmOffset = parseInt(xrefStmStr.trim(), 10);
-            if (!Number.isNaN(stmOffset) && !visited.has(stmOffset)) {
-                visited.add(stmOffset);
-                const stmSection = parseXrefSection(pdf, stmOffset);
-                for (const [objNum, entry] of stmSection.entries) {
-                    if (!xref.has(objNum)) {
-                        xref.set(objNum, entry);
-                    }
-                    if (objNum > maxObjNum) maxObjNum = objNum;
-                }
             }
         }
         const prevStr = extractDictEntry(section.trailerDict, 'Prev');
@@ -125,6 +177,10 @@ export function parsePdfDocument(pdf: Buffer): ParsedPdfDocument {
     const infoStr = extractDictEntry(firstTrailerDict, 'Info');
     const infoRef = infoStr ? parseRef(infoStr) : undefined;
     const idEntry = extractDictEntry(firstTrailerDict, 'ID');
+    const isEncrypted = Boolean(extractDictEntry(firstTrailerDict, 'Encrypt'));
+
+    const firstSizeStr = extractDictEntry(firstTrailerDict, 'Size');
+    const firstSize = firstSizeStr ? parseInt(firstSizeStr.trim(), 10) : maxObjNum + 1;
 
     return {
         pdf,
@@ -136,6 +192,12 @@ export function parsePdfDocument(pdf: Buffer): ParsedPdfDocument {
         trailerDict: firstTrailerDict,
         infoRef,
         idEntry,
+        isEncrypted,
+        xrefOffsets: visited,
+        xrefStreamObjNums,
+        size: Number.isNaN(firstSize) ? maxObjNum + 1 : Math.max(firstSize, maxObjNum + 1),
+        inflatedBytesTotal: 0,
+        objStmCache: new Map(),
     };
 }
 
@@ -156,7 +218,7 @@ function findLastStartXref(pdf: Buffer): number {
 function parseXrefSection(
     pdf: Buffer,
     offset: number,
-): { isStream: boolean; entries: Map<number, XrefEntry>; trailerDict: string } {
+): { isStream: boolean; entries: Map<number, XrefEntry>; trailerDict: string; xrefStreamObjNum?: number } {
     let pos = offset;
     while (pos < pdf.length && (pdf[pos] === 0x20 || pdf[pos] === 0x09 || pdf[pos] === 0x0a || pdf[pos] === 0x0d)) {
         pos++;
@@ -220,7 +282,11 @@ function parseClassicXrefTable(
 function parseXrefStream(
     pdf: Buffer,
     offset: number,
-): { isStream: boolean; entries: Map<number, XrefEntry>; trailerDict: string } {
+): { isStream: boolean; entries: Map<number, XrefEntry>; trailerDict: string; xrefStreamObjNum?: number } {
+    const objHeaderMatch = /^\s*(\d+)\s+\d+\s+obj\b/.exec(
+        pdf.subarray(offset, Math.min(pdf.length, offset + 48)).toString('latin1'),
+    );
+    const xrefStreamObjNum = objHeaderMatch ? parseInt(objHeaderMatch[1]!, 10) : undefined;
     const { dictStr, streamData } = readIndirectStreamObject(pdf, offset);
     const decoded = decodeStreamData(dictStr, streamData);
 
@@ -233,7 +299,13 @@ function parseXrefStream(
         throw new Error(`Invalid XRef stream /W: ${wStr}`);
     }
     const [w0, w1, w2] = wNums as [number, number, number];
+    if (w0 < 0 || w1 < 0 || w2 < 0 || w0 > 8 || w1 > 8 || w2 > 8) {
+        throw new Error(`Invalid XRef stream /W widths: ${wStr}`);
+    }
     const rowSize = w0 + w1 + w2;
+    if (rowSize === 0) {
+        throw new Error('Invalid XRef stream: /W row size cannot be 0');
+    }
 
     const sizeStr = extractDictEntry(dictStr, 'Size');
     const size = sizeStr ? parseInt(sizeStr.trim(), 10) : 0;
@@ -241,13 +313,19 @@ function parseXrefStream(
     const indexStr = extractDictEntry(dictStr, 'Index');
     const indexPairs = indexStr ? parseNumberArray(indexStr) : [0, size];
 
+    const MAX_XREF_ENTRIES = 2_000_000;
     const entries = new Map<number, XrefEntry>();
     let cursor = 0;
+    let totalEntries = 0;
     for (let p = 0; p + 1 < indexPairs.length; p += 2) {
         const firstObj = indexPairs[p]!;
         const count = indexPairs[p + 1]!;
+        if (count < 0) continue;
         for (let i = 0; i < count; i++) {
             if (cursor + rowSize > decoded.length) break;
+            if (++totalEntries > MAX_XREF_ENTRIES) {
+                throw new Error(`XRef stream exceeds maximum supported entry count (${MAX_XREF_ENTRIES})`);
+            }
             const fieldType = w0 === 0 ? 1 : readUIntBE(decoded, cursor, w0);
             const field2 = w1 === 0 ? 0 : readUIntBE(decoded, cursor + w0, w1);
             const field3 = w2 === 0 ? 0 : readUIntBE(decoded, cursor + w0 + w1, w2);
@@ -264,7 +342,7 @@ function parseXrefStream(
         }
     }
 
-    return { isStream: true, entries, trailerDict: dictStr };
+    return { isStream: true, entries, trailerDict: dictStr, xrefStreamObjNum };
 }
 
 function readUIntBE(buf: Buffer, offset: number, width: number): number {
@@ -275,11 +353,22 @@ function readUIntBE(buf: Buffer, offset: number, width: number): number {
     return val;
 }
 
-function decodeStreamData(dictStr: string, rawStream: Buffer): Buffer {
+const MAX_INFLATE_BYTES = 50 * 1024 * 1024; // 50 MiB per-stream zip-bomb protection
+const MAX_TOTAL_INFLATE_BYTES = 100 * 1024 * 1024; // 100 MiB cumulative per-document budget
+const MAX_DSS_STREAM_ENTRIES = 1000;
+
+function decodeStreamData(dictStr: string, rawStream: Buffer, doc?: ParsedPdfDocument): Buffer {
     const filter = extractDictEntry(dictStr, 'Filter');
     let data = rawStream;
     if (filter && filter.includes('FlateDecode')) {
-        data = inflateSync(rawStream);
+        const remaining = doc
+            ? Math.max(0, MAX_TOTAL_INFLATE_BYTES - doc.inflatedBytesTotal)
+            : MAX_INFLATE_BYTES;
+        const limit = Math.min(MAX_INFLATE_BYTES, remaining);
+        data = inflateSync(rawStream, { maxOutputLength: limit });
+        if (doc) {
+            doc.inflatedBytesTotal += data.length;
+        }
     }
 
     const decodeParms = extractDictEntry(dictStr, 'DecodeParms');
@@ -295,79 +384,29 @@ function decodeStreamData(dictStr: string, rawStream: Buffer): Buffer {
     return data;
 }
 
-export function applyPngUnfilter(data: Buffer, rowBytes: number, bpp = 1): Buffer {
-    const stride = rowBytes + 1;
-    const rows = Math.floor(data.length / stride);
-    const out = Buffer.alloc(rows * rowBytes);
-
-    for (let r = 0; r < rows; r++) {
-        const filterType = data[r * stride]!;
-        const inRow = r * stride + 1;
-        const outRow = r * rowBytes;
-
-        for (let c = 0; c < rowBytes; c++) {
-            const raw = data[inRow + c]!;
-            const a = c >= bpp ? out[outRow + c - bpp]! : 0;
-            const b = r > 0 ? out[outRow - rowBytes + c]! : 0;
-            const d = r > 0 && c >= bpp ? out[outRow - rowBytes + c - bpp]! : 0;
-
-            let val: number;
-            switch (filterType) {
-                case 0:
-                    val = raw;
-                    break;
-                case 1:
-                    val = (raw + a) & 0xff;
-                    break;
-                case 2:
-                    val = (raw + b) & 0xff;
-                    break;
-                case 3:
-                    val = (raw + Math.floor((a + b) / 2)) & 0xff;
-                    break;
-                case 4:
-                    val = (raw + paethPredictor(a, b, d)) & 0xff;
-                    break;
-                default:
-                    val = raw;
-            }
-            out[outRow + c] = val;
-        }
-    }
-    return out;
-}
-
-function paethPredictor(a: number, b: number, c: number): number {
-    const p = a + b - c;
-    const pa = Math.abs(p - a);
-    const pb = Math.abs(p - b);
-    const pc = Math.abs(p - c);
-    if (pa <= pb && pa <= pc) return a;
-    if (pb <= pc) return b;
-    return c;
-}
-
 function readIndirectStreamObject(
     pdf: Buffer,
     offset: number,
 ): { dictStr: string; streamData: Buffer } {
-    const headerSlice = pdf.subarray(offset, Math.min(pdf.length, offset + 4096)).toString('latin1');
-    const objIdx = headerSlice.indexOf('obj');
-    if (objIdx === -1) {
+    // Locate `stream` dynamically without capping dictionary header size at 4096 bytes
+    const streamMarker = Buffer.from('stream', 'ascii');
+    const objMarker = Buffer.from('obj', 'ascii');
+    const objAbsPos = pdf.indexOf(objMarker, offset);
+    if (objAbsPos === -1) {
         throw new Error(`Expected indirect object at offset ${offset}`);
     }
-    const dictStart = headerSlice.indexOf('<<', objIdx);
+    const streamSearchLimit = Math.min(pdf.length, objAbsPos + 1024 * 1024);
+    const streamIdx = pdf.indexOf(streamMarker, objAbsPos + 3);
+    if (streamIdx === -1 || streamIdx > streamSearchLimit) {
+        throw new Error(`Expected stream keyword at offset ${offset}`);
+    }
+    const headerSlice = pdf.subarray(objAbsPos, streamIdx).toString('latin1');
+    const dictStart = headerSlice.indexOf('<<');
     if (dictStart === -1) {
         throw new Error(`Expected dictionary in stream object at offset ${offset}`);
     }
     const dictStr = readBalancedDict(headerSlice, dictStart);
-    const afterDictPos = offset + dictStart + dictStr.length;
 
-    const streamMarker = Buffer.from('stream', 'ascii');
-    const streamIdx = pdf.indexOf(streamMarker, afterDictPos);
-    if (streamIdx === -1) {
-        throw new Error(`Expected stream keyword at offset ${offset}`);
-    }
     let dataStart = streamIdx + streamMarker.length;
     if (pdf[dataStart] === 0x0d && pdf[dataStart + 1] === 0x0a) {
         dataStart += 2;
@@ -398,7 +437,97 @@ function readIndirectStreamObject(
     return { dictStr, streamData: pdf.subarray(dataStart, dataEnd) };
 }
 
-const objStmCache = new WeakMap<Buffer, Map<number, Map<number, string>>>();
+function findEndObjOffset(pdf: Buffer, bodyStart: number): number {
+    let i = bodyStart;
+    const len = pdf.length;
+    while (i < len) {
+        const b = pdf[i]!;
+        // Skip literal string (...)
+        if (b === 0x28) {
+            let depth = 1;
+            i++;
+            while (i < len && depth > 0) {
+                if (pdf[i] === 0x5c) {
+                    i += 2;
+                    continue;
+                }
+                if (pdf[i] === 0x28) depth++;
+                else if (pdf[i] === 0x29) depth--;
+                i++;
+            }
+            continue;
+        }
+        // Skip comment %...\n
+        if (b === 0x25) {
+            while (i < len && pdf[i] !== 0x0a && pdf[i] !== 0x0d) i++;
+            continue;
+        }
+        // Skip stream ... endstream
+        if (
+            b === 0x73 && // 's'
+            i + 6 <= len &&
+            pdf[i + 1] === 0x74 &&
+            pdf[i + 2] === 0x72 &&
+            pdf[i + 3] === 0x65 &&
+            pdf[i + 4] === 0x61 &&
+            pdf[i + 5] === 0x6d &&
+            (i === bodyStart || isPdfByteDelimiter(pdf[i - 1]!)) &&
+            (pdf[i + 6] === 0x0a || pdf[i + 6] === 0x0d)
+        ) {
+            const endStreamIdx = pdf.indexOf(Buffer.from('endstream', 'ascii'), i + 6);
+            if (endStreamIdx === -1) return -1;
+            i = endStreamIdx + 9;
+            continue;
+        }
+        // Match keyword `endobj` bounded by delimiters
+        if (
+            b === 0x65 && // 'e'
+            i + 6 <= len &&
+            pdf[i + 1] === 0x6e &&
+            pdf[i + 2] === 0x64 &&
+            pdf[i + 3] === 0x6f &&
+            pdf[i + 4] === 0x62 &&
+            pdf[i + 5] === 0x6a &&
+            (i === bodyStart || isPdfByteDelimiter(pdf[i - 1]!)) &&
+            (i + 6 >= len || isPdfByteDelimiter(pdf[i + 6]!))
+        ) {
+            return i;
+        }
+        i++;
+    }
+    return -1;
+}
+
+function isPdfByteDelimiter(b: number): boolean {
+    return (
+        b === 0x20 ||
+        b === 0x09 ||
+        b === 0x0d ||
+        b === 0x0a ||
+        b === 0x0c ||
+        b === 0x00 ||
+        b === 0x28 ||
+        b === 0x29 ||
+        b === 0x3c ||
+        b === 0x3e ||
+        b === 0x5b ||
+        b === 0x5d ||
+        b === 0x7b ||
+        b === 0x7d ||
+        b === 0x2f ||
+        b === 0x25
+    );
+}
+
+function findObjectBodyStart(pdf: Buffer, objNum: number, genNum: number, offset: number): number {
+    // Strictly validate that `N G obj` matches at the recorded xref offset (fail-closed; avoids O(N*M) scan)
+    const probe = pdf.subarray(offset, Math.min(pdf.length, offset + 64)).toString('latin1');
+    const m = /^\s*(\d+)\s+(\d+)\s+obj\b/.exec(probe);
+    if (m && parseInt(m[1]!, 10) === objNum && parseInt(m[2]!, 10) === genNum) {
+        return offset + m[0].length;
+    }
+    return -1;
+}
 
 /**
  * Resolves and returns the raw text body (between `obj` and `endobj`) of an indirect PDF object.
@@ -409,26 +538,18 @@ export function getObjectBody(doc: ParsedPdfDocument, objNum: number): string | 
     if (!entry || entry.type === 'free') return undefined;
 
     if (entry.type === 'offset') {
-        const start = entry.offset;
-        const objMarker = Buffer.from('obj', 'ascii');
-        const objPos = doc.pdf.indexOf(objMarker, start);
-        if (objPos === -1) return undefined;
-        const bodyStart = objPos + objMarker.length;
-        const endObjPos = doc.pdf.indexOf(Buffer.from('endobj', 'ascii'), bodyStart);
+        const bodyStart = findObjectBodyStart(doc.pdf, objNum, entry.genNum, entry.offset);
+        if (bodyStart === -1) return undefined;
+        const endObjPos = findEndObjOffset(doc.pdf, bodyStart);
         if (endObjPos === -1) return undefined;
         return doc.pdf.subarray(bodyStart, endObjPos).toString('latin1').trim();
     }
 
     // Compressed object inside /ObjStm
-    let docCache = objStmCache.get(doc.pdf);
-    if (!docCache) {
-        docCache = new Map();
-        objStmCache.set(doc.pdf, docCache);
-    }
-    let stmObjects = docCache.get(entry.objStmNum);
+    let stmObjects = doc.objStmCache.get(entry.objStmNum);
     if (!stmObjects) {
         stmObjects = parseObjectStream(doc, entry.objStmNum);
-        docCache.set(entry.objStmNum, stmObjects);
+        doc.objStmCache.set(entry.objStmNum, stmObjects);
     }
     return stmObjects.get(objNum);
 }
@@ -439,7 +560,7 @@ function parseObjectStream(doc: ParsedPdfDocument, objStmNum: number): Map<numbe
     if (!entry || entry.type !== 'offset') return result;
 
     const { dictStr, streamData } = readIndirectStreamObject(doc.pdf, entry.offset);
-    const decoded = decodeStreamData(dictStr, streamData).toString('latin1');
+    const decoded = decodeStreamData(dictStr, streamData, doc).toString('latin1');
     const nStr = extractDictEntry(dictStr, 'N');
     const firstStr = extractDictEntry(dictStr, 'First');
     if (!nStr || !firstStr) return result;
@@ -492,7 +613,10 @@ export function collectPageRefs(doc: ParsedPdfDocument): PdfRef[] {
     if (!pagesRef) throw new Error('PDF Catalog is missing /Pages');
 
     const pages: PdfRef[] = [];
+    const visited = new Set<number>();
     const visit = (ref: PdfRef): void => {
+        if (visited.has(ref.objNum)) return;
+        visited.add(ref.objNum);
         const body = getObjectBody(doc, ref.objNum);
         if (!body) return;
         const typeVal = extractDictEntry(body, 'Type')?.trim();
@@ -511,34 +635,46 @@ export function collectPageRefs(doc: ParsedPdfDocument): PdfRef[] {
 }
 
 /**
- * Resolves the dimensions (in PDF points) of a page by inspecting /CropBox or /MediaBox,
- * walking up /Parent nodes when inherited (ISO 32000-1 §7.7.3.4).
+ * Resolves the dimensions (in PDF points) and inherited `/Rotate` angle of a page
+ * by walking up /Parent nodes (ISO 32000-1 §7.7.3.4).
+ * Prefers /CropBox anywhere in the inheritance chain before falling back to /MediaBox.
  */
 export function getPageDimensions(
     doc: ParsedPdfDocument,
     pageRef: PdfRef,
-): { width: number; height: number; originX: number; originY: number } {
+): { width: number; height: number; originX: number; originY: number; rotate: number } {
     let currentRef: PdfRef | undefined = pageRef;
     const visited = new Set<number>();
+    let cropBoxNums: number[] | undefined;
+    let mediaBoxNums: number[] | undefined;
+    let rotate: number | undefined;
 
     while (currentRef && !visited.has(currentRef.objNum)) {
         visited.add(currentRef.objNum);
         const body = getObjectBody(doc, currentRef.objNum);
         if (!body) break;
 
-        const boxStr =
-            resolveValue(doc, extractDictEntry(body, 'CropBox')) ??
-            resolveValue(doc, extractDictEntry(body, 'MediaBox'));
-        if (boxStr) {
-            const nums = parseNumberArray(boxStr);
-            if (nums.length >= 4) {
-                const [llx, lly, urx, ury] = nums as [number, number, number, number];
-                return {
-                    originX: llx,
-                    originY: lly,
-                    width: Math.abs(urx - llx),
-                    height: Math.abs(ury - lly),
-                };
+        if (!cropBoxNums) {
+            const cropStr = resolveValue(doc, extractDictEntry(body, 'CropBox'));
+            if (cropStr) {
+                const nums = parseNumberArray(cropStr);
+                if (nums.length >= 4) cropBoxNums = nums;
+            }
+        }
+        if (!mediaBoxNums) {
+            const mediaStr = resolveValue(doc, extractDictEntry(body, 'MediaBox'));
+            if (mediaStr) {
+                const nums = parseNumberArray(mediaStr);
+                if (nums.length >= 4) mediaBoxNums = nums;
+            }
+        }
+        if (rotate === undefined) {
+            const rotStr = resolveValue(doc, extractDictEntry(body, 'Rotate'));
+            if (rotStr) {
+                const parsedRot = parseInt(rotStr.trim(), 10);
+                if (!Number.isNaN(parsedRot)) {
+                    rotate = ((parsedRot % 360) + 360) % 360;
+                }
             }
         }
 
@@ -546,7 +682,83 @@ export function getPageDimensions(
         currentRef = parentVal ? parseRef(parentVal) : undefined;
     }
 
-    return { originX: 0, originY: 0, width: 595, height: 842 };
+    const boxNums = cropBoxNums ?? mediaBoxNums;
+    if (boxNums) {
+        const [llx, lly, urx, ury] = boxNums as [number, number, number, number];
+        return {
+            originX: llx,
+            originY: lly,
+            width: Math.abs(urx - llx),
+            height: Math.abs(ury - lly),
+            rotate: rotate ?? 0,
+        };
+    }
+
+    return { originX: 0, originY: 0, width: 595, height: 842, rotate: rotate ?? 0 };
+}
+
+/**
+ * Collects all fully-qualified field names (/T) across the entire AcroForm tree
+ * (including unsigned/empty signature placeholders and non-signature form fields).
+ */
+export function collectAllFieldNames(doc: ParsedPdfDocument): Set<string> {
+    const names = new Set<string>();
+    const catalogBody = getObjectBody(doc, doc.rootRef.objNum);
+    if (!catalogBody) return names;
+
+    const acroFormRaw = resolveValue(doc, extractDictEntry(catalogBody, 'AcroForm'));
+    if (!acroFormRaw) return names;
+
+    const fieldsRaw = resolveValue(doc, extractDictEntry(acroFormRaw, 'Fields'));
+    if (!fieldsRaw) return names;
+
+    const visited = new Set<number>();
+    const visit = (fieldRef: PdfRef, parentName = ''): void => {
+        if (visited.has(fieldRef.objNum)) return;
+        visited.add(fieldRef.objNum);
+        const body = getObjectBody(doc, fieldRef.objNum);
+        if (!body) return;
+
+        const tRaw = extractDictEntry(body, 'T');
+        const localName = tRaw ? decodePdfString(tRaw) : '';
+        const fullName = parentName && localName ? `${parentName}.${localName}` : localName || parentName;
+        if (fullName) names.add(fullName);
+
+        const kidsVal = resolveValue(doc, extractDictEntry(body, 'Kids'));
+        if (kidsVal) {
+            for (const kidRef of parseRefArray(kidsVal)) {
+                visit(kidRef, fullName);
+            }
+        }
+    };
+
+    for (const fieldRef of parseRefArray(fieldsRaw)) {
+        visit(fieldRef);
+    }
+    return names;
+}
+
+function extractDocMdpPermission(doc: ParsedPdfDocument, sigBody: string): 1 | 2 | 3 | undefined {
+    const refArrRaw = resolveValue(doc, extractDictEntry(sigBody, 'Reference'));
+    if (!refArrRaw) return undefined;
+
+    // Collect both inline SigRef dictionaries and indirect references inside /Reference [...]
+    const refBodies: string[] = [refArrRaw];
+    for (const r of parseRefArray(refArrRaw)) {
+        const resolved = getObjectBody(doc, r.objNum);
+        if (resolved) refBodies.push(resolved);
+    }
+
+    for (const candidate of refBodies) {
+        if (!candidate.includes('/DocMDP')) continue;
+        const tpRaw = resolveValue(doc, extractDictEntry(candidate, 'TransformParams'));
+        const searchTarget = tpRaw ?? candidate;
+        const pMatch = /\/P\s+([123])\b/.exec(searchTarget);
+        if (pMatch) {
+            return Number(pMatch[1]) as 1 | 2 | 3;
+        }
+    }
+    return undefined;
 }
 
 /**
@@ -564,8 +776,11 @@ export function extractExistingSignatures(doc: ParsedPdfDocument): ExtractedPdfS
 
     const signatures: ExtractedPdfSignature[] = [];
     const seenSigObjs = new Set<number>();
+    const visitedFields = new Set<number>();
 
     const inspectField = (fieldRef: PdfRef, parentName = ''): void => {
+        if (visitedFields.has(fieldRef.objNum)) return;
+        visitedFields.add(fieldRef.objNum);
         const body = getObjectBody(doc, fieldRef.objNum);
         if (!body) return;
 
@@ -591,14 +806,30 @@ export function extractExistingSignatures(doc: ParsedPdfDocument): ExtractedPdfS
                         const subFilter = (extractDictEntry(sigBody, 'SubFilter') ?? '').trim().replace(/^\//, '');
                         const type = (extractDictEntry(sigBody, 'Type') ?? '/Sig').trim().replace(/^\//, '');
 
-                        let docMdpPermission: 1 | 2 | 3 | undefined;
-                        const refArrStr = extractDictEntry(sigBody, 'Reference');
-                        if (refArrStr && refArrStr.includes('/DocMDP')) {
-                            const pMatch = /\/P\s+([123])\b/.exec(refArrStr);
-                            if (pMatch) {
-                                docMdpPermission = Number(pMatch[1]) as 1 | 2 | 3;
+                        // Locate exact byte span of /Contents <...> in the PDF buffer for ByteRange gap binding
+                        let contentsSpan: [number, number] | undefined;
+                        const sigEntry = doc.xref.get(sigObjNum);
+                        if (sigEntry && sigEntry.type === 'offset') {
+                            const objMarkerPos = doc.pdf.indexOf(Buffer.from('obj', 'ascii'), sigEntry.offset);
+                            if (objMarkerPos !== -1) {
+                                const rawBodyStart = objMarkerPos + 3;
+                                const rawEndObj = findEndObjOffset(doc.pdf, rawBodyStart);
+                                if (rawEndObj !== -1) {
+                                    const rawBodyStr = doc.pdf
+                                        .subarray(rawBodyStart, rawEndObj)
+                                        .toString('latin1');
+                                    const cSpan = findDictEntrySpan(rawBodyStr, 'Contents');
+                                    if (cSpan) {
+                                        contentsSpan = [
+                                            rawBodyStart + cSpan.valStart,
+                                            rawBodyStart + cSpan.valEnd,
+                                        ];
+                                    }
+                                }
                             }
                         }
+
+                        const docMdpPermission = extractDocMdpPermission(doc, sigBody);
 
                         signatures.push({
                             fieldName: fullName || `Signature_${sigObjNum}`,
@@ -606,6 +837,7 @@ export function extractExistingSignatures(doc: ParsedPdfDocument): ExtractedPdfS
                             type,
                             subFilter,
                             byteRange: br as [number, number, number, number],
+                            contentsSpan,
                             contentsDer: trimmedDer,
                             contentsHexRaw: hexRaw,
                             reason: optDecodePdfString(extractDictEntry(sigBody, 'Reason')),
@@ -689,7 +921,7 @@ export function getStreamBytes(doc: ParsedPdfDocument, objNum: number): Buffer |
     if (!entry || entry.type !== 'offset') return undefined;
     try {
         const { dictStr, streamData } = readIndirectStreamObject(doc.pdf, entry.offset);
-        return decodeStreamData(dictStr, streamData);
+        return decodeStreamData(dictStr, streamData, doc);
     } catch {
         return undefined;
     }
@@ -699,6 +931,11 @@ export function getStreamBytes(doc: ParsedPdfDocument, objNum: number): Buffer |
  * Extracts decoded DER streams for all certificates, OCSP responses, and CRLs in /DSS.
  */
 export function extractDssStreams(doc: ParsedPdfDocument, dssInfo: ExtractedDssInfo): ExtractedDssStreams {
+    const totalRefs =
+        dssInfo.certsRefs.length + dssInfo.ocspsRefs.length + dssInfo.crlsRefs.length;
+    if (totalRefs > MAX_DSS_STREAM_ENTRIES) {
+        throw new Error(`DSS contains too many stream entries (${totalRefs} > ${MAX_DSS_STREAM_ENTRIES})`);
+    }
     const readAll = (refs: PdfRef[]): Buffer[] => {
         const out: Buffer[] = [];
         for (const r of refs) {
@@ -734,281 +971,6 @@ function trimDerPadding(buf: Buffer): Buffer {
     return total <= buf.length ? buf.subarray(0, total) : buf;
 }
 
-// --- PDF Dictionary / Value Helpers ---
-
-export function readBalancedDict(text: string, startIndex: number): string {
-    let depth = 0;
-    let i = startIndex;
-    while (i < text.length) {
-        const ch = text[i]!;
-        if (ch === '(') {
-            i = skipPdfString(text, i);
-            continue;
-        }
-        if (ch === '<' && text[i + 1] === '<') {
-            depth++;
-            i += 2;
-            continue;
-        }
-        if (ch === '>' && text[i + 1] === '>') {
-            depth--;
-            i += 2;
-            if (depth === 0) {
-                return text.slice(startIndex, i);
-            }
-            continue;
-        }
-        i++;
-    }
-    return text.slice(startIndex);
-}
-
-function skipPdfString(text: string, start: number): number {
-    let depth = 0;
-    let i = start;
-    while (i < text.length) {
-        const ch = text[i]!;
-        if (ch === '\\') {
-            i += 2;
-            continue;
-        }
-        if (ch === '(') depth++;
-        else if (ch === ')') {
-            depth--;
-            if (depth === 0) return i + 1;
-        }
-        i++;
-    }
-    return text.length;
-}
-
-/**
- * Extracts a top-level entry value from a PDF dictionary string `<< ... >>`.
- */
-export function extractDictEntry(dictText: string, key: string): string | undefined {
-    const span = findDictEntrySpan(dictText, key);
-    if (!span) return undefined;
-    return dictText.slice(span.valStart, span.valEnd).trim();
-}
-
-/**
- * Sets or replaces a top-level entry in a PDF dictionary string `<< ... >>`.
- */
-export function setDictEntry(dictText: string, key: string, value: string): string {
-    const trimmed = dictText.trim();
-    const start = trimmed.indexOf('<<');
-    if (start === -1) {
-        throw new Error('Expected PDF dictionary starting with <<');
-    }
-    const dict = readBalancedDict(trimmed, start);
-    const span = findDictEntrySpan(dict, key);
-    if (span) {
-        return dict.slice(0, span.valStart) + ' ' + value + dict.slice(span.valEnd);
-    }
-    // Insert before closing >>
-    return dict.slice(0, dict.length - 2).trimEnd() + `\n/${key} ${value}\n>>`;
-}
-
-function findDictEntrySpan(
-    dictText: string,
-    targetKey: string,
-): { keyStart: number; valStart: number; valEnd: number } | undefined {
-    const start = dictText.indexOf('<<');
-    if (start === -1) return undefined;
-    let i = start + 2;
-    const len = dictText.length;
-
-    while (i < len) {
-        i = skipWhitespaceAndComments(dictText, i);
-        if (i >= len) break;
-        if (dictText[i] === '>' && dictText[i + 1] === '>') break;
-        if (dictText[i] !== '/') {
-            i++;
-            continue;
-        }
-
-        const keyStart = i;
-        i++; // skip '/'
-        const nameStart = i;
-        while (i < len && !isPdfDelimiter(dictText[i]!)) {
-            i++;
-        }
-        const keyName = dictText.slice(nameStart, i);
-
-        const valStart = skipWhitespaceAndComments(dictText, i);
-        const valEnd = readPdfValueEnd(dictText, valStart);
-        if (keyName === targetKey) {
-            return { keyStart, valStart, valEnd };
-        }
-        i = valEnd;
-    }
-    return undefined;
-}
-
-function skipWhitespaceAndComments(text: string, pos: number): number {
-    let i = pos;
-    while (i < text.length) {
-        const ch = text[i]!;
-        if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === '\f' || ch === '\0') {
-            i++;
-        } else if (ch === '%') {
-            while (i < text.length && text[i] !== '\n' && text[i] !== '\r') i++;
-        } else {
-            break;
-        }
-    }
-    return i;
-}
-
-function isPdfDelimiter(ch: string): boolean {
-    return (
-        ch === ' ' ||
-        ch === '\t' ||
-        ch === '\r' ||
-        ch === '\n' ||
-        ch === '\f' ||
-        ch === '\0' ||
-        ch === '(' ||
-        ch === ')' ||
-        ch === '<' ||
-        ch === '>' ||
-        ch === '[' ||
-        ch === ']' ||
-        ch === '{' ||
-        ch === '}' ||
-        ch === '/' ||
-        ch === '%'
-    );
-}
-
-function readPdfValueEnd(text: string, start: number): number {
-    const ch = text[start];
-    if (!ch) return start;
-
-    if (ch === '<' && text[start + 1] === '<') {
-        const dict = readBalancedDict(text, start);
-        return start + dict.length;
-    }
-    if (ch === '<') {
-        const close = text.indexOf('>', start + 1);
-        return close === -1 ? text.length : close + 1;
-    }
-    if (ch === '(') {
-        return skipPdfString(text, start);
-    }
-    if (ch === '[') {
-        let depth = 0;
-        let i = start;
-        while (i < text.length) {
-            if (text[i] === '(') {
-                i = skipPdfString(text, i);
-                continue;
-            }
-            if (text[i] === '[') depth++;
-            else if (text[i] === ']') {
-                depth--;
-                if (depth === 0) return i + 1;
-            }
-            i++;
-        }
-        return text.length;
-    }
-    if (ch === '/') {
-        let i = start + 1;
-        while (i < text.length && !isPdfDelimiter(text[i]!)) i++;
-        return i;
-    }
-
-    // Number, boolean, null, or indirect ref `N G R`
-    let i = start;
-    while (i < text.length && !isPdfDelimiter(text[i]!)) i++;
-    const token1 = text.slice(start, i);
-    if (/^\d+$/.test(token1)) {
-        const p2 = skipWhitespaceAndComments(text, i);
-        let j = p2;
-        while (j < text.length && !isPdfDelimiter(text[j]!)) j++;
-        const token2 = text.slice(p2, j);
-        if (/^\d+$/.test(token2)) {
-            const p3 = skipWhitespaceAndComments(text, j);
-            if (text[p3] === 'R' && (p3 + 1 >= text.length || isPdfDelimiter(text[p3 + 1]!))) {
-                return p3 + 1;
-            }
-        }
-    }
-    return i;
-}
-
-export function parseRef(value: string): PdfRef | undefined {
-    const m = /^\s*(\d+)\s+(\d+)\s+R\s*$/.exec(value);
-    if (!m) return undefined;
-    return { objNum: parseInt(m[1]!, 10), genNum: parseInt(m[2]!, 10) };
-}
-
-export function parseRefArray(value: string): PdfRef[] {
-    const refs: PdfRef[] = [];
-    const regex = /(\d+)\s+(\d+)\s+R/g;
-    let m: RegExpExecArray | null;
-    while ((m = regex.exec(value)) !== null) {
-        refs.push({ objNum: parseInt(m[1]!, 10), genNum: parseInt(m[2]!, 10) });
-    }
-    return refs;
-}
-
-export function parseNumberArray(value: string): number[] {
-    const inner = value.trim().replace(/^\[/, '').replace(/\]$/, '');
-    const nums: number[] = [];
-    const regex = /-?\d+(?:\.\d+)?/g;
-    let m: RegExpExecArray | null;
-    while ((m = regex.exec(inner)) !== null) {
-        nums.push(Number(m[0]));
-    }
-    return nums;
-}
-
 function optDecodePdfString(raw: string | undefined): string | undefined {
     return raw ? decodePdfString(raw) : undefined;
-}
-
-export function decodePdfString(raw: string): string {
-    const s = raw.trim();
-    if (s.startsWith('<') && s.endsWith('>')) {
-        const hex = s.slice(1, -1).replace(/\s+/g, '');
-        const buf = Buffer.from(hex, 'hex');
-        if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
-            // UTF-16BE with BOM
-            const chars: number[] = [];
-            for (let i = 2; i + 1 < buf.length; i += 2) {
-                chars.push((buf[i]! << 8) | buf[i + 1]!);
-            }
-            return String.fromCharCode(...chars);
-        }
-        return buf.toString('latin1');
-    }
-    if (s.startsWith('(') && s.endsWith(')')) {
-        return s
-            .slice(1, -1)
-            .replace(/\\([()\\])/g, '$1')
-            .replace(/\\n/g, '\n')
-            .replace(/\\r/g, '\r')
-            .replace(/\\t/g, '\t');
-    }
-    return s;
-}
-
-export function encodePdfLiteralString(text: string): string {
-    const escaped = text
-        .replace(/\\/g, '\\\\')
-        .replace(/\(/g, '\\(')
-        .replace(/\)/g, '\\)')
-        .replace(/\r/g, '\\r')
-        .replace(/\n/g, '\\n');
-    return `(${escaped})`;
-}
-
-export function formatPdfDate(date: Date): string {
-    const pad = (n: number, w = 2) => String(n).padStart(w, '0');
-    const str =
-        `D:${pad(date.getUTCFullYear(), 4)}${pad(date.getUTCMonth() + 1)}${pad(date.getUTCDate())}` +
-        `${pad(date.getUTCHours())}${pad(date.getUTCMinutes())}${pad(date.getUTCSeconds())}Z`;
-    return `(${str})`;
 }
