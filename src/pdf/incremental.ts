@@ -1,3 +1,4 @@
+import { PadesError } from '../errors.js';
 import type { ValidationDataBundle, VisibleSignatureOptions } from '../pades/types.js';
 import {
     buildEmptyAppearance,
@@ -6,7 +7,7 @@ import {
 } from './appearance.js';
 import {
     collectPageRefs,
-    encodePdfLiteralString,
+    encodePdfTextString,
     extractDictEntry,
     extractDssInfo,
     extractExistingSignatures,
@@ -69,7 +70,9 @@ export function prepareIncrementalSignature(
 ): PreparedSignaturePdf {
     const doc = parsePdfDocument(originalPdf);
     if (doc.isEncrypted) {
-        throw new Error('Encrypted PDFs (/Encrypt) are not supported for signing');
+        throw new PadesError('Encrypted PDFs (/Encrypt) are not supported for signing', {
+            code: 'ENCRYPTED_PDF_UNSUPPORTED',
+        });
     }
 
     // Enforce ISO 32000-1 /DocMDP certification rules before modifying the document
@@ -77,13 +80,15 @@ export function prepareIncrementalSignature(
     if (options.type === 'Sig') {
         const lockedByP1 = existingSigs.some((s) => s.docMdpPermission === 1);
         if (lockedByP1) {
-            throw new Error(
+            throw new PadesError(
                 'Document is certified with DocMDP P=1 (no changes permitted); cannot add another signature',
+                { code: 'DOCMDP_VIOLATION' },
             );
         }
         if (options.docMdpPermission !== undefined && existingSigs.length > 0) {
-            throw new Error(
+            throw new PadesError(
                 'Cannot add a DocMDP certification signature to a document that already contains signatures',
+                { code: 'DOCMDP_VIOLATION' },
             );
         }
     }
@@ -127,14 +132,14 @@ export function prepareIncrementalSignature(
         const vy = options.visible.origin === 'top-left' ? viewH - y - h : y;
         appearanceBoxSize = [Number(w.toFixed(2)), Number(h.toFixed(2))];
 
-        // Map visual bottom-left rectangle into unrotated PDF user space
+        // Map visual bottom-left rectangle into unrotated PDF user space (ISO 32000 /Rotate is clockwise)
         let pdfX: number;
         let pdfY: number;
         let pdfW: number;
         let pdfH: number;
         if (pageRotate === 90) {
-            pdfX = pageDims.originX + vy;
-            pdfY = pageDims.originY + (pageDims.height - vx - w);
+            pdfX = pageDims.originX + (pageDims.width - vy - h);
+            pdfY = pageDims.originY + vx;
             pdfW = h;
             pdfH = w;
         } else if (pageRotate === 180) {
@@ -143,8 +148,8 @@ export function prepareIncrementalSignature(
             pdfW = w;
             pdfH = h;
         } else if (pageRotate === 270) {
-            pdfX = pageDims.originX + (pageDims.width - vy - h);
-            pdfY = pageDims.originY + vx;
+            pdfX = pageDims.originX + vy;
+            pdfY = pageDims.originY + (pageDims.height - vx - w);
             pdfW = h;
             pdfH = w;
         } else {
@@ -161,6 +166,12 @@ export function prepareIncrementalSignature(
         ];
     }
 
+    // Auto-detect PDF/A XMP marker (`pdfaid:part`) when options.pdfA is not explicitly specified
+    const detectedPdfA =
+        options.pdfA !== undefined
+            ? options.pdfA
+            : originalPdf.includes(Buffer.from('pdfaid:part', 'ascii'));
+
     // 1. Appearance stream (/AP /N) — visible appearance or empty Form XObject (ISO 19005 PDF/A compliance)
     let appearanceObjNum: number;
     if (options.visible && resolvedVisibleRect && appearanceBoxSize) {
@@ -168,7 +179,7 @@ export function prepareIncrementalSignature(
             { ...options.visible, rect: [0, 0, appearanceBoxSize[0], appearanceBoxSize[1]] },
             allocateObjNum,
             options.defaultVisibleTextLines ?? [],
-            Boolean(options.pdfA),
+            detectedPdfA,
             pageRotate,
         );
         appearanceObjNum = ap.appearanceObjNum;
@@ -194,16 +205,16 @@ export function prepareIncrementalSignature(
             sigEntries.push(`/M ${formatPdfDate(options.signingDate)}`);
         }
         if (options.reason) {
-            sigEntries.push(`/Reason ${encodePdfLiteralString(options.reason)}`);
+            sigEntries.push(`/Reason ${encodePdfTextString(options.reason)}`);
         }
         if (options.location) {
-            sigEntries.push(`/Location ${encodePdfLiteralString(options.location)}`);
+            sigEntries.push(`/Location ${encodePdfTextString(options.location)}`);
         }
         if (options.contactInfo) {
-            sigEntries.push(`/ContactInfo ${encodePdfLiteralString(options.contactInfo)}`);
+            sigEntries.push(`/ContactInfo ${encodePdfTextString(options.contactInfo)}`);
         }
         if (options.name) {
-            sigEntries.push(`/Name ${encodePdfLiteralString(options.name)}`);
+            sigEntries.push(`/Name ${encodePdfTextString(options.name)}`);
         }
         if (options.docMdpPermission !== undefined) {
             sigEntries.push(
@@ -229,7 +240,7 @@ export function prepareIncrementalSignature(
         '/Type /Annot',
         '/Subtype /Widget',
         '/FT /Sig',
-        `/T ${encodePdfLiteralString(options.fieldName)}`,
+        `/T ${encodePdfTextString(options.fieldName)}`,
         `/V ${sigObjNum} 0 R`,
         `/Rect ${rectStr}`,
         '/F 132', // Print (4) + Locked (128)
@@ -350,12 +361,21 @@ export function prepareIncrementalSignature(
     // 6. Append incremental update with matching xref style (classic table vs xref stream)
     const fullBuffer = appendIncrementalUpdate(doc, newObjects, allocateObjNum);
 
-    // 7. Locate the placeholder inside the newly appended tail and patch /ByteRange in-place
+    // 7. Locate the placeholder specifically inside `sigObjNum` (immune to placeholder text inside appearance streams)
     const tailStart = originalPdf.length;
+    const sigObjHeader = Buffer.from(`${sigObjNum} 0 obj\n`, 'latin1');
+    const sigObjPos = fullBuffer.indexOf(sigObjHeader, tailStart);
+    if (sigObjPos === -1) {
+        throw new PadesError('Internal error: signature object not found in incremental update', {
+            code: 'INVALID_PDF',
+        });
+    }
     const brPlaceholderBuf = Buffer.from(BYTERANGE_PLACEHOLDER, 'ascii');
-    const brPos = fullBuffer.indexOf(brPlaceholderBuf, tailStart);
+    const brPos = fullBuffer.indexOf(brPlaceholderBuf, sigObjPos);
     if (brPos === -1) {
-        throw new Error('Internal error: ByteRange placeholder not found in incremental update');
+        throw new PadesError('Internal error: ByteRange placeholder not found in incremental update', {
+            code: 'INVALID_PDF',
+        });
     }
 
     const contentsMarker = Buffer.from('/Contents <', 'ascii');
@@ -407,9 +427,10 @@ export function injectSignatureIntoPreparedPdf(
     cmsDer: Buffer,
 ): Buffer {
     if (cmsDer.length > prepared.signatureLength) {
-        throw new Error(
+        throw new PadesError(
             `CMS signature (${cmsDer.length} bytes) exceeds reserved signatureLength (${prepared.signatureLength} bytes). ` +
                 'Increase options.signatureLength.',
+            { code: 'PLACEHOLDER_OVERFLOW' },
         );
     }
     const out = Buffer.from(prepared.buffer);
@@ -437,7 +458,9 @@ export function appendDssIncrementalUpdate(
 ): Buffer {
     const doc = parsePdfDocument(originalPdf);
     if (doc.isEncrypted) {
-        throw new Error('Encrypted PDFs (/Encrypt) are not supported for LTV/DSS updates');
+        throw new PadesError('Encrypted PDFs (/Encrypt) are not supported for LTV/DSS updates', {
+            code: 'ENCRYPTED_PDF_UNSUPPORTED',
+        });
     }
     let nextObjNum = doc.maxObjNum + 1;
     const allocateObjNum = (): number => nextObjNum++;

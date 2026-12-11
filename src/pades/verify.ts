@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { OID } from '../asn1/oids.js';
 import { parseCertificate, type ParsedCertificate } from '../asn1/x509.js';
 import {
+    isPublicKeyStrongEnough,
     parseCmsSignedData,
     verifyCmsCrypto,
     verifyEssCertId,
@@ -75,12 +76,23 @@ export function verifyPdf(pdf: Buffer, options: VerifyPdfOptions = {}): Verifica
         }
     });
 
+    let activeDocMdpP1 = false;
     const details: SignatureVerificationDetail[] = extracted.map((sig, idx) => {
         const nextSig = idx + 1 < extracted.length ? extracted[idx + 1] : undefined;
         const signedRevDoc = revisionDocs[idx];
         const nextRevDoc = idx + 1 < extracted.length ? revisionDocs[idx + 1] : ctx.doc;
         const errors: string[] = [];
         const warnings: string[] = [];
+        const isDocTimestamp = sig.type === 'DocTimeStamp' || sig.subFilter === 'ETSI.RFC3161';
+
+        // N4: Enforce DocMDP P=1 across ALL subsequent signatures (even if a DocTimeStamp sits in between)
+        if (activeDocMdpP1 && !isDocTimestamp) {
+            errors.push('Signature added after an earlier DocMDP P=1 certification (no changes permitted)');
+        }
+        if (sig.docMdpPermission === 1) {
+            activeDocMdpP1 = true;
+        }
+
         const coverage = validateByteRangeAndCoverage(
             ctx,
             sig,
@@ -89,7 +101,6 @@ export function verifyPdf(pdf: Buffer, options: VerifyPdfOptions = {}): Verifica
             nextRevDoc,
             errors,
         );
-        const isDocTimestamp = sig.type === 'DocTimeStamp' || sig.subFilter === 'ETSI.RFC3161';
 
         return isDocTimestamp
             ? verifyDocTimestampSignature(ctx, sig, coverage, errors, warnings)
@@ -194,19 +205,25 @@ function validateByteRangeAndCoverage(
                     }
                 }
             }
-        } else if (nextSig && signedRevDoc && nextRevDoc) {
-            // Earlier signature followed by another signature / DocTimeStamp: validate intermediate revision (C2)
-            const nextIsDocTs = nextSig.type === 'DocTimeStamp' || nextSig.subFilter === 'ETSI.RFC3161';
-            if (sig.docMdpPermission === 1 && !nextIsDocTs) {
+        } else if (nextSig) {
+            // Earlier signature followed by another signature / DocTimeStamp: fail closed if either revision failed to parse
+            if (!signedRevDoc || !nextRevDoc) {
                 postSignatureModificationDetected = true;
-                errors.push('Subsequent signature added after DocMDP P=1 certification (no changes permitted)');
+                errors.push('Could not parse intermediate PDF revisions to verify post-signature integrity');
             } else {
-                const check = validateIncrementalRevision(signedRevDoc, nextRevDoc, brEnd, 'signature');
-                if (!check.valid) {
+                const nextIsDocTs = nextSig.type === 'DocTimeStamp' || nextSig.subFilter === 'ETSI.RFC3161';
+                if (sig.docMdpPermission === 1 && !nextIsDocTs) {
                     postSignatureModificationDetected = true;
-                    errors.push(
-                        `Document content was modified in a later revision after this signature: ${check.reason ?? 'disallowed change'}`,
-                    );
+                    errors.push('Subsequent signature added after DocMDP P=1 certification (no changes permitted)');
+                } else {
+                    const revMode = nextIsDocTs ? 'doc-timestamp' : 'signature';
+                    const check = validateIncrementalRevision(signedRevDoc, nextRevDoc, brEnd, revMode);
+                    if (!check.valid) {
+                        postSignatureModificationDetected = true;
+                        errors.push(
+                            `Document content was modified in a later revision after this signature: ${check.reason ?? 'disallowed change'}`,
+                        );
+                    }
                 }
             }
         }
@@ -264,6 +281,8 @@ function verifyDocTimestampSignature(
     };
     if (!tsRes.valid && tsRes.error) {
         errors.push(tsRes.error);
+    } else if (tsRes.ekuNotCritical) {
+        warnings.push('TSA certificate id-kp-timeStamping ExtendedKeyUsage is not marked critical (RFC 3161 §2.3)');
     }
 
     let signerCertInfo: SignatureVerificationDetail['signerCertificate'];
@@ -278,20 +297,43 @@ function verifyDocTimestampSignature(
             errors,
             warnings,
         );
+        if (tsRes.tsaCert.hasUnknownCriticalExtension) {
+            errors.push('TSA certificate contains an unrecognized critical X.509 extension');
+        }
+        if (tsRes.tsaCert.keyUsageMalformed) {
+            errors.push('TSA certificate contains a malformed KeyUsage extension');
+        }
+        const cms = parseCmsSignedData(sig.contentsDer);
+        const combinedTsaPool = [...cms.certificates, ...ctx.dssParsedCerts, ...ctx.trustAnchors];
+        let verifiedTsaChain: ParsedCertificate[] | undefined;
         if (ctx.trustAnchors.length > 0) {
-            const cms = parseCmsSignedData(sig.contentsDer);
-            chainTrusted = verifyCertChain(
+            verifiedTsaChain = verifyCertChain(
                 tsRes.tsaCert,
-                [...cms.certificates, ...ctx.dssParsedCerts],
+                combinedTsaPool,
                 ctx.trustAnchors,
                 refDate,
                 Boolean(ctx.options.allowExpiredCertificates),
+                Boolean(ctx.options.allowWeakAlgorithms),
             );
+            chainTrusted = verifiedTsaChain !== undefined;
             if (!chainTrusted) errors.push('TSA certificate chain is not trusted');
         } else if (ctx.options.allowUntrusted) {
             warnings.push('No trustedCertificates provided; TSA certificate chain trust was not verified');
         } else {
             errors.push('No trustedCertificates provided; TSA certificate chain trust cannot be established');
+        }
+
+        if (ctx.dssStreams.ocsps.length > 0 || ctx.dssStreams.crls.length > 0) {
+            verifyRevocationAcrossChain(
+                tsRes.tsaCert,
+                combinedTsaPool,
+                refDate,
+                ctx.dssStreams,
+                Boolean(ctx.options.allowWeakAlgorithms),
+                errors,
+                warnings,
+                verifiedTsaChain,
+            );
         }
     }
 
@@ -367,7 +409,9 @@ function verifyCmsPadesSignature(
         }
 
         // 3. Verify ESSCertIDv2 / ESSCertID
-        essCertIdValid = verifyEssCertId(cms);
+        essCertIdValid = verifyEssCertId(cms, {
+            allowWeakAlgorithms: ctx.options.allowWeakAlgorithms,
+        });
         if (!essCertIdValid) {
             if (sig.subFilter === 'ETSI.CAdES.detached') {
                 errors.push('Missing or mismatched ESSCertIDv2 attribute (mandatory for PAdES)');
@@ -405,6 +449,9 @@ function verifyCmsPadesSignature(
                 warnings,
             );
 
+            if (cms.signerCertificate.hasUnknownCriticalExtension) {
+                errors.push('Signer certificate contains an unrecognized critical X.509 extension');
+            }
             if (cms.signerCertificate.keyUsageMalformed) {
                 errors.push('Signer certificate contains a malformed KeyUsage extension');
             }
@@ -416,14 +463,17 @@ function verifyCmsPadesSignature(
             }
 
             const combinedPool = [...cms.certificates, ...ctx.dssParsedCerts, ...ctx.trustAnchors];
+            let verifiedChain: ParsedCertificate[] | undefined;
             if (ctx.trustAnchors.length > 0) {
-                chainTrusted = verifyCertChain(
+                verifiedChain = verifyCertChain(
                     cms.signerCertificate,
                     combinedPool,
                     ctx.trustAnchors,
                     refDate,
                     Boolean(ctx.options.allowExpiredCertificates),
+                    Boolean(ctx.options.allowWeakAlgorithms),
                 );
+                chainTrusted = verifiedChain !== undefined;
                 if (!chainTrusted) {
                     errors.push('Signer certificate chain is not trusted');
                 }
@@ -442,6 +492,7 @@ function verifyCmsPadesSignature(
                     Boolean(ctx.options.allowWeakAlgorithms),
                     errors,
                     warnings,
+                    verifiedChain,
                 );
             }
         } else {
@@ -498,6 +549,18 @@ function verifyEmbeddedSignatureTimestamp(
     let tsError = tsRes.error;
     let trusted = false;
 
+    if (tsValid && tsRes.ekuNotCritical) {
+        warnings.push('Signature timestamp TSA id-kp-timeStamping ExtendedKeyUsage is not marked critical (RFC 3161 §2.3)');
+    }
+    if (tsValid && tsRes.tsaCert) {
+        if (tsRes.tsaCert.hasUnknownCriticalExtension) {
+            tsValid = false;
+            tsError = 'Signature timestamp TSA certificate contains an unrecognized critical X.509 extension';
+        } else if (tsRes.tsaCert.keyUsageMalformed) {
+            tsValid = false;
+            tsError = 'Signature timestamp TSA certificate contains a malformed KeyUsage extension';
+        }
+    }
     if (tsValid && tsRes.tsaCert) {
         const tsRefDate = ctx.options.validationDate ?? tsRes.tstInfo?.genTime ?? ctx.now;
         // M2: validate TSA leaf certificate time window at genTime
@@ -516,18 +579,37 @@ function verifyEmbeddedSignatureTimestamp(
 
         if (tsValid && ctx.trustAnchors.length > 0) {
             const tsaCms = parseCmsSignedData(tokenDer);
-            const tsaChainTrusted = verifyCertChain(
+            const combinedTsaPool = [...tsaCms.certificates, ...ctx.dssParsedCerts, ...ctx.trustAnchors];
+            const tsaChain = verifyCertChain(
                 tsRes.tsaCert,
-                [...tsaCms.certificates, ...ctx.dssParsedCerts],
+                combinedTsaPool,
                 ctx.trustAnchors,
                 tsRefDate,
                 Boolean(ctx.options.allowExpiredCertificates),
+                Boolean(ctx.options.allowWeakAlgorithms),
             );
-            if (!tsaChainTrusted) {
+            if (!tsaChain) {
                 tsValid = false;
                 tsError = 'Signature timestamp TSA certificate chain is not trusted';
             } else {
                 trusted = true;
+                if (ctx.dssStreams.ocsps.length > 0 || ctx.dssStreams.crls.length > 0) {
+                    const beforeErrCount = errors.length;
+                    verifyRevocationAcrossChain(
+                        tsRes.tsaCert,
+                        combinedTsaPool,
+                        tsRefDate,
+                        ctx.dssStreams,
+                        Boolean(ctx.options.allowWeakAlgorithms),
+                        errors,
+                        warnings,
+                        tsaChain,
+                    );
+                    if (errors.length > beforeErrCount) {
+                        tsValid = false;
+                        tsError = 'Signature timestamp TSA certificate is revoked';
+                    }
+                }
             }
         }
     }
@@ -554,8 +636,11 @@ function verifyRevocationAcrossChain(
     allowWeakAlgorithms: boolean,
     errors: string[],
     warnings: string[],
+    verifiedChain?: ParsedCertificate[],
 ): RevocationCheckResult | undefined {
-    const chainCerts = collectNonRootChain(leaf, combinedPool);
+    const chainCerts = verifiedChain
+        ? verifiedChain.filter((c) => !c.subjectDer.equals(c.issuerDer))
+        : collectNonRootChain(leaf, combinedPool);
     let leafRevocation: RevocationCheckResult | undefined;
 
     for (let cIdx = 0; cIdx < chainCerts.length; cIdx++) {
@@ -723,9 +808,11 @@ function checkCertificateRevocation(
 }
 
 /**
- * Walks the certificate chain from `leaf` up to any certificate in `trustAnchors`,
- * enforcing RFC 5280 BasicConstraints (CA:TRUE, pathLenConstraint), CA KeyUsage (keyCertSign),
- * and intermediate CA validity windows at `refDate`.
+ * Builds and verifies a certificate path from `leaf` up to any certificate in `trustAnchors`
+ * using bounded DFS with backtracking (handles cross-certificates and multi-path PKIs),
+ * enforcing RFC 5280 BasicConstraints, CA KeyUsage (keyCertSign), unknown critical extensions,
+ * key strength, and intermediate CA validity windows at `refDate`.
+ * Returns the verified chain `[leaf, ...intermediates]` or `undefined` if untrusted.
  */
 function verifyCertChain(
     leaf: ParsedCertificate,
@@ -733,9 +820,15 @@ function verifyCertChain(
     trustAnchors: ParsedCertificate[],
     refDate?: Date,
     allowExpired = false,
-): boolean {
+    allowWeakAlgorithms = false,
+): ParsedCertificate[] | undefined {
     const anchorMap = new Map(trustAnchors.map((a) => [a.fingerprint256, a]));
     const pool = [...embedded, ...trustAnchors];
+    const MAX_CHAIN_DEPTH = 10;
+    const MAX_DFS_STEPS = 256;
+    let steps = 0;
+    // Memoize failed (fingerprint, intermediatesBelow) pairs to prevent factorial DoS on cross-signed CA meshes (N2)
+    const failedStates = new Set<string>();
 
     const isTimeValid = (cert: ParsedCertificate): boolean => {
         if (!refDate || allowExpired) return true;
@@ -748,54 +841,69 @@ function verifyCertChain(
         intermediatesBelow: number,
         isAnchor: boolean,
     ): boolean => {
+        if (ca.hasUnknownCriticalExtension) return false;
+        if (ca.keyUsageMalformed) return false;
         // X.509 v1 trust anchors may omit BasicConstraints (RFC 5280 §6.1)
         if (!ca.isCa && !(isAnchor && !ca.hasBasicConstraints)) return false;
         if (ca.keyUsage && !ca.keyUsage.keyCertSign) return false;
         if (ca.pathLenConstraint !== undefined && intermediatesBelow > ca.pathLenConstraint) {
             return false;
         }
+        if (!allowWeakAlgorithms && !isPublicKeyStrongEnough(ca)) return false;
         if (!isAnchor && !isTimeValid(ca)) return false;
         return true;
     };
 
-    let current = leaf;
-    let intermediatesBelow = 0;
-    const visited = new Set<string>();
+    const dfs = (
+        current: ParsedCertificate,
+        intermediatesBelow: number,
+        visited: Set<string>,
+        path: ParsedCertificate[],
+    ): ParsedCertificate[] | undefined => {
+        if (intermediatesBelow > MAX_CHAIN_DEPTH || ++steps > MAX_DFS_STEPS) return undefined;
 
-    while (!visited.has(current.fingerprint256)) {
-        visited.add(current.fingerprint256);
+        const stateKey = `${current.fingerprint256}:${intermediatesBelow}`;
+        if (failedStates.has(stateKey)) return undefined;
 
-        // Directly trusted anchor
         if (anchorMap.has(current.fingerprint256)) {
-            return true;
+            return path;
         }
 
-        // Check if issued directly by a trust anchor
+        // 1. Check direct issuance by any trust anchor
         for (const anchor of trustAnchors) {
             if (
                 current.x509.checkIssued(anchor.x509) &&
                 current.x509.verify(anchor.x509.publicKey) &&
                 isValidCaIssuer(anchor, intermediatesBelow, true)
             ) {
-                return true;
+                return path;
             }
         }
 
-        // Otherwise step up to an intermediate CA in pool
-        const nextIssuer = pool.find(
-            (candidate) =>
-                candidate.fingerprint256 !== current.fingerprint256 &&
-                !visited.has(candidate.fingerprint256) &&
+        // 2. Try every matching intermediate CA with bounded backtracking (handles cross-certs safely)
+        for (const candidate of pool) {
+            if (steps > MAX_DFS_STEPS) break;
+            if (
+                candidate.fingerprint256 === current.fingerprint256 ||
+                visited.has(candidate.fingerprint256)
+            ) {
+                continue;
+            }
+            if (
                 isValidCaIssuer(candidate, intermediatesBelow, false) &&
                 current.x509.checkIssued(candidate.x509) &&
-                current.x509.verify(candidate.x509.publicKey),
-        );
-        if (!nextIssuer) {
-            return false;
+                current.x509.verify(candidate.x509.publicKey)
+            ) {
+                visited.add(candidate.fingerprint256);
+                const result = dfs(candidate, intermediatesBelow + 1, visited, [...path, candidate]);
+                if (result) return result;
+                visited.delete(candidate.fingerprint256);
+            }
         }
-        current = nextIssuer;
-        intermediatesBelow++;
-    }
 
-    return false;
+        failedStates.add(stateKey);
+        return undefined;
+    };
+
+    return dfs(leaf, 0, new Set([leaf.fingerprint256]), [leaf]);
 }

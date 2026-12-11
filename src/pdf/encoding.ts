@@ -78,6 +78,32 @@ export function encodePdfLiteralString(text: string): string {
     return `(${escaped})`;
 }
 
+/**
+ * Encodes a PDF text string (ISO 32000-1 §7.9.2.2) for metadata entries (/Reason, /Location, /Name, /T):
+ * uses ASCII literal string when pure printable ASCII, or UTF-16BE hex string `<FEFF...>` for full Unicode.
+ */
+export function encodePdfTextString(text: string): string {
+    let isAscii = true;
+    for (let i = 0; i < text.length; i++) {
+        const code = text.charCodeAt(i);
+        if (code < 0x20 || code > 0x7e) {
+            isAscii = false;
+            break;
+        }
+    }
+    if (isAscii) {
+        return encodePdfLiteralString(text);
+    }
+    // UTF-16BE with BOM (FEFF)
+    const buf = Buffer.alloc(2 + text.length * 2);
+    buf[0] = 0xfe;
+    buf[1] = 0xff;
+    for (let i = 0; i < text.length; i++) {
+        buf.writeUInt16BE(text.charCodeAt(i), 2 + i * 2);
+    }
+    return `<${buf.toString('hex').toUpperCase()}>`;
+}
+
 function decodePdfBytesToString(buf: Buffer): string {
     if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
         const chars: number[] = [];
@@ -169,6 +195,9 @@ export function formatPdfDate(date: Date): string {
  * PDF FlateDecode PNG predictors (ISO 32000-1 §7.4.4.4) and embedded PNG images.
  */
 export function applyPngUnfilter(data: Buffer, rowBytes: number, bpp = 1): Buffer {
+    if (!Number.isInteger(rowBytes) || rowBytes <= 0 || !Number.isInteger(bpp) || bpp <= 0) {
+        throw new Error(`Invalid PNG unfilter parameters: rowBytes=${rowBytes}, bpp=${bpp}`);
+    }
     const stride = rowBytes + 1;
     const rows = Math.floor(data.length / stride);
     const out = Buffer.alloc(rows * rowBytes);

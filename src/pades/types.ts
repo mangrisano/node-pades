@@ -12,10 +12,16 @@ export interface SignInput {
     signedAttrsDer: Buffer;
     /** Pre-computed digest of signedAttrsDer using hashAlgorithm */
     digest: Buffer;
+    /** DER-encoded DigestInfo (SEQUENCE { digestAlgorithm, digest }) for raw PKCS#11 CKM_RSA_PKCS / CSC rsaEncryption */
+    digestInfoDer: Buffer;
     /** Hash algorithm used */
     hashAlgorithm: HashAlgorithmName;
     /** Signature algorithm used */
     signatureAlgorithm: SignatureAlgorithm;
+    /** CMS signatureAlgorithm OID (e.g. for CSC v2 `signAlgo`) */
+    signatureAlgorithmOid: string;
+    /** Optional DER-encoded AlgorithmIdentifier parameters (e.g. RSASSA-PSS-params for CSC v2 `signAlgoParams`) */
+    signatureAlgorithmParamsDer?: Buffer;
 }
 
 /**
@@ -28,13 +34,18 @@ export interface Signer {
     getCertificateChain?(): Promise<Array<Buffer | string>> | Array<Buffer | string>;
     /**
      * Signature algorithm. If omitted, inferred from the signer certificate's public key
-     * ('rsa-pkcs1v15' for RSA, 'ecdsa' for EC).
+     * ('rsa-pkcs1v15' for RSA, 'rsa-pss' for RSA-PSS, 'ecdsa' for EC).
      */
     signatureAlgorithm?: SignatureAlgorithm;
     /**
-     * Produces the cryptographic signature over `input.signedAttrsDer` (or `input.digest`).
+     * Optional RSA-PSS salt length in bytes when `signatureAlgorithm === 'rsa-pss'`.
+     * Defaults to the hash output length (32 for SHA-256, 48 for SHA-384, 64 for SHA-512).
+     */
+    pssSaltLength?: number;
+    /**
+     * Produces the cryptographic signature over `input.signedAttrsDer` (or `input.digest` / `input.digestInfoDer`).
      * - RSA PKCS#1 v1.5 / RSA-PSS: raw signature octets
-     * - ECDSA: DER-encoded SEQUENCE { r INTEGER, s INTEGER }
+     * - ECDSA: DER-encoded SEQUENCE { r INTEGER, s INTEGER } or raw IEEE P1363 (r || s)
      */
     sign(input: SignInput): Promise<Buffer>;
 }
@@ -190,6 +201,10 @@ export interface SignPdfOptions {
      */
     signatureLength?: number;
     /**
+     * Reserved byte size for the B-LTA Document Time-Stamp /Contents placeholder (default: 12288 bytes).
+     */
+    docTimestampLength?: number;
+    /**
      * Optional ISO 32000-1 /DocMDP certification signature permission level:
      * - 1: No changes to the document are permitted
      * - 2: Permitted changes are filling in forms, instantiating page templates, and signing
@@ -209,6 +224,11 @@ export interface SignPdfOptions {
      * - Ensures all signature widgets have valid `/AP /N` appearance streams
      */
     pdfA?: boolean;
+    /**
+     * When true (default for B-LT / B-LTA), throws `PadesError` (`REVOCATION_HTTP_ERROR`) if
+     * no revocation data (OCSP or CRL) could be collected for `/DSS`, preventing silent downgrade to B-T.
+     */
+    strictLtv?: boolean;
 }
 
 export interface AddLtvOptions {
@@ -216,6 +236,8 @@ export interface AddLtvOptions {
     revocationProvider?: RevocationProvider;
     /** Extra certs / OCSP / CRL data to include in /DSS */
     extraValidationData?: Partial<ValidationDataBundle>;
+    /** When true, throws `PadesError` (`REVOCATION_HTTP_ERROR`) if zero OCSP/CRL revocation data was collected. */
+    strictLtv?: boolean;
 }
 
 export interface AddDocTimestampOptions {
@@ -227,6 +249,89 @@ export interface AddDocTimestampOptions {
     fieldName?: string;
     /** Reserved byte size for the timestamp token (default: 12288) */
     signatureLength?: number;
+}
+
+/**
+ * JSON-serializable state produced by `prepareSignature()` and consumed by `finalizeSignature()`.
+ * Safe to store in Redis, SQL, or pass across microservices during remote OTP / CSC v2 approval flows.
+ */
+export interface PreparedSignatureState {
+    readonly version: 1;
+    /** SHA-256 hex digest of `preparedPdf` for integrity binding across storage round-trips */
+    readonly preparedPdfSha256: string;
+    readonly byteRange: [number, number, number, number];
+    readonly contentsHexStart: number;
+    readonly contentsHexLength: number;
+    readonly signatureLength: number;
+    readonly hashAlgorithm: HashAlgorithmName;
+    readonly signatureAlgorithm: SignatureAlgorithm;
+    readonly signerIdentifier: 'issuerAndSerialNumber' | 'subjectKeyIdentifier';
+    readonly pssSaltLength?: number;
+    /** Base64-encoded signer leaf certificate DER */
+    readonly signerCertDerBase64: string;
+    /** Base64-encoded DER of CMS SignedAttributes SET (tag 0x31) */
+    readonly signedAttrsSetDerBase64: string;
+    /** Base64-encoded DER of CMS SignedAttributes [0] IMPLICIT */
+    readonly signedAttrsImplicit0Base64: string;
+    /** Base64-encoded document digest over ByteRange */
+    readonly documentDigestBase64: string;
+}
+
+export interface PrepareSignatureOptions {
+    /** Signer's X.509 leaf certificate (DER Buffer or PEM string) */
+    certificate: Buffer | string;
+    /** Digest algorithm (default: 'sha256') */
+    hashAlgorithm?: HashAlgorithmName;
+    /** Signature algorithm (inferred from certificate public key if omitted) */
+    signatureAlgorithm?: SignatureAlgorithm;
+    /** Optional RSA-PSS salt length in bytes (defaults to hash byte length) */
+    pssSaltLength?: number;
+    /** CMS SignerIdentifier format (default: 'issuerAndSerialNumber') */
+    signerIdentifier?: 'issuerAndSerialNumber' | 'subjectKeyIdentifier';
+    /** PDF signature field name (auto-generated unique name if omitted) */
+    fieldName?: string;
+    reason?: string;
+    location?: string;
+    contactInfo?: string;
+    name?: string;
+    signingDate?: Date;
+    visible?: VisibleSignatureOptions;
+    /** Optional ISO 32000-1 /DocMDP certification permission level (1, 2, or 3) */
+    docMdpPermission?: 1 | 2 | 3;
+    /** Enables strict PDF/A-safe signing mode (auto-detected from XMP if omitted) */
+    pdfA?: boolean;
+    /** Reserved byte size for the CMS /Contents placeholder (default: 16384) */
+    signatureLength?: number;
+    /** Set true when planning to finalize at B-T/B-LT/B-LTA so placeholder size pre-check accounts for the TSA token */
+    reserveTsaSpace?: boolean;
+}
+
+export interface PrepareSignatureResult {
+    /** PDF with incremental update, patched /ByteRange, and zero-filled /Contents placeholder (store until finalize) */
+    preparedPdf: Buffer;
+    /** Compact, JSON-serializable state to pass to `finalizeSignature()` */
+    state: PreparedSignatureState;
+    /** Exact signing inputs (digest, DigestInfo DER, SignedAttributes DER, algorithm OID/params) for remote CSC/HSM */
+    toBeSigned: SignInput;
+}
+
+export interface FinalizeSignatureOptions {
+    /** Raw signature bytes returned by the remote signer / HSM / CSC `signatures/signHash` */
+    signatureValue: Buffer;
+    /** Optional intermediate/root CA certificates to embed in CMS (may arrive in Phase 2) */
+    certificateChain?: Array<Buffer | string>;
+    /** Target PAdES level (default: 'B-B') */
+    level?: PadesLevel;
+    /** TSA client or HTTP TSA configuration (required for B-T, B-LT, B-LTA) */
+    tsa?: TsaClient | HttpTsaOptions;
+    /** Revocation provider for B-LT / B-LTA */
+    revocationProvider?: RevocationProvider;
+    /** Extra pre-collected validation data to embed in /DSS */
+    extraValidationData?: Partial<ValidationDataBundle>;
+    /** Fail with PadesError if zero OCSP/CRL revocation data is collected for B-LT/B-LTA (default: true) */
+    strictLtv?: boolean;
+    /** Reserved byte size for the B-LTA DocTimeStamp placeholder (default: 12288) */
+    docTimestampLength?: number;
 }
 
 export interface VerifyPdfOptions {

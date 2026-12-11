@@ -1,5 +1,11 @@
 // Public PAdES API
-export { signPdf, addLtv, addDocTimestamp } from './pades/sign.js';
+export {
+    signPdf,
+    prepareSignature,
+    finalizeSignature,
+    addLtv,
+    addDocTimestamp,
+} from './pades/sign.js';
 export { verifyPdf } from './pades/verify.js';
 export { PadesError, type PadesErrorCode, type PadesErrorOptions } from './errors.js';
 
@@ -25,9 +31,13 @@ export { parseCmsSignedData, verifyTimestampToken, type ParsedCmsSignedData, typ
 export type {
     AddDocTimestampOptions,
     AddLtvOptions,
+    FinalizeSignatureOptions,
     HashAlgorithmName,
     HttpTsaOptions,
     PadesLevel,
+    PreparedSignatureState,
+    PrepareSignatureOptions,
+    PrepareSignatureResult,
     RevocationProvider,
     SignatureAlgorithm,
     SignatureVerificationDetail,

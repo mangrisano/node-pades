@@ -2,11 +2,14 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { deflateSync } from 'node:zlib';
-import { PDFDocument, StandardFonts } from 'pdf-lib';
+import { degrees, PDFDocument, StandardFonts } from 'pdf-lib';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
     addDocTimestamp,
     addLtv,
+    finalizeSignature,
+    PadesError,
+    prepareSignature,
     signPdf,
     verifyPdf,
     verifyTimestampToken,
@@ -14,8 +17,9 @@ import {
     type TsaClient,
 } from '../src/index.js';
 import { decodeDer, decodeIntegerBigInt, decodeOid, decodeTime, encodeOid, encodeTlv, TAG } from '../src/asn1/der.js';
+import { normalizeEcdsaSignatureToDer } from '../src/cms/builder.js';
 import { fetchBytesWithPolicy } from '../src/http/client.js';
-import { hasDuplicateDictKeys } from '../src/pdf/dict.js';
+import { extractDictEntry, hasDuplicateDictKeys, parseRef, parseRefArray } from '../src/pdf/dict.js';
 import { extractSignedBytes } from '../src/pdf/incremental.js';
 import {
     decodePdfString,
@@ -837,6 +841,245 @@ describe('node-pades', () => {
                     }),
             }),
         ).rejects.toThrow(/HTTPS-to-HTTP redirect/);
+    });
+
+    it('blocks B1 (FreeText annotation overlay), comment/#XX dict tricks, and fixes B2/B3/B4/B6/B7/B8', async () => {
+        const signer = createAsyncTestSigner({
+            certPem: pki.rsaSignerCertPem,
+            keyPem: pki.rsaSignerKeyPem,
+            chainPems: [pki.rootCertPem],
+        });
+
+        // Gemini #1: comment `% (` in nested dict, commented ref in parseRefArray, and #XX hex name escape
+        expect(
+            readBalancedDict('<< /Extensions << % (\n >> /Pages 99 0 R >>', 0),
+        ).toBe('<< /Extensions << % (\n >> /Pages 99 0 R >>');
+        expect(parseRefArray('[ % 14 0 R\n (15 0 R) 16 0 R ]')).toEqual([{ objNum: 16, genNum: 0 }]);
+        expect(extractDictEntry('<< /E#6ecrypt 99 0 R >>', 'Encrypt')).toBe('99 0 R');
+
+        // B1: FreeText annotation overlay between Sig1 and Sig2 MUST fail Sig1 verification
+        const sig1 = await signPdf(classicPdf, { signer, level: 'B-B' });
+        const doc1 = parsePdfDocument(sig1);
+        const fakeAnnotObjNum = doc1.size;
+        const fakeAnnotOff = sig1.length + 1;
+        const fakeAnnot = `\n${fakeAnnotObjNum} 0 obj\n<< /Type /Annot /Subtype /FreeText /Rect [0 0 595 842] /Contents (PAY 999999 EUR) >>\nendobj\n`;
+        const pageObjOff = sig1.length + fakeAnnot.length;
+        const page3Body = `3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R /Annots [8 0 R ${fakeAnnotObjNum} 0 R] >>\nendobj\n`;
+        const xrefOff = pageObjOff + page3Body.length;
+        const overlayXref =
+            `xref\n3 1\n${String(pageObjOff).padStart(10, '0')} 00000 n \n` +
+            `${fakeAnnotObjNum} 1\n${String(fakeAnnotOff).padStart(10, '0')} 00000 n \n` +
+            `trailer\n<< /Size ${fakeAnnotObjNum + 1} /Root 1 0 R /Prev ${doc1.lastStartXref} >>\n` +
+            `startxref\n${xrefOff}\n%%EOF\n`;
+        const withOverlay = Buffer.concat([sig1, Buffer.from(fakeAnnot + page3Body + overlayXref, 'latin1')]);
+        const counterSignedOverlay = await signPdf(withOverlay, { signer, level: 'B-B' });
+        const b1Res = verifyPdf(counterSignedOverlay, { trustedCertificates: [pki.rootCertPem] });
+        expect(b1Res.valid).toBe(false);
+        expect(b1Res.signatures[0]!.valid).toBe(false);
+        expect(b1Res.signatures[0]!.errors.some((e) => e.includes('non-signature annotation'))).toBe(true);
+
+        // B2: /Rotate 90 visible signature maps visual bottom-left [10,10,100,50] to [535 10 585 110]
+        const rotDoc = await PDFDocument.create();
+        const rotPage = rotDoc.addPage([595, 842]);
+        rotPage.setRotation(degrees(90));
+        const rotatedPdf = Buffer.from(await rotDoc.save({ useObjectStreams: false }));
+        const signedRot90 = await signPdf(rotatedPdf, {
+            signer,
+            level: 'B-B',
+            visible: { rect: [10, 10, 100, 50] },
+        });
+        expect(signedRot90.toString('latin1')).toContain('/Rect [535 10 585 110]');
+
+        // B3: raw 64-byte ECDSA signature whose first byte is 0x30 MUST be converted to DER SEQUENCE { r, s }
+        const raw0x30 = Buffer.alloc(64, 0x11);
+        raw0x30[0] = 0x30;
+        const normalized = normalizeEcdsaSignatureToDer(raw0x30, 'prime256v1');
+        const derNode = decodeDer(normalized);
+        expect(derNode.tag).toBe(TAG.SEQUENCE);
+        expect(derNode.children).toHaveLength(2);
+        expect(derNode.children[0]!.tag).toBe(TAG.INTEGER);
+        expect(derNode.children[1]!.tag).toBe(TAG.INTEGER);
+
+        // B4: B-LT with empty revocation provider throws PadesError('REVOCATION_HTTP_ERROR')
+        const emptyProvider: RevocationProvider = {
+            async collectValidationData(certs) {
+                return { certs, ocsps: [], crls: [] };
+            },
+        };
+        await expect(
+            signPdf(classicPdf, { signer, level: 'B-LT', tsa, revocationProvider: emptyProvider }),
+        ).rejects.toSatisfy((err: unknown) => err instanceof PadesError && err.code === 'REVOCATION_HTTP_ERROR');
+
+        // B6: non-Latin-1 /Reason round-trips via UTF-16BE without corruption
+        const unicodeReason = 'Zatwierdzono – Łódź €';
+        const signedUnicode = await signPdf(classicPdf, { signer, level: 'B-B', reason: unicodeReason });
+        const unicodeRes = verifyPdf(signedUnicode, { trustedCertificates: [pki.rootCertPem] });
+        expect(unicodeRes.valid).toBe(true);
+        expect(unicodeRes.signatures[0]!.reason).toBe(unicodeReason);
+
+        // B7: visible text containing the ByteRange placeholder literal does not corrupt /ByteRange
+        const signedPlaceholderText = await signPdf(classicPdf, {
+            signer,
+            level: 'B-B',
+            visible: {
+                rect: [40, 40, 220, 60],
+                textLines: ['Literal [0 0000000000 0000000000 0000000000] test'],
+            },
+        });
+        expect(verifyPdf(signedPlaceholderText, { trustedCertificates: [pki.rootCertPem] }).valid).toBe(true);
+
+        // B8: signatureLength overflow is caught BEFORE calling remote signer.sign() with PadesError.code
+        let signCalled = false;
+        const countingSigner = {
+            getCertificate: () => pki.rsaSignerCertPem,
+            sign: async () => {
+                signCalled = true;
+                return Buffer.alloc(256);
+            },
+        };
+        await expect(
+            signPdf(classicPdf, { signer: countingSigner, level: 'B-B', signatureLength: 100 }),
+        ).rejects.toSatisfy((err: unknown) => err instanceof PadesError && err.code === 'PLACEHOLDER_OVERFLOW');
+        expect(signCalled).toBe(false);
+    });
+
+    it('supports stateless two-step remote signing (prepareSignature -> JSON state -> finalizeSignature B-LTA) with integrity & partialPdf recovery', async () => {
+        const remoteSigner = createAsyncTestSigner({
+            certPem: pki.rsaSignerCertPem,
+            keyPem: pki.rsaSignerKeyPem,
+            chainPems: [pki.rootCertPem],
+        });
+
+        // Phase 1: Prepare on Pod A (no remote signer call, only leaf cert)
+        const prep = prepareSignature(pdfLibXrefStreamPdf, {
+            certificate: pki.rsaSignerCertPem,
+            reason: 'Remote CSC v2 SCAL2 approval',
+            reserveTsaSpace: true,
+        });
+        expect(prep.toBeSigned.digest.length).toBe(32);
+        expect(prep.toBeSigned.digestInfoDer.length).toBeGreaterThan(32);
+        expect(prep.toBeSigned.signatureAlgorithmOid).toBe('1.2.840.113549.1.1.11');
+
+        // Simulate persisting state to Redis/DB across HTTP requests
+        const serializedState = JSON.stringify(prep.state);
+        const restoredState = JSON.parse(serializedState);
+
+        // Remote QTSP signs the digest after user OTP approval
+        const rawSig = await remoteSigner.sign(prep.toBeSigned);
+
+        // Integrity check: wrong/corrupted preparedPdf MUST be rejected with INVALID_PDF
+        const wrongPdf = Buffer.from(prep.preparedPdf);
+        wrongPdf[0] ^= 0xff;
+        await expect(
+            finalizeSignature(wrongPdf, restoredState, { signatureValue: rawSig }),
+        ).rejects.toSatisfy((err: unknown) => err instanceof PadesError && err.code === 'INVALID_PDF');
+
+        // Phase 2: Finalize on Pod B to full PAdES B-LTA (chain supplied in Phase 2)
+        const finalPdf = await finalizeSignature(prep.preparedPdf, restoredState, {
+            signatureValue: rawSig,
+            certificateChain: [pki.rootCertPem],
+            level: 'B-LTA',
+            tsa,
+            revocationProvider,
+        });
+        const verifyRes = verifyPdf(finalPdf, { trustedCertificates: [pki.rootCertPem] });
+        expect(verifyRes.valid).toBe(true);
+        expect(verifyRes.overallLevel).toBe('B-LTA');
+        expect(verifyRes.signatures[0]!.reason).toBe('Remote CSC v2 SCAL2 approval');
+
+        // partialPdf recovery: if B-LT revocation fails, PadesError carries a valid B-T PDF
+        const emptyProvider: RevocationProvider = {
+            async collectValidationData(certs) {
+                return { certs, ocsps: [], crls: [] };
+            },
+        };
+        let caughtPartial: Buffer | undefined;
+        try {
+            await finalizeSignature(prep.preparedPdf, restoredState, {
+                signatureValue: rawSig,
+                certificateChain: [pki.rootCertPem],
+                level: 'B-LT',
+                tsa,
+                revocationProvider: emptyProvider,
+            });
+        } catch (err) {
+            expect(err).toBeInstanceOf(PadesError);
+            caughtPartial = (err as PadesError).partialPdf;
+        }
+        expect(caughtPartial).toBeInstanceOf(Buffer);
+        const partialVerify = verifyPdf(caughtPartial!, { trustedCertificates: [pki.rootCertPem] });
+        expect(partialVerify.valid).toBe(true);
+        expect(partialVerify.overallLevel).toBe('B-T');
+
+        // N1: repeated addLtv() after B-LT and B-LTA MUST stay valid
+        const blt1 = await signPdf(classicPdf, { signer: remoteSigner, level: 'B-LT', tsa, revocationProvider });
+        const blt2 = await addLtv(blt1, { revocationProvider });
+        expect(verifyPdf(blt2, { trustedCertificates: [pki.rootCertPem] }).valid).toBe(true);
+
+        // N6: wrong-key signature in finalizeSignature MUST fail BEFORE calling TSA (0 TSA calls)
+        let tsaCalls = 0;
+        const countingTsa: TsaClient = {
+            async getTimestampToken(digest, alg) {
+                tsaCalls++;
+                return tsa.getTimestampToken(digest, alg);
+            },
+        };
+        await expect(
+            finalizeSignature(prep.preparedPdf, restoredState, {
+                signatureValue: Buffer.alloc(256, 0xcd),
+                level: 'B-T',
+                tsa: countingTsa,
+            }),
+        ).rejects.toSatisfy((err: unknown) => err instanceof PadesError && err.code === 'SIGNER_ERROR');
+        expect(tsaCalls).toBe(0);
+
+        // Gemini #5 / N9: tampered PreparedSignatureState (byteRange or signedAttrs) rejected
+        const tamperedState = { ...restoredState, byteRange: [0, 10, 20, 30] as [number, number, number, number] };
+        await expect(
+            finalizeSignature(prep.preparedPdf, tamperedState, { signatureValue: rawSig }),
+        ).rejects.toSatisfy((err: unknown) => err instanceof PadesError && err.code === 'INVALID_PDF');
+
+        // Gemini #1, #2, #4: comment-prefix decoy dict, comment inside ref, comment inside number array
+        expect(
+            extractDictEntry('% << /Pages 2 0 R >>\n<< /Type /Catalog /Pages 99 0 R >>', 'Pages'),
+        ).toBe('99 0 R');
+        expect(parseRef('99 %comment\n 0 R')).toEqual({ objNum: 99, genNum: 0 });
+        expect(parseNumberArray('[0 0 612 792 % 0\n]')).toEqual([0, 0, 612, 792]);
+
+        // Gemini #3: inline dict with (>]) inside PDF array does not prematurely close the array
+        expect(extractDictEntry('<< /Arr [ << /A (>]) >> ] /After 1 >>', 'After')).toBe('1');
+
+        // Opus B1: full xref without /Prev omitting signed object 4 (content stream) MUST fail verification
+        const sigForB1 = await signPdf(classicPdf, { signer: remoteSigner, level: 'B-B' });
+        const docB1 = parsePdfDocument(sigForB1);
+        const dssNum = docB1.size;
+        const dssOff = sigForB1.length + 1;
+        const dssBody = `\n${dssNum} 0 obj\n<< /Certs [] >>\nendobj\n`;
+        const catOff = sigForB1.length + dssBody.length;
+        const catBody = `1 0 obj\n<< /Type /Catalog /Pages 2 0 R /AcroForm 9 0 R /DSS ${dssNum} 0 R >>\nendobj\n`;
+        const b1XrefOff = catOff + catBody.length;
+        // Full xref omitting obj 4 and omitting /Prev!
+        const b1Entries: string[] = ['xref'];
+        for (const [objNum, entry] of [...docB1.xref.entries()].sort((a, b) => a[0] - b[0])) {
+            if (objNum === 4 || entry.type !== 'offset') continue;
+            const off = objNum === 1 ? catOff : entry.offset;
+            b1Entries.push(`${objNum} 1\n${String(off).padStart(10, '0')} 00000 n `);
+        }
+        b1Entries.push(`${dssNum} 1\n${String(dssOff).padStart(10, '0')} 00000 n `);
+        const b1Tail =
+            b1Entries.join('\n') +
+            `\ntrailer\n<< /Size ${dssNum + 1} /Root 1 0 R >>\nstartxref\n${b1XrefOff}\n%%EOF\n`;
+        const b1Forged = Buffer.concat([sigForB1, Buffer.from(dssBody + catBody + b1Tail, 'latin1')]);
+        const b1Res = verifyPdf(b1Forged, { trustedCertificates: [pki.rootCertPem] });
+        expect(b1Res.valid).toBe(false);
+        expect(b1Res.signatures[0]!.coversWholeDocument).toBe(false);
+
+        // Gemini #2: trailer dictionary with duplicate /Root keys MUST be rejected
+        const dupTrailerPdf = Buffer.from(
+            classicPdf.toString('latin1').replace('/Root 1 0 R', '/Root 1 0 R /Root 99 0 R'),
+            'latin1',
+        );
+        expect(() => parsePdfDocument(dupTrailerPdf)).toThrow(/duplicate keys/i);
     });
 });
 

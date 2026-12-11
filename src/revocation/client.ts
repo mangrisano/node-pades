@@ -9,12 +9,14 @@ import {
 } from '../asn1/der.js';
 import { OID } from '../asn1/oids.js';
 import { parseCertificate, pemToDer, type ParsedCertificate } from '../asn1/x509.js';
-import { assertSafeHttpUrl, fetchBytesWithPolicy } from '../http/client.js';
+import { assertSafeHttpUrl, fetchBytesWithPolicy, type DnsLookupFn } from '../http/client.js';
 import type { RevocationProvider, ValidationDataBundle } from '../pades/types.js';
 import { verifyCrlForCertificate, verifyOcspForCertificate } from './verify.js';
 
 const DEFAULT_MAX_OCSP_BYTES = 1024 * 1024; // 1 MiB
 const DEFAULT_MAX_CRL_BYTES = 10 * 1024 * 1024; // 10 MiB
+const MAX_URLS_PER_CERT = 4;
+const MAX_TOTAL_HTTP_REQUESTS = 20;
 
 export { assertSafeHttpUrl as assertSafeRevocationUrl };
 
@@ -71,6 +73,8 @@ export interface HttpRevocationProviderOptions {
     timeoutMs?: number;
     /** Optional custom fetch implementation */
     fetchFn?: typeof fetch;
+    /** Optional custom DNS resolver (for deterministic offline tests without disabling SSRF guard) */
+    lookupFn?: DnsLookupFn;
     /**
      * Allow fetching OCSP/CRL/AIA URLs that resolve to private/loopback IP ranges.
      * Defaults to false (blocks SSRF against internal networks and cloud metadata endpoints).
@@ -89,6 +93,7 @@ export interface HttpRevocationProviderOptions {
 export class HttpRevocationProvider implements RevocationProvider {
     private readonly timeoutMs: number;
     private readonly fetchFn: typeof fetch;
+    private readonly lookupFn?: DnsLookupFn;
     private readonly allowPrivateNetworks: boolean;
     private readonly maxOcspResponseBytes: number;
     private readonly maxCrlResponseBytes: number;
@@ -96,6 +101,7 @@ export class HttpRevocationProvider implements RevocationProvider {
     constructor(options?: HttpRevocationProviderOptions) {
         this.timeoutMs = options?.timeoutMs ?? 10000;
         this.fetchFn = options?.fetchFn ?? fetch;
+        this.lookupFn = options?.lookupFn;
         this.allowPrivateNetworks = options?.allowPrivateNetworks ?? false;
         this.maxOcspResponseBytes = options?.maxOcspResponseBytes ?? DEFAULT_MAX_OCSP_BYTES;
         this.maxCrlResponseBytes = options?.maxCrlResponseBytes ?? DEFAULT_MAX_CRL_BYTES;
@@ -108,8 +114,10 @@ export class HttpRevocationProvider implements RevocationProvider {
             certMap.set(parsed.fingerprint256, parsed);
         }
 
+        const budget = { remaining: MAX_TOTAL_HTTP_REQUESTS };
+
         // 0. Follow AIA caIssuers URLs (RFC 5280 §4.2.2.1) to complete missing intermediate certs
-        await this.fetchMissingCaIssuers(certMap);
+        await this.fetchMissingCaIssuers(certMap, budget);
 
         const parsedCerts = [...certMap.values()];
         const ocsps: Buffer[] = [];
@@ -133,7 +141,9 @@ export class HttpRevocationProvider implements RevocationProvider {
             let gotOcsp = false;
             if (issuer && cert.ocspUrls.length > 0) {
                 const ocspReq = buildOcspRequest(cert, issuer);
-                for (const url of cert.ocspUrls) {
+                for (const url of cert.ocspUrls.slice(0, MAX_URLS_PER_CERT)) {
+                    if (budget.remaining <= 0) break;
+                    budget.remaining--;
                     try {
                         const respDer = await this.fetchBytesSafely(
                             url,
@@ -149,7 +159,8 @@ export class HttpRevocationProvider implements RevocationProvider {
                         );
                         if (respDer && isOcspResponseSuccessful(respDer)) {
                             const verified = verifyOcspForCertificate(respDer, cert, issuer);
-                            if (verified?.signatureValid) {
+                            // Only accept definitive OCSP status ('good' or 'revoked'); fall back to CRL on 'unknown' (B5)
+                            if (verified?.signatureValid && verified.status !== 'unknown') {
                                 ocsps.push(respDer);
                                 gotOcsp = true;
                                 break;
@@ -161,10 +172,11 @@ export class HttpRevocationProvider implements RevocationProvider {
                 }
             }
 
-            // 2. Fallback with CRL from CDP URLs if no verified OCSP obtained
+            // 2. Fallback with CRL from CDP URLs if no definitive OCSP obtained
             if (!gotOcsp && cert.crlUrls.length > 0) {
-                for (const url of cert.crlUrls) {
-                    if (fetchedCrlUrls.has(url)) continue;
+                for (const url of cert.crlUrls.slice(0, MAX_URLS_PER_CERT)) {
+                    if (fetchedCrlUrls.has(url) || budget.remaining <= 0) continue;
+                    budget.remaining--;
                     try {
                         const rawCrl = await this.fetchBytesSafely(
                             url,
@@ -199,6 +211,7 @@ export class HttpRevocationProvider implements RevocationProvider {
 
     private async fetchMissingCaIssuers(
         certMap: Map<string, ParsedCertificate>,
+        budget: { remaining: number },
         maxDepth = 5,
     ): Promise<void> {
         const fetchedUrls = new Set<string>();
@@ -215,9 +228,10 @@ export class HttpRevocationProvider implements RevocationProvider {
                 );
                 if (hasIssuer) continue;
 
-                for (const url of cert.caIssuersUrls) {
-                    if (fetchedUrls.has(url)) continue;
+                for (const url of cert.caIssuersUrls.slice(0, MAX_URLS_PER_CERT)) {
+                    if (fetchedUrls.has(url) || budget.remaining <= 0) continue;
                     fetchedUrls.add(url);
+                    budget.remaining--;
                     try {
                         const buf = await this.fetchBytesSafely(
                             url,
@@ -250,6 +264,7 @@ export class HttpRevocationProvider implements RevocationProvider {
             timeoutMs: this.timeoutMs,
             maxResponseBytes: maxBytes,
             fetchFn: this.fetchFn,
+            lookupFn: this.lookupFn,
             enforceSsrfGuard: true,
             allowPrivateNetworks: this.allowPrivateNetworks,
         });

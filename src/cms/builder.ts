@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import {
     TAG,
+    decodeDer,
     encodeAlgorithmIdentifier,
     encodeContext,
     encodeInteger,
@@ -22,6 +23,8 @@ export interface BuildPadesCmsOptions {
     hashAlgorithm: HashAlgorithmName;
     /** Custom asynchronous signer */
     signer: Signer;
+    /** Optional pre-parsed signer certificate (avoids calling signer.getCertificate() twice) */
+    signerCert?: ParsedCertificate;
     /**
      * SignerIdentifier format in CMS SignerInfo (RFC 5652 §5.3).
      * Defaults to 'issuerAndSerialNumber' (version 1).
@@ -54,7 +57,8 @@ function inferSignatureAlgorithm(cert: ParsedCertificate): SignatureAlgorithm {
 function encodeSignatureAlgorithmIdentifier(
     sigAlg: SignatureAlgorithm,
     hashAlg: HashAlgorithmName,
-): Buffer {
+    pssSaltLength?: number,
+): { der: Buffer; oid: string; paramsDer?: Buffer } {
     if (sigAlg === 'rsa-pkcs1v15') {
         const oid =
             hashAlg === 'sha256'
@@ -62,7 +66,7 @@ function encodeSignatureAlgorithmIdentifier(
                 : hashAlg === 'sha384'
                     ? OID.SHA384_WITH_RSA
                     : OID.SHA512_WITH_RSA;
-        return encodeAlgorithmIdentifier(oid);
+        return { der: encodeAlgorithmIdentifier(oid), oid };
     }
 
     if (sigAlg === 'ecdsa') {
@@ -73,20 +77,27 @@ function encodeSignatureAlgorithmIdentifier(
                     ? OID.ECDSA_WITH_SHA384
                     : OID.ECDSA_WITH_SHA512;
         // RFC 5754 / RFC 3279: ECDSA AlgorithmIdentifier parameters MUST be omitted
-        return encodeAlgorithmIdentifier(oid, null);
+        return { der: encodeAlgorithmIdentifier(oid, null), oid };
     }
 
-    // RSA-PSS (RFC 4055 / RFC 8017)
+    // RSA-PSS (RFC 4055 / RFC 8017): omit [2] saltLength when equal to ASN.1 DEFAULT (20) per DER rules
     const hashOid = hashNameToOid(hashAlg);
     const hashAlgId = encodeAlgorithmIdentifier(hashOid);
     const mgf1AlgId = encodeAlgorithmIdentifier(OID.MGF1, hashAlgId);
-    const saltLen = hashByteLength(hashAlg);
-    const pssParams = encodeSequence([
+    const saltLen = pssSaltLength ?? hashByteLength(hashAlg);
+    const pssFields: Buffer[] = [
         encodeContext(0, hashAlgId, true),
         encodeContext(1, mgf1AlgId, true),
-        encodeContext(2, encodeInteger(saltLen), true),
-    ]);
-    return encodeAlgorithmIdentifier(OID.RSASSA_PSS, pssParams);
+    ];
+    if (saltLen !== 20) {
+        pssFields.push(encodeContext(2, encodeInteger(saltLen), true));
+    }
+    const pssParams = encodeSequence(pssFields);
+    return {
+        der: encodeAlgorithmIdentifier(OID.RSASSA_PSS, pssParams),
+        oid: OID.RSASSA_PSS,
+        paramsDer: pssParams,
+    };
 }
 
 function encodeAttribute(oid: string, values: Buffer[]): Buffer {
@@ -94,14 +105,46 @@ function encodeAttribute(oid: string, values: Buffer[]): Buffer {
 }
 
 /**
- * Normalizes IEEE P1363 raw ECDSA signatures (r || s of 64/96/132 bytes, as returned by WebCrypto / Azure Key Vault)
+ * Normalizes IEEE P1363 raw ECDSA signatures (r || s, as returned by WebCrypto / Azure Key Vault / PKCS#11)
  * into ASN.1 DER SEQUENCE { r INTEGER, s INTEGER } required by CMS (RFC 5753).
+ * Properly parses DER structure instead of checking only the first byte `0x30` (avoids 1-in-256 raw collisions).
  */
-function normalizeEcdsaSignatureToDer(sig: Buffer): Buffer {
-    if (sig.length > 0 && sig[0] === TAG.SEQUENCE) {
-        return sig;
+export function normalizeEcdsaSignatureToDer(sig: Buffer, namedCurve?: string): Buffer {
+    // 1. Treat as DER only if it parses cleanly as a SEQUENCE of exactly 2 INTEGERs covering the whole buffer
+    try {
+        const node = decodeDer(sig);
+        if (
+            node.tag === TAG.SEQUENCE &&
+            node.end === sig.length &&
+            node.children.length === 2 &&
+            node.children[0]!.tag === TAG.INTEGER &&
+            node.children[1]!.tag === TAG.INTEGER
+        ) {
+            return sig;
+        }
+    } catch {
+        // Not valid DER — check raw IEEE P1363 below
     }
-    if (sig.length === 64 || sig.length === 96 || sig.length === 132) {
+
+    const curveRawLengths: Record<string, number> = {
+        prime256v1: 64,
+        'P-256': 64,
+        secp256k1: 64,
+        brainpoolP256r1: 64,
+        secp384r1: 96,
+        'P-384': 96,
+        brainpoolP384r1: 96,
+        brainpoolP512r1: 128,
+        secp521r1: 132,
+        'P-521': 132,
+    };
+    const expectedRawLen = namedCurve ? curveRawLengths[namedCurve] : undefined;
+    const isKnownRawLen =
+        expectedRawLen !== undefined
+            ? sig.length === expectedRawLen
+            : sig.length === 64 || sig.length === 96 || sig.length === 128 || sig.length === 132;
+
+    if (isKnownRawLen) {
         const half = sig.length / 2;
         const r = sig.subarray(0, half);
         const s = sig.subarray(half);
@@ -110,20 +153,123 @@ function normalizeEcdsaSignatureToDer(sig: Buffer): Buffer {
     return sig;
 }
 
+export interface PreparePadesCmsOptions {
+    /** Digest of the PDF ByteRange bytes */
+    documentDigest: Buffer;
+    /** Hash algorithm used to compute documentDigest */
+    hashAlgorithm: HashAlgorithmName;
+    /** Parsed signer leaf certificate */
+    signerCert: ParsedCertificate;
+    /** Signature algorithm (inferred from certificate public key if omitted) */
+    signatureAlgorithm?: SignatureAlgorithm;
+    /** Optional RSA-PSS salt length in bytes */
+    pssSaltLength?: number;
+}
+
+export interface PreparedPadesCms {
+    signerCert: ParsedCertificate;
+    hashAlgorithm: HashAlgorithmName;
+    signatureAlgorithm: SignatureAlgorithm;
+    signatureAlgorithmOid: string;
+    signatureAlgorithmParamsDer?: Buffer;
+    pssSaltLength?: number;
+    digestAlgId: Buffer;
+    sigAlgId: Buffer;
+    signedAttrsSetDer: Buffer;
+    signedAttrsImplicit0: Buffer;
+    digest: Buffer;
+    digestInfoDer: Buffer;
+}
+
+export interface AssemblePadesCmsOptions {
+    signerCert: ParsedCertificate;
+    hashAlgorithm: HashAlgorithmName;
+    signatureAlgorithm: SignatureAlgorithm;
+    pssSaltLength?: number;
+    signedAttrsImplicit0: Buffer;
+    signatureValue: Buffer;
+    certificateChain?: Array<Buffer | string>;
+    signerIdentifier?: 'issuerAndSerialNumber' | 'subjectKeyIdentifier';
+    getSignatureTimestamp?: (signatureValue: Buffer) => Promise<Buffer>;
+}
+
 /**
- * Builds a PAdES-compliant detached CMS SignedData (ETSI EN 319 142-1 / CAdES-B / CAdES-T).
- * Per ETSI EN 319 142-1 §6.3, the CMS signing-time attribute is intentionally omitted.
+ * Step 1 of two-phase CMS construction: deterministically builds PAdES SignedAttributes
+ * (ETSI EN 319 142-1 §6.3: contentType, messageDigest, signing-certificate-v2; no signing-time)
+ * and computes the exact digest and DigestInfo DER to send to a remote signer / HSM / CSC API.
  */
-export async function buildPadesCms(options: BuildPadesCmsOptions): Promise<BuildPadesCmsResult> {
-    const { documentDigest, hashAlgorithm, signer, getSignatureTimestamp } = options;
+export function preparePadesSignedAttrs(options: PreparePadesCmsOptions): PreparedPadesCms {
+    const { documentDigest, hashAlgorithm, signerCert, pssSaltLength } = options;
+    const signatureAlgorithm = options.signatureAlgorithm ?? inferSignatureAlgorithm(signerCert);
+    const digestAlgId = encodeAlgorithmIdentifier(hashNameToOid(hashAlgorithm));
+    const sigAlgEncoded = encodeSignatureAlgorithmIdentifier(
+        signatureAlgorithm,
+        hashAlgorithm,
+        pssSaltLength,
+    );
 
-    const rawSignerCert = await signer.getCertificate();
-    const signerCert = parseCertificate(rawSignerCert);
+    const attrContentType = encodeAttribute(OID.CONTENT_TYPE, [encodeOid(OID.DATA)]);
+    const attrMessageDigest = encodeAttribute(OID.MESSAGE_DIGEST, [encodeOctetString(documentDigest)]);
+    const essCertIdV2 = buildEssCertIdV2(signerCert, hashAlgorithm);
+    const signingCertificateV2 = encodeSequence([encodeSequence([essCertIdV2])]);
+    const attrSigningCertV2 = encodeAttribute(OID.SIGNING_CERTIFICATE_V2, [signingCertificateV2]);
 
-    const chainInputs = signer.getCertificateChain ? await signer.getCertificateChain() : [];
-    const chainCerts = chainInputs.map((c) => parseCertificate(c));
+    const signedAttrsList = [attrContentType, attrMessageDigest, attrSigningCertV2];
+    const signedAttrsSetDer = encodeSet(signedAttrsList, true);
+    const sortedAttrsContent = Buffer.concat(
+        [...signedAttrsList].sort((a, b) => Buffer.compare(a, b)),
+    );
+    const signedAttrsImplicit0 = encodeContext(0, sortedAttrsContent, true);
+    const digest = createHash(hashAlgorithm).update(signedAttrsSetDer).digest();
+    const digestInfoDer = encodeSequence([digestAlgId, encodeOctetString(digest)]);
 
-    // Deduplicate certificates by SHA-256 fingerprint
+    return {
+        signerCert,
+        hashAlgorithm,
+        signatureAlgorithm,
+        signatureAlgorithmOid: sigAlgEncoded.oid,
+        signatureAlgorithmParamsDer: sigAlgEncoded.paramsDer,
+        pssSaltLength,
+        digestAlgId,
+        sigAlgId: sigAlgEncoded.der,
+        signedAttrsSetDer,
+        signedAttrsImplicit0,
+        digest,
+        digestInfoDer,
+    };
+}
+
+/**
+ * Step 2 of two-phase CMS construction: assembles the detached CMS SignedData from the
+ * remotely produced signature value, normalizes ECDSA P1363 -> DER if needed, optionally
+ * attaches an RFC 3161 signature timestamp (B-T), and self-verifies the resulting CMS.
+ */
+export async function assemblePadesCms(options: AssemblePadesCmsOptions): Promise<BuildPadesCmsResult> {
+    const {
+        signerCert,
+        hashAlgorithm,
+        signatureAlgorithm,
+        pssSaltLength,
+        signedAttrsImplicit0,
+        certificateChain,
+        getSignatureTimestamp,
+    } = options;
+
+    if (!Buffer.isBuffer(options.signatureValue) || options.signatureValue.length === 0) {
+        throw new PadesError('Signer returned an empty or invalid signature buffer', {
+            code: 'SIGNER_ERROR',
+        });
+    }
+
+    const signatureValue =
+        signatureAlgorithm === 'ecdsa'
+            ? normalizeEcdsaSignatureToDer(
+                  options.signatureValue,
+                  signerCert.x509.publicKey.asymmetricKeyDetails?.namedCurve,
+              )
+            : options.signatureValue;
+
+    const chainCerts = (certificateChain ?? []).map((c) => parseCertificate(c));
     const seen = new Set<string>([signerCert.fingerprint256]);
     const embeddedCertsDer: Buffer[] = [signerCert.rawDer];
     for (const c of chainCerts) {
@@ -133,114 +279,75 @@ export async function buildPadesCms(options: BuildPadesCmsOptions): Promise<Buil
         }
     }
 
-    const signatureAlgorithm = signer.signatureAlgorithm ?? inferSignatureAlgorithm(signerCert);
     const digestAlgId = encodeAlgorithmIdentifier(hashNameToOid(hashAlgorithm));
-
-    // 1. Build SignedAttributes (ETSI EN 319 142-1 §6.3: contentType, messageDigest, signing-certificate-v2)
-    const attrContentType = encodeAttribute(OID.CONTENT_TYPE, [encodeOid(OID.DATA)]);
-    const attrMessageDigest = encodeAttribute(OID.MESSAGE_DIGEST, [encodeOctetString(documentDigest)]);
-    const essCertIdV2 = buildEssCertIdV2(signerCert, hashAlgorithm);
-    const signingCertificateV2 = encodeSequence([encodeSequence([essCertIdV2])]);
-    const attrSigningCertV2 = encodeAttribute(OID.SIGNING_CERTIFICATE_V2, [signingCertificateV2]);
-
-    const signedAttrsList = [attrContentType, attrMessageDigest, attrSigningCertV2];
-    // RFC 5652 §5.4: DER encoding of SignedAttributes as SET OF (tag 0x31) for hashing/signing
-    const signedAttrsSetDer = encodeSet(signedAttrsList, true);
-    // Extract sorted content bytes of the SET to re-tag as [0] IMPLICIT (0xA0) inside SignerInfo
-    // We sort the exact same way encodeSet does:
-    const sortedAttrsContent = Buffer.concat(
-        [...signedAttrsList].sort((a, b) => Buffer.compare(a, b)),
-    );
-    const signedAttrsImplicit0 = encodeContext(0, sortedAttrsContent, true);
-
-    // 2. Call the custom async signer
-    const signedAttrsDigest = createHash(hashAlgorithm).update(signedAttrsSetDer).digest();
-    const rawSignatureValue = await signer.sign({
-        signedAttrsDer: signedAttrsSetDer,
-        digest: signedAttrsDigest,
-        hashAlgorithm,
+    const sigAlgId = encodeSignatureAlgorithmIdentifier(
         signatureAlgorithm,
-    });
+        hashAlgorithm,
+        pssSaltLength,
+    ).der;
 
-    if (!Buffer.isBuffer(rawSignatureValue) || rawSignatureValue.length === 0) {
-        throw new PadesError('Signer returned an empty or invalid signature buffer', {
-            code: 'SIGNER_ERROR',
-        });
-    }
-
-    const signatureValue =
-        signatureAlgorithm === 'ecdsa'
-            ? normalizeEcdsaSignatureToDer(rawSignatureValue)
-            : rawSignatureValue;
-
-    // 3. Optional PAdES B-T unsigned attribute: id-aa-signatureTimeStampToken
-    let unsignedAttrsImplicit1: Buffer | undefined;
-    if (getSignatureTimestamp) {
-        const tstTokenDer = await getSignatureTimestamp(signatureValue);
-        const attrTimestamp = encodeAttribute(OID.SIGNATURE_TIMESTAMP_TOKEN, [tstTokenDer]);
-        unsignedAttrsImplicit1 = encodeContext(1, attrTimestamp, true);
-    }
-
-    // 4. Assemble SignerInfo (RFC 5652 §5.3)
     const useSki = options.signerIdentifier === 'subjectKeyIdentifier';
     let signerInfoVersion = 1;
     let sidEncoded: Buffer;
     if (useSki) {
         if (!signerCert.subjectKeyIdentifier) {
-            throw new Error(
+            throw new PadesError(
                 'signerIdentifier="subjectKeyIdentifier" requires the signer certificate to contain a SubjectKeyIdentifier (2.5.29.14) extension',
+                { code: 'CONFIGURATION_ERROR' },
             );
         }
         signerInfoVersion = 3;
-        // SubjectKeyIdentifier ::= [0] IMPLICIT OCTET STRING
         sidEncoded = encodeContext(0, signerCert.subjectKeyIdentifier, false);
     } else {
         sidEncoded = encodeSequence([signerCert.issuerDer, signerCert.serialNumberDer]);
     }
 
-    const sigAlgId = encodeSignatureAlgorithmIdentifier(signatureAlgorithm, hashAlgorithm);
-
-    const signerInfoFields: Buffer[] = [
-        encodeInteger(signerInfoVersion),
-        sidEncoded,
-        digestAlgId,
-        signedAttrsImplicit0,
-        sigAlgId,
-        encodeOctetString(signatureValue),
-    ];
-    if (unsignedAttrsImplicit1) {
-        signerInfoFields.push(unsignedAttrsImplicit1);
-    }
-    const signerInfo = encodeSequence(signerInfoFields);
-
-    // 5. Assemble SignedData (RFC 5652 §5.1) — detached (no eContent in encapContentInfo)
-    // RFC 5652 §5.1: SignedData version MUST be 3 if any SignerInfo is version 3
     const signedDataVersion = signerInfoVersion === 3 ? 3 : 1;
     const encapContentInfo = encodeSequence([encodeOid(OID.DATA)]);
     // X.690 §11.6: CertificateSet is [0] IMPLICIT SET OF CertificateChoices — sort DER lexicographically
     const sortedCertsDer = [...embeddedCertsDer].sort((a, b) => Buffer.compare(a, b));
     const certificatesImplicit0 = encodeContext(0, Buffer.concat(sortedCertsDer), true);
 
-    const signedData = encodeSequence([
-        encodeInteger(signedDataVersion),
-        encodeSet([digestAlgId]), // digestAlgorithms
-        encapContentInfo,
-        certificatesImplicit0,
-        encodeSet([signerInfo]), // signerInfos
-    ]);
+    const buildCmsDer = (unsignedAttrs?: Buffer): Buffer => {
+        const signerInfoFields: Buffer[] = [
+            encodeInteger(signerInfoVersion),
+            sidEncoded,
+            digestAlgId,
+            signedAttrsImplicit0,
+            sigAlgId,
+            encodeOctetString(signatureValue),
+        ];
+        if (unsignedAttrs) {
+            signerInfoFields.push(unsignedAttrs);
+        }
+        const signerInfo = encodeSequence(signerInfoFields);
+        const signedData = encodeSequence([
+            encodeInteger(signedDataVersion),
+            encodeSet([digestAlgId]),
+            encapContentInfo,
+            certificatesImplicit0,
+            encodeSet([signerInfo]),
+        ]);
+        return encodeSequence([encodeOid(OID.SIGNED_DATA), encodeContext(0, signedData, true)]);
+    };
 
-    // 6. Wrap in ContentInfo and self-verify produced signature against signer certificate
-    const cmsDer = encodeSequence([
-        encodeOid(OID.SIGNED_DATA),
-        encodeContext(0, signedData, true),
-    ]);
-
-    if (!verifyCmsCrypto(parseCmsSignedData(cmsDer))) {
+    // Self-verify signature BEFORE calling TSA so a wrong-key signature never wastes a billable TSA request (N6)
+    const preTsaCmsDer = buildCmsDer();
+    if (!verifyCmsCrypto(parseCmsSignedData(preTsaCmsDer))) {
         throw new PadesError(
             'Signer produced a signature that failed cryptographic verification against its certificate ' +
                 '(check signing key, hash algorithm, or RSA-PSS/ECDSA encoding)',
             { code: 'SIGNER_ERROR' },
         );
+    }
+
+    // Optional PAdES B-T unsigned attribute: id-aa-signatureTimeStampToken
+    let cmsDer = preTsaCmsDer;
+    if (getSignatureTimestamp) {
+        const tstTokenDer = await getSignatureTimestamp(signatureValue);
+        const attrTimestamp = encodeAttribute(OID.SIGNATURE_TIMESTAMP_TOKEN, [tstTokenDer]);
+        const unsignedAttrsImplicit1 = encodeContext(1, attrTimestamp, true);
+        cmsDer = buildCmsDer(unsignedAttrsImplicit1);
     }
 
     return {
@@ -249,4 +356,46 @@ export async function buildPadesCms(options: BuildPadesCmsOptions): Promise<Buil
         signerCert,
         embeddedCertsDer,
     };
+}
+
+/**
+ * Builds a PAdES-compliant detached CMS SignedData (ETSI EN 319 142-1 / CAdES-B / CAdES-T).
+ * Per ETSI EN 319 142-1 §6.3, the CMS signing-time attribute is intentionally omitted.
+ */
+export async function buildPadesCms(options: BuildPadesCmsOptions): Promise<BuildPadesCmsResult> {
+    const { documentDigest, hashAlgorithm, signer, getSignatureTimestamp } = options;
+    const signerCert = options.signerCert ?? parseCertificate(await signer.getCertificate());
+
+    const prepared = preparePadesSignedAttrs({
+        documentDigest,
+        hashAlgorithm,
+        signerCert,
+        signatureAlgorithm: signer.signatureAlgorithm,
+        pssSaltLength: signer.pssSaltLength,
+    });
+
+    const rawSignatureValue = await signer.sign({
+        signedAttrsDer: prepared.signedAttrsSetDer,
+        digest: prepared.digest,
+        digestInfoDer: prepared.digestInfoDer,
+        hashAlgorithm,
+        signatureAlgorithm: prepared.signatureAlgorithm,
+        signatureAlgorithmOid: prepared.signatureAlgorithmOid,
+        signatureAlgorithmParamsDer: prepared.signatureAlgorithmParamsDer,
+    });
+
+    // Fetch certificate chain AFTER signing (supports QTSPs that only return the chain post-authorization)
+    const certificateChain = signer.getCertificateChain ? await signer.getCertificateChain() : [];
+
+    return assemblePadesCms({
+        signerCert,
+        hashAlgorithm,
+        signatureAlgorithm: prepared.signatureAlgorithm,
+        pssSaltLength: prepared.pssSaltLength,
+        signedAttrsImplicit0: prepared.signedAttrsImplicit0,
+        signatureValue: rawSignatureValue,
+        certificateChain,
+        signerIdentifier: options.signerIdentifier,
+        getSignatureTimestamp,
+    });
 }

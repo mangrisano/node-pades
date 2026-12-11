@@ -36,7 +36,9 @@ export function parseTtfMetrics(ttf: Buffer): ParsedTtfMetrics {
         const tag = ttf.subarray(entryOff, entryOff + 4).toString('ascii');
         const offset = ttf.readUInt32BE(entryOff + 8);
         const length = ttf.readUInt32BE(entryOff + 12);
-        tables.set(tag, { offset, length });
+        if (offset + length <= ttf.length) {
+            tables.set(tag, { offset, length });
+        }
     }
 
     const head = tables.get('head');
@@ -44,11 +46,14 @@ export function parseTtfMetrics(ttf: Buffer): ParsedTtfMetrics {
     const maxp = tables.get('maxp');
     const hmtx = tables.get('hmtx');
     const cmap = tables.get('cmap');
-    if (!head || !hhea || !maxp || !hmtx || !cmap) {
-        throw new Error('Invalid TrueType font: missing required tables (head/hhea/maxp/hmtx/cmap)');
+    if (!head || !hhea || !maxp || !hmtx || !cmap || head.length < 44 || hhea.length < 36 || maxp.length < 6) {
+        throw new Error('Invalid TrueType font: missing or truncated required tables (head/hhea/maxp/hmtx/cmap)');
     }
 
     const unitsPerEm = ttf.readUInt16BE(head.offset + 18);
+    if (unitsPerEm === 0) {
+        throw new Error('Invalid TrueType font: unitsPerEm cannot be 0');
+    }
     const scale = (v: number) => Math.round((v * 1000) / unitsPerEm);
 
     const xMin = scale(ttf.readInt16BE(head.offset + 36));
@@ -82,18 +87,19 @@ export function parseTtfMetrics(ttf: Buffer): ParsedTtfMetrics {
     // Extract PostScript name from 'name' table (nameID = 6)
     const postScriptName = extractPostScriptName(ttf, tables.get('name')) ?? 'EmbeddedTTF';
 
-    // Read advanceWidth for each glyph from hmtx
+    // Read advanceWidth for each glyph from hmtx (bounds-checked)
     const advanceWidths = new Array<number>(numGlyphs);
+    const hmtxEnd = hmtx.offset + hmtx.length;
     let lastAdv = 0;
     for (let g = 0; g < numGlyphs; g++) {
-        if (g < numberOfHMetrics) {
+        if (g < numberOfHMetrics && hmtx.offset + g * 4 + 2 <= hmtxEnd) {
             lastAdv = ttf.readUInt16BE(hmtx.offset + g * 4);
         }
         advanceWidths[g] = scale(lastAdv);
     }
 
     // Parse cmap Format 4 (Unicode BMP) to map WinAnsi 32..255 -> glyphId
-    const unicodeToGlyph = parseCmapFormat4(ttf, cmap.offset);
+    const unicodeToGlyph = parseCmapFormat4(ttf, cmap.offset, cmap.length);
     const missingWidth = advanceWidths[0] ?? 500;
     const widths: number[] = [];
     for (let code = 32; code <= 255; code++) {
@@ -202,18 +208,20 @@ function extractPostScriptName(
     return undefined;
 }
 
-function parseCmapFormat4(ttf: Buffer, cmapOffset: number): Map<number, number> {
+function parseCmapFormat4(ttf: Buffer, cmapOffset: number, cmapLength: number): Map<number, number> {
     const map = new Map<number, number>();
+    if (cmapLength < 4 || cmapOffset + 4 > ttf.length) return map;
     const numSubtables = ttf.readUInt16BE(cmapOffset + 2);
 
     let subtableOffset: number | undefined;
     for (let i = 0; i < numSubtables; i++) {
         const rec = cmapOffset + 4 + i * 8;
+        if (rec + 8 > ttf.length || rec + 8 > cmapOffset + cmapLength) break;
         const platformId = ttf.readUInt16BE(rec);
         const encodingId = ttf.readUInt16BE(rec + 2);
         const relOff = ttf.readUInt32BE(rec + 4);
         const absOff = cmapOffset + relOff;
-        if (absOff + 2 <= ttf.length && ttf.readUInt16BE(absOff) === 4) {
+        if (absOff + 14 <= ttf.length && ttf.readUInt16BE(absOff) === 4) {
             if (platformId === 3 && (encodingId === 1 || encodingId === 10)) {
                 subtableOffset = absOff;
                 break;
@@ -224,27 +232,33 @@ function parseCmapFormat4(ttf: Buffer, cmapOffset: number): Map<number, number> 
         }
     }
 
-    if (subtableOffset === undefined) return map;
+    if (subtableOffset === undefined || subtableOffset + 14 > ttf.length) return map;
 
-    const segCount = ttf.readUInt16BE(subtableOffset + 6) / 2;
+    const segCountX2 = ttf.readUInt16BE(subtableOffset + 6);
+    if (segCountX2 === 0 || segCountX2 % 2 !== 0) return map;
+    const segCount = segCountX2 / 2;
     const endCodesOff = subtableOffset + 14;
     const startCodesOff = endCodesOff + segCount * 2 + 2;
     const idDeltaOff = startCodesOff + segCount * 2;
     const idRangeOff = idDeltaOff + segCount * 2;
+    if (idRangeOff + segCount * 2 > ttf.length) return map;
 
-    for (let s = 0; s < segCount; s++) {
-        const endCode = ttf.readUInt16BE(endCodesOff + s * 2);
-        const startCode = ttf.readUInt16BE(startCodesOff + s * 2);
-        const idDelta = ttf.readInt16BE(idDeltaOff + s * 2);
-        const rangeOffsetPos = idRangeOff + s * 2;
-        const rangeOffset = ttf.readUInt16BE(rangeOffsetPos);
+    // Look up only the 224 WinAnsi target code points (O(224 * segCount) bounded, immune to overlapping segment DoS)
+    const targetCodePoints: number[] = [];
+    for (let code = 32; code <= 255; code++) {
+        targetCodePoints.push(WIN_ANSI_EXTRA[code] ?? code);
+    }
 
-        if (startCode === 0xffff && endCode === 0xffff) break;
-        // Only need BMP range up to 0x20AC (covers all WinAnsi characters)
-        if (startCode > 0x2200) continue;
-        const cappedEnd = Math.min(endCode, 0x2200);
+    for (const cp of targetCodePoints) {
+        for (let s = 0; s < segCount; s++) {
+            const endCode = ttf.readUInt16BE(endCodesOff + s * 2);
+            const startCode = ttf.readUInt16BE(startCodesOff + s * 2);
+            if (startCode === 0xffff && endCode === 0xffff) break;
+            if (cp < startCode || cp > endCode) continue;
 
-        for (let cp = startCode; cp <= cappedEnd; cp++) {
+            const idDelta = ttf.readInt16BE(idDeltaOff + s * 2);
+            const rangeOffsetPos = idRangeOff + s * 2;
+            const rangeOffset = ttf.readUInt16BE(rangeOffsetPos);
             let gid = 0;
             if (rangeOffset === 0) {
                 gid = (cp + idDelta) & 0xffff;
@@ -258,6 +272,7 @@ function parseCmapFormat4(ttf: Buffer, cmapOffset: number): Map<number, number> 
                 }
             }
             if (gid !== 0) map.set(cp, gid);
+            break;
         }
     }
 

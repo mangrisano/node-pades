@@ -22,6 +22,11 @@ export interface PadesErrorOptions {
     code: PadesErrorCode;
     retryable?: boolean;
     cause?: unknown;
+    /**
+     * When a post-signing step (such as B-LT revocation collection or B-LTA DocTimeStamp) fails,
+     * holds the already-signed PDF from the last completed level so remote/OTP signatures are not lost.
+     */
+    partialPdf?: Buffer;
 }
 
 /**
@@ -30,11 +35,13 @@ export interface PadesErrorOptions {
 export class PadesError extends Error {
     readonly code: PadesErrorCode;
     readonly retryable: boolean;
+    readonly partialPdf?: Buffer;
 
     constructor(message: string, options: PadesErrorOptions) {
         super(message, options.cause !== undefined ? { cause: options.cause } : undefined);
         this.name = 'PadesError';
         this.code = options.code;
         this.retryable = options.retryable ?? false;
+        this.partialPdf = options.partialPdf;
     }
 }

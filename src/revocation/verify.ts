@@ -11,6 +11,7 @@ import {
 } from '../asn1/der.js';
 import { OID, oidToHashName, type HashAlgorithmName } from '../asn1/oids.js';
 import { parseCertificate, type ParsedCertificate } from '../asn1/x509.js';
+import { isPublicKeyStrongEnough } from '../cms/parser.js';
 
 export type RevocationStatus = 'good' | 'revoked' | 'unknown';
 
@@ -67,7 +68,9 @@ function verifyAsn1Signature(
     const sigAlgOid = decodeOid(sigAlgNode.children[0]!);
     const digestAlg = resolveSignatureDigestAlg(sigAlgOid, sigAlgNode.children[1]);
     if (!digestAlg) return false;
-    if (!allowWeakAlgorithms && digestAlg === 'sha1') return false;
+    if (!allowWeakAlgorithms && (digestAlg === 'sha1' || !isPublicKeyStrongEnough(signerCert))) {
+        return false;
+    }
 
     const sigBytes = decodeBitString(sigBitStringNode);
     if (sigAlgOid === OID.RSASSA_PSS) {
@@ -164,8 +167,8 @@ export function verifyCrlForCertificate(
             nextUpdate = decodeTime(tbsCertList.children[idx++]!);
         }
 
-        // RFC 5280 §4.2.1.3: if issuer has KeyUsage, cRLSign must be set
-        if (issuerCert.keyUsage && !issuerCert.keyUsage.cRLSign) {
+        // RFC 5280 §4.2.1.3: if issuer has KeyUsage, cRLSign must be set (fail-closed on malformed KeyUsage)
+        if (issuerCert.keyUsageMalformed || (issuerCert.keyUsage && !issuerCert.keyUsage.cRLSign)) {
             return {
                 status: 'unknown',
                 source: 'crl',

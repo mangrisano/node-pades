@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { parseCertificate } from '../asn1/x509.js';
-import { buildPadesCms } from '../cms/builder.js';
+import { assemblePadesCms, preparePadesSignedAttrs } from '../cms/builder.js';
 import { parseCmsSignedData, verifyTimestampToken } from '../cms/parser.js';
+import { PadesError } from '../errors.js';
 import {
     appendDssIncrementalUpdate,
     extractSignedBytes,
@@ -19,7 +20,11 @@ import { resolveTsaClient } from '../tsp/client.js';
 import type {
     AddDocTimestampOptions,
     AddLtvOptions,
+    FinalizeSignatureOptions,
     PadesLevel,
+    PreparedSignatureState,
+    PrepareSignatureOptions,
+    PrepareSignatureResult,
     SignPdfOptions,
     ValidationDataBundle,
 } from './types.js';
@@ -28,27 +33,29 @@ const DEFAULT_SIGNATURE_LENGTH = 16384;
 const DEFAULT_DOC_TIMESTAMP_LENGTH = 12288;
 
 /**
- * Signs a PDF buffer according to ETSI EN 319 142-1 (PAdES B-B, B-T, B-LT, B-LTA).
- * Supports incremental multi-signing, visible signatures, and custom asynchronous signers.
+ * Phase 1 of two-step stateless signing (for CSC API v2 SCAL2, OTP/push remote signing, and batch signing):
+ * prepares the PDF incremental update, patches `/ByteRange`, builds deterministic PAdES `SignedAttributes`,
+ * and returns the prepared PDF, JSON-serializable `state`, and `toBeSigned` hashes without calling any remote signer.
  */
-export async function signPdf(pdf: Buffer, options: SignPdfOptions): Promise<Buffer> {
-    const level: PadesLevel = options.level ?? 'B-B';
+export function prepareSignature(pdf: Buffer, options: PrepareSignatureOptions): PrepareSignatureResult {
     const hashAlgorithm = options.hashAlgorithm ?? 'sha256';
     const signatureLength = options.signatureLength ?? DEFAULT_SIGNATURE_LENGTH;
+    const signerIdentifier = options.signerIdentifier ?? 'issuerAndSerialNumber';
 
-    const needsTsa = level === 'B-T' || level === 'B-LT' || level === 'B-LTA';
-    const tsaClient = resolveTsaClient(options.tsa);
-    if (needsTsa && !tsaClient) {
-        throw new Error(`PAdES level "${level}" requires options.tsa (TsaClient or HttpTsaOptions)`);
-    }
-
-    // Determine unique signature field name across ALL AcroForm fields (safe for incremental multi-signing)
     const parsedDoc = parsePdfDocument(pdf);
     const existingNames = collectAllFieldNames(parsedDoc);
     const fieldName = resolveUniqueFieldName(options.fieldName, existingNames, 'Signature');
 
-    // Inspect signer certificate early for default visible signature text if needed
-    const signerCert = parseCertificate(await options.signer.getCertificate());
+    const signerCert = parseCertificate(options.certificate);
+    const minEstimatedCmsSize = signerCert.rawDer.length + (options.reserveTsaSpace ? 2048 : 512);
+    if (signatureLength < minEstimatedCmsSize) {
+        throw new PadesError(
+            `Reserved signatureLength (${signatureLength} bytes) is too small for the signer certificate and CMS envelope ` +
+                `(need at least ~${minEstimatedCmsSize} bytes). Increase options.signatureLength before signing.`,
+            { code: 'PLACEHOLDER_OVERFLOW' },
+        );
+    }
+
     const signingDate = options.signingDate ?? new Date();
     const defaultVisibleLines = buildDefaultVisibleTextLines(
         options.name ?? extractCommonName(signerCert.subject),
@@ -57,7 +64,6 @@ export async function signPdf(pdf: Buffer, options: SignPdfOptions): Promise<Buf
         options.location,
     );
 
-    // 1. Prepare incremental update with placeholder /ByteRange and /Contents
     const prepared = prepareIncrementalSignature(pdf, {
         type: 'Sig',
         subFilter: 'ETSI.CAdES.detached',
@@ -74,54 +80,277 @@ export async function signPdf(pdf: Buffer, options: SignPdfOptions): Promise<Buf
         pdfA: options.pdfA,
     });
 
-    // 2. Compute document digest over /ByteRange
     const signedBytes = extractSignedBytes(prepared.buffer, prepared.byteRange);
     const documentDigest = createHash(hashAlgorithm).update(signedBytes).digest();
 
-    // 3. Build CAdES/PAdES CMS SignedData (with optional RFC 3161 signature timestamp for B-T+)
-    const cmsResult = await buildPadesCms({
+    const cmsPrep = preparePadesSignedAttrs({
         documentDigest,
         hashAlgorithm,
-        signer: options.signer,
-        signerIdentifier: options.signerIdentifier,
+        signerCert,
+        signatureAlgorithm: options.signatureAlgorithm,
+        pssSaltLength: options.pssSaltLength,
+    });
+
+    const preparedPdfSha256 = createHash('sha256').update(prepared.buffer).digest('hex');
+
+    const state: PreparedSignatureState = {
+        version: 1,
+        preparedPdfSha256,
+        byteRange: prepared.byteRange,
+        contentsHexStart: prepared.contentsHexStart,
+        contentsHexLength: prepared.contentsHexLength,
+        signatureLength: prepared.signatureLength,
+        hashAlgorithm,
+        signatureAlgorithm: cmsPrep.signatureAlgorithm,
+        signerIdentifier,
+        pssSaltLength: cmsPrep.pssSaltLength,
+        signerCertDerBase64: signerCert.rawDer.toString('base64'),
+        signedAttrsSetDerBase64: cmsPrep.signedAttrsSetDer.toString('base64'),
+        signedAttrsImplicit0Base64: cmsPrep.signedAttrsImplicit0.toString('base64'),
+        documentDigestBase64: documentDigest.toString('base64'),
+    };
+
+    return {
+        preparedPdf: prepared.buffer,
+        state,
+        toBeSigned: {
+            signedAttrsDer: cmsPrep.signedAttrsSetDer,
+            digest: cmsPrep.digest,
+            digestInfoDer: cmsPrep.digestInfoDer,
+            hashAlgorithm,
+            signatureAlgorithm: cmsPrep.signatureAlgorithm,
+            signatureAlgorithmOid: cmsPrep.signatureAlgorithmOid,
+            signatureAlgorithmParamsDer: cmsPrep.signatureAlgorithmParamsDer,
+        },
+    };
+}
+
+/**
+ * Phase 2 of two-step stateless signing: verifies `preparedPdf` integrity against `state`,
+ * assembles and self-verifies the CMS SignedData using the remotely produced `signatureValue`,
+ * injects it into `/Contents`, and optionally upgrades to PAdES B-T / B-LT / B-LTA.
+ */
+export async function finalizeSignature(
+    preparedPdf: Buffer,
+    state: PreparedSignatureState,
+    options: FinalizeSignatureOptions,
+): Promise<Buffer> {
+    if (!state || state.version !== 1) {
+        throw new PadesError('Unsupported or invalid PreparedSignatureState', {
+            code: 'CONFIGURATION_ERROR',
+        });
+    }
+
+    const actualSha256 = createHash('sha256').update(preparedPdf).digest('hex');
+    if (actualSha256 !== state.preparedPdfSha256) {
+        throw new PadesError(
+            'Prepared PDF SHA-256 digest does not match PreparedSignatureState (wrong or corrupted PDF buffer)',
+            { code: 'INVALID_PDF' },
+        );
+    }
+
+    // Strictly re-validate state geometry and placeholder bytes against preparedPdf (prevents state tampering)
+    if (
+        !Array.isArray(state.byteRange) ||
+        state.byteRange.length !== 4 ||
+        !Number.isInteger(state.signatureLength) ||
+        state.signatureLength <= 0 ||
+        state.contentsHexLength !== state.signatureLength * 2 ||
+        state.byteRange[0] !== 0 ||
+        state.byteRange[1] !== state.contentsHexStart - 1 ||
+        state.byteRange[2] !== state.contentsHexStart + state.contentsHexLength + 1 ||
+        state.byteRange[2] + state.byteRange[3] !== preparedPdf.length ||
+        state.contentsHexStart < 1 ||
+        preparedPdf[state.contentsHexStart - 1] !== 0x3c || // '<'
+        preparedPdf[state.contentsHexStart + state.contentsHexLength] !== 0x3e // '>'
+    ) {
+        throw new PadesError('PreparedSignatureState offsets/ByteRange do not match preparedPdf placeholder', {
+            code: 'INVALID_PDF',
+        });
+    }
+    for (let i = state.contentsHexStart; i < state.contentsHexStart + state.contentsHexLength; i++) {
+        if (preparedPdf[i] !== 0x30) {
+            throw new PadesError('PreparedSignatureState placeholder is not zero-filled in preparedPdf', {
+                code: 'INVALID_PDF',
+            });
+        }
+    }
+
+    const level: PadesLevel = options.level ?? 'B-B';
+    const needsTsa = level === 'B-T' || level === 'B-LT' || level === 'B-LTA';
+    const tsaClient = resolveTsaClient(options.tsa);
+    if (needsTsa && !tsaClient) {
+        throw new PadesError(
+            `PAdES level "${level}" requires options.tsa (TsaClient or HttpTsaOptions)`,
+            { code: 'CONFIGURATION_ERROR' },
+        );
+    }
+
+    const signerCert = parseCertificate(Buffer.from(state.signerCertDerBase64, 'base64'));
+    // Re-bind SignedAttributes deterministically against preparedPdf ByteRange digest (prevents state tampering)
+    const recomputedDocDigest = createHash(state.hashAlgorithm)
+        .update(extractSignedBytes(preparedPdf, state.byteRange))
+        .digest();
+    const recomputedCms = preparePadesSignedAttrs({
+        documentDigest: recomputedDocDigest,
+        hashAlgorithm: state.hashAlgorithm,
+        signerCert,
+        signatureAlgorithm: state.signatureAlgorithm,
+        pssSaltLength: state.pssSaltLength,
+    });
+    const signedAttrsImplicit0 = Buffer.from(state.signedAttrsImplicit0Base64, 'base64');
+    const signedAttrsSetDer = Buffer.from(state.signedAttrsSetDerBase64, 'base64');
+    const stateDocDigest = Buffer.from(state.documentDigestBase64, 'base64');
+    if (
+        !recomputedDocDigest.equals(stateDocDigest) ||
+        !recomputedCms.signedAttrsSetDer.equals(signedAttrsSetDer) ||
+        !recomputedCms.signedAttrsImplicit0.equals(signedAttrsImplicit0)
+    ) {
+        throw new PadesError(
+            'PreparedSignatureState SignedAttributes or documentDigest do not match preparedPdf',
+            { code: 'INVALID_PDF' },
+        );
+    }
+
+    const cmsResult = await assemblePadesCms({
+        signerCert,
+        hashAlgorithm: state.hashAlgorithm,
+        signatureAlgorithm: state.signatureAlgorithm,
+        pssSaltLength: state.pssSaltLength,
+        signedAttrsImplicit0,
+        signatureValue: options.signatureValue,
+        certificateChain: options.certificateChain,
+        signerIdentifier: state.signerIdentifier,
         getSignatureTimestamp:
             needsTsa && tsaClient
                 ? async (signatureValue: Buffer) => {
-                      const sigDigest = createHash(hashAlgorithm).update(signatureValue).digest();
-                      const tokenDer = await tsaClient.getTimestampToken(sigDigest, hashAlgorithm);
+                      const sigDigest = createHash(state.hashAlgorithm).update(signatureValue).digest();
+                      const tokenDer = await tsaClient.getTimestampToken(sigDigest, state.hashAlgorithm);
                       const check = verifyTimestampToken(tokenDer, sigDigest, {
                           isPreHashed: true,
-                          expectedHashAlgorithm: hashAlgorithm,
+                          expectedHashAlgorithm: state.hashAlgorithm,
                       });
                       if (!check.valid) {
-                          throw new Error(`TSA returned an invalid signature timestamp token: ${check.error}`);
+                          throw new PadesError(
+                              `TSA returned an invalid signature timestamp token: ${check.error}`,
+                              { code: 'INVALID_TIMESTAMP' },
+                          );
                       }
                       return tokenDer;
                   }
                 : undefined,
     });
 
-    // 4. Inject CMS DER into /Contents placeholder
-    let signedPdf = injectSignatureIntoPreparedPdf(prepared, cmsResult.cmsDer);
+    let signedPdf = injectSignatureIntoPreparedPdf(
+        {
+            buffer: preparedPdf,
+            byteRange: state.byteRange,
+            contentsHexStart: state.contentsHexStart,
+            contentsHexLength: state.contentsHexLength,
+            signatureLength: state.signatureLength,
+        },
+        cmsResult.cmsDer,
+    );
 
-    // 5. PAdES B-LT / B-LTA: embed validation data in /DSS + /VRI incremental update
     if (level === 'B-LT' || level === 'B-LTA') {
-        signedPdf = await addLtv(signedPdf, {
-            revocationProvider: options.revocationProvider,
-            extraValidationData: options.extraValidationData,
-        });
+        try {
+            signedPdf = await addLtv(signedPdf, {
+                revocationProvider: options.revocationProvider,
+                extraValidationData: options.extraValidationData,
+                strictLtv: options.strictLtv ?? true,
+            });
+        } catch (err) {
+            if (err instanceof PadesError) {
+                throw new PadesError(err.message, {
+                    code: err.code,
+                    retryable: err.retryable,
+                    cause: err,
+                    partialPdf: signedPdf,
+                });
+            }
+            throw new PadesError(
+                `Failed to add LTV validation data: ${err instanceof Error ? err.message : String(err)}`,
+                { code: 'REVOCATION_HTTP_ERROR', retryable: true, cause: err, partialPdf: signedPdf },
+            );
+        }
     }
 
-    // 6. PAdES B-LTA: append Document Time-Stamp (/Type /DocTimeStamp, /SubFilter /ETSI.RFC3161)
     if (level === 'B-LTA' && tsaClient) {
-        signedPdf = await addDocTimestamp(signedPdf, {
-            tsa: tsaClient,
-            hashAlgorithm,
-            signatureLength: Math.min(signatureLength, DEFAULT_DOC_TIMESTAMP_LENGTH),
-        });
+        try {
+            signedPdf = await addDocTimestamp(signedPdf, {
+                tsa: tsaClient,
+                hashAlgorithm: state.hashAlgorithm,
+                signatureLength: options.docTimestampLength ?? DEFAULT_DOC_TIMESTAMP_LENGTH,
+            });
+        } catch (err) {
+            if (err instanceof PadesError) {
+                throw new PadesError(err.message, {
+                    code: err.code,
+                    retryable: err.retryable,
+                    cause: err,
+                    partialPdf: signedPdf,
+                });
+            }
+            throw new PadesError(
+                `Failed to append DocTimeStamp: ${err instanceof Error ? err.message : String(err)}`,
+                { code: 'TSA_HTTP_ERROR', retryable: true, cause: err, partialPdf: signedPdf },
+            );
+        }
     }
 
     return signedPdf;
+}
+
+/**
+ * Signs a PDF buffer according to ETSI EN 319 142-1 (PAdES B-B, B-T, B-LT, B-LTA).
+ * Single-call facade built on top of `prepareSignature()` and `finalizeSignature()`.
+ */
+export async function signPdf(pdf: Buffer, options: SignPdfOptions): Promise<Buffer> {
+    const level: PadesLevel = options.level ?? 'B-B';
+    const needsTsa = level === 'B-T' || level === 'B-LT' || level === 'B-LTA';
+    const tsaClient = resolveTsaClient(options.tsa);
+    if (needsTsa && !tsaClient) {
+        throw new PadesError(
+            `PAdES level "${level}" requires options.tsa (TsaClient or HttpTsaOptions)`,
+            { code: 'CONFIGURATION_ERROR' },
+        );
+    }
+
+    const certificate = await options.signer.getCertificate();
+    const prepared = prepareSignature(pdf, {
+        certificate,
+        hashAlgorithm: options.hashAlgorithm,
+        signatureAlgorithm: options.signer.signatureAlgorithm,
+        pssSaltLength: options.signer.pssSaltLength,
+        signerIdentifier: options.signerIdentifier,
+        fieldName: options.fieldName,
+        reason: options.reason,
+        location: options.location,
+        contactInfo: options.contactInfo,
+        name: options.name,
+        signingDate: options.signingDate,
+        visible: options.visible,
+        docMdpPermission: options.docMdpPermission,
+        pdfA: options.pdfA,
+        signatureLength: options.signatureLength,
+        reserveTsaSpace: needsTsa,
+    });
+
+    const signatureValue = await options.signer.sign(prepared.toBeSigned);
+    const certificateChain = options.signer.getCertificateChain
+        ? await options.signer.getCertificateChain()
+        : undefined;
+
+    return finalizeSignature(prepared.preparedPdf, prepared.state, {
+        signatureValue,
+        certificateChain,
+        level,
+        tsa: tsaClient,
+        revocationProvider: options.revocationProvider,
+        extraValidationData: options.extraValidationData,
+        strictLtv: options.strictLtv,
+        docTimestampLength: options.docTimestampLength,
+    });
 }
 
 /**
@@ -184,8 +413,11 @@ export async function addLtv(pdf: Buffer, options: AddLtvOptions = {}): Promise<
         for (const o of sigOcsps) addUnique(allOcspsMap, o);
         for (const r of sigCrls) addUnique(allCrlsMap, r);
 
-        // VRI key = uppercase SHA-1 of the signature's /Contents DER bytes (ETSI EN 319 142-1 §5.4.2.2)
-        const vriKey = createHash('sha1').update(sig.contentsDer).digest('hex').toUpperCase();
+        // VRI key = uppercase SHA-1 of the signature's /Contents byte string (ETSI EN 319 142-1 §5.4.2.2)
+        // Use full /Contents bytes for CAdES signatures (matching iText/Acrobat), trimmed DER for RFC 3161 DocTimeStamps
+        const isDocTs = sig.type === 'DocTimeStamp' || sig.subFilter === 'ETSI.RFC3161';
+        const vriInput = isDocTs ? sig.contentsDer : Buffer.from(sig.contentsHexRaw, 'hex');
+        const vriKey = createHash('sha1').update(vriInput).digest('hex').toUpperCase();
         vriEntries.push({
             vriKey,
             certs: sigCerts,
@@ -204,6 +436,14 @@ export async function addLtv(pdf: Buffer, options: AddLtvOptions = {}): Promise<
         ocsps: [...allOcspsMap.values()],
         crls: [...allCrlsMap.values()],
     };
+
+    if (options.strictLtv && bundle.ocsps.length === 0 && bundle.crls.length === 0) {
+        throw new PadesError(
+            'Could not collect any OCSP or CRL revocation data for PAdES B-LT/B-LTA validation data (/DSS). ' +
+                'Provide a reachable revocationProvider, extraValidationData, or pass strictLtv: false.',
+            { code: 'REVOCATION_HTTP_ERROR', retryable: true },
+        );
+    }
 
     return appendDssIncrementalUpdate(pdf, bundle, vriEntries);
 }
@@ -243,7 +483,9 @@ export async function addDocTimestamp(
         expectedHashAlgorithm: hashAlgorithm,
     });
     if (!check.valid) {
-        throw new Error(`TSA returned an invalid DocTimeStamp token: ${check.error}`);
+        throw new PadesError(`TSA returned an invalid DocTimeStamp token: ${check.error}`, {
+            code: 'INVALID_TIMESTAMP',
+        });
     }
 
     return injectSignatureIntoPreparedPdf(prepared, timestampTokenDer);
@@ -256,10 +498,15 @@ function resolveUniqueFieldName(
 ): string {
     if (requested !== undefined) {
         if (requested.trim().length === 0 || requested.includes('.')) {
-            throw new Error(`Invalid signature fieldName "${requested}": must be non-empty and must not contain "."`);
+            throw new PadesError(
+                `Invalid signature fieldName "${requested}": must be non-empty and must not contain "."`,
+                { code: 'CONFIGURATION_ERROR' },
+            );
         }
         if (existing.has(requested)) {
-            throw new Error(`Signature fieldName "${requested}" already exists in the PDF AcroForm`);
+            throw new PadesError(`Signature fieldName "${requested}" already exists in the PDF AcroForm`, {
+                code: 'CONFIGURATION_ERROR',
+            });
         }
         return requested;
     }

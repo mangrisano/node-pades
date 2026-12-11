@@ -196,10 +196,17 @@ export function decodeDer(buf: Buffer, offset = 0, limit = buf.length, depth = 0
     if (tagNumber === 0x1f) {
         tagNumber = 0;
         let b: number;
+        let count = 0;
         do {
             if (offset >= limit) throw new Error('ASN.1 truncated high-tag-number');
             b = buf[offset++]!;
-            tagNumber = (tagNumber << 7) | (b & 0x7f);
+            if (count === 0 && b === 0x80) {
+                throw new Error('ASN.1 non-minimal high-tag-number encoding');
+            }
+            if (++count > 4) {
+                throw new Error('ASN.1 high-tag-number exceeds maximum supported width');
+            }
+            tagNumber = tagNumber * 128 + (b & 0x7f);
         } while ((b & 0x80) !== 0);
     }
 
@@ -239,7 +246,7 @@ export function decodeDer(buf: Buffer, offset = 0, limit = buf.length, depth = 0
     if (indefinite) {
         let cursor = contentStart;
         while (cursor < limit) {
-            if (buf[cursor] === 0x00 && buf[cursor + 1] === 0x00) {
+            if (cursor + 1 < limit && buf[cursor] === 0x00 && buf[cursor + 1] === 0x00) {
                 contentEnd = cursor;
                 end = cursor + 2;
                 contentLength = contentEnd - contentStart;

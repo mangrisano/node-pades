@@ -1,4 +1,5 @@
 import { deflateSync, inflateSync } from 'node:zlib';
+import { PadesError } from '../errors.js';
 import type { VisibleSignatureImage, VisibleSignatureOptions } from '../pades/types.js';
 import { applyPngUnfilter, encodeWinAnsiPdfLiteralString } from './encoding.js';
 import { buildEmbeddedTtfObjects } from './ttf.js';
@@ -51,9 +52,10 @@ export function buildVisibleSignatureAppearance(
     const lines = options.textLines !== undefined ? options.textLines : defaultTextLines;
 
     if (pdfA && lines.length > 0 && !options.fontData) {
-        throw new Error(
+        throw new PadesError(
             'PDF/A mode (pdfA: true) forbids unembedded standard fonts (Helvetica). ' +
                 'Provide a TrueType font in `visible.fontData` or pass `visible.textLines: []` for an image-only signature.',
+            { code: 'PDFA_VIOLATION' },
         );
     }
 
@@ -188,9 +190,11 @@ function buildImageXObject(
         const { width, height, components } = parseJpegHeader(image.data);
         const colorSpace =
             components === 1 ? '/DeviceGray' : components === 4 ? '/DeviceCMYK' : '/DeviceRGB';
+        // Adobe CMYK JPEGs store inverted channels; /Decode [1 0 1 0 1 0 1 0] prevents inverted colors
+        const decodePart = components === 4 ? ' /Decode [1 0 1 0 1 0 1 0]' : '';
         const dict =
             `<< /Type /XObject /Subtype /Image /Width ${width} /Height ${height} ` +
-            `/ColorSpace ${colorSpace} /BitsPerComponent 8 /Filter /DCTDecode ` +
+            `/ColorSpace ${colorSpace}${decodePart} /BitsPerComponent 8 /Filter /DCTDecode ` +
             `/Length ${image.data.length} >>`;
         const imageObjNum = allocateObjNum();
         return {
@@ -252,20 +256,32 @@ function parseJpegHeader(buf: Buffer): { width: number; height: number; componen
         throw new Error('Invalid JPEG image data');
     }
     let pos = 2;
-    while (pos + 9 < buf.length) {
+    while (pos + 1 < buf.length) {
         if (buf[pos] !== 0xff) {
             pos++;
             continue;
         }
-        const marker = buf[pos + 1]!;
+        // Skip 0xFF fill bytes before the marker byte
+        while (pos < buf.length && buf[pos] === 0xff) {
+            pos++;
+        }
+        if (pos >= buf.length) break;
+        const marker = buf[pos++]!;
+        // Standalone markers without a length field (TEM, RST0..RST7, SOI, EOI)
+        if (marker === 0x00 || marker === 0x01 || marker === 0xd8 || marker === 0xd9 || (marker >= 0xd0 && marker <= 0xd7)) {
+            continue;
+        }
+        if (pos + 2 > buf.length) break;
+        const segLen = buf.readUInt16BE(pos);
+        if (segLen < 2 || pos + segLen > buf.length) break;
         if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
-            const height = buf.readUInt16BE(pos + 5);
-            const width = buf.readUInt16BE(pos + 7);
-            const components = buf[pos + 9]!;
+            if (pos + 8 > buf.length) break;
+            const height = buf.readUInt16BE(pos + 3);
+            const width = buf.readUInt16BE(pos + 5);
+            const components = buf[pos + 7]!;
             return { width, height, components };
         }
-        const segLen = buf.readUInt16BE(pos + 2);
-        pos += 2 + segLen;
+        pos += segLen;
     }
     throw new Error('Could not parse JPEG SOF dimensions');
 }
@@ -291,19 +307,31 @@ function decodePngForPdf(
     let bitDepth = 8;
     let colorType = 2;
     let interlaceMethod = 0;
+    let palette: Buffer | undefined;
+    let trns: Buffer | undefined;
     const idatChunks: Buffer[] = [];
 
     let pos = 8;
-    while (pos + 8 <= buf.length) {
+    while (pos + 12 <= buf.length) {
         const len = buf.readUInt32BE(pos);
+        if (pos + 12 + len > buf.length) {
+            throw new Error('Truncated PNG chunk');
+        }
         const type = buf.subarray(pos + 4, pos + 8).toString('ascii');
         const data = buf.subarray(pos + 8, pos + 8 + len);
         if (type === 'IHDR') {
+            if (data.length !== 13) {
+                throw new Error(`Invalid PNG IHDR length: ${data.length}`);
+            }
             width = data.readUInt32BE(0);
             height = data.readUInt32BE(4);
             bitDepth = data[8]!;
             colorType = data[9]!;
             interlaceMethod = data[12] ?? 0;
+        } else if (type === 'PLTE') {
+            palette = data;
+        } else if (type === 'tRNS') {
+            trns = data;
         } else if (type === 'IDAT') {
             idatChunks.push(data);
         } else if (type === 'IEND') {
@@ -322,17 +350,99 @@ function decodePngForPdf(
         throw new Error(`Invalid or excessive PNG dimensions (${width}x${height})`);
     }
 
-    const channels = colorType === 0 ? 1 : colorType === 2 ? 3 : colorType === 4 ? 2 : colorType === 6 ? 4 : 0;
+    const channels =
+        colorType === 0 ? 1 : colorType === 2 ? 3 : colorType === 3 ? 1 : colorType === 4 ? 2 : colorType === 6 ? 4 : 0;
     if (channels === 0) {
-        throw new Error(`Unsupported PNG color type ${colorType}; use RGB, RGBA, Grayscale, or Grayscale+Alpha`);
+        throw new Error(`Unsupported PNG color type ${colorType}; use RGB, RGBA, Indexed Palette, Grayscale, or Grayscale+Alpha`);
     }
 
     const inflated = inflateSync(Buffer.concat(idatChunks), {
         maxOutputLength: MAX_PNG_INFLATE_BYTES,
     });
     const rawPixels = applyPngUnfilter(inflated, width * channels, channels);
+    if (rawPixels.length < width * height * channels) {
+        throw new Error('Truncated PNG pixel data');
+    }
+
+    const pixelCount = width * height;
+    const bgBytes = [
+        Math.round(flattenBg[0] * 255),
+        Math.round(flattenBg[1] * 255),
+        Math.round(flattenBg[2] * 255),
+    ];
+    const bgLuma = Math.round(0.299 * bgBytes[0]! + 0.587 * bgBytes[1]! + 0.114 * bgBytes[2]!);
+
+    // Indexed Palette PNG (colorType 3) with optional tRNS alpha table
+    if (colorType === 3) {
+        if (!palette || palette.length < 3) {
+            throw new Error('Indexed PNG is missing PLTE palette chunk');
+        }
+        const rgbBuf = Buffer.alloc(pixelCount * 3);
+        const hasAlpha = Boolean(trns && trns.length > 0);
+        const alphaBuf = hasAlpha && !flattenAlpha ? Buffer.alloc(pixelCount) : undefined;
+        for (let i = 0; i < pixelCount; i++) {
+            const idx = rawPixels[i]!;
+            const pOff = idx * 3;
+            const r = pOff + 2 < palette.length ? palette[pOff]! : 0;
+            const g = pOff + 2 < palette.length ? palette[pOff + 1]! : 0;
+            const b = pOff + 2 < palette.length ? palette[pOff + 2]! : 0;
+            const alpha = hasAlpha ? (idx < trns!.length ? trns![idx]! : 255) : 255;
+            const dst = i * 3;
+            if (hasAlpha && flattenAlpha) {
+                const a = alpha / 255;
+                rgbBuf[dst] = Math.round(r * a + bgBytes[0]! * (1 - a));
+                rgbBuf[dst + 1] = Math.round(g * a + bgBytes[1]! * (1 - a));
+                rgbBuf[dst + 2] = Math.round(b * a + bgBytes[2]! * (1 - a));
+            } else {
+                rgbBuf[dst] = r;
+                rgbBuf[dst + 1] = g;
+                rgbBuf[dst + 2] = b;
+                if (alphaBuf) alphaBuf[i] = alpha;
+            }
+        }
+        return {
+            width,
+            height,
+            colorSpace: '/DeviceRGB',
+            rgbCompressed: deflateSync(rgbBuf),
+            alphaCompressed: alphaBuf ? deflateSync(alphaBuf) : undefined,
+        };
+    }
 
     if (colorType === 0 || colorType === 2) {
+        // Optional single-color tRNS transparency for Grayscale (0) or RGB (2)
+        if (trns && ((colorType === 0 && trns.length >= 2) || (colorType === 2 && trns.length >= 6))) {
+            const colorBuf = Buffer.alloc(pixelCount * channels);
+            const alphaBuf = flattenAlpha ? undefined : Buffer.alloc(pixelCount);
+            const trnsGray = colorType === 0 ? trns.readUInt16BE(0) & 0xff : -1;
+            const trnsR = colorType === 2 ? trns.readUInt16BE(0) & 0xff : -1;
+            const trnsG = colorType === 2 ? trns.readUInt16BE(2) & 0xff : -1;
+            const trnsB = colorType === 2 ? trns.readUInt16BE(4) & 0xff : -1;
+            for (let i = 0; i < pixelCount; i++) {
+                const off = i * channels;
+                const isTransparent =
+                    colorType === 0
+                        ? rawPixels[off] === trnsGray
+                        : rawPixels[off] === trnsR && rawPixels[off + 1] === trnsG && rawPixels[off + 2] === trnsB;
+                if (flattenAlpha && isTransparent) {
+                    for (let c = 0; c < channels; c++) {
+                        colorBuf[off + c] = channels === 1 ? bgLuma : bgBytes[c]!;
+                    }
+                } else {
+                    for (let c = 0; c < channels; c++) {
+                        colorBuf[off + c] = rawPixels[off + c]!;
+                    }
+                    if (alphaBuf) alphaBuf[i] = isTransparent ? 0 : 255;
+                }
+            }
+            return {
+                width,
+                height,
+                colorSpace: colorType === 0 ? '/DeviceGray' : '/DeviceRGB',
+                rgbCompressed: deflateSync(colorBuf),
+                alphaCompressed: alphaBuf ? deflateSync(alphaBuf) : undefined,
+            };
+        }
         return {
             width,
             height,
@@ -343,15 +453,8 @@ function decodePngForPdf(
 
     // Separate alpha channel (or flatten onto opaque background for PDF/A-1b compatibility)
     const colorChannels = channels - 1;
-    const pixelCount = width * height;
     const colorBuf = Buffer.alloc(pixelCount * colorChannels);
     const alphaBuf = flattenAlpha ? undefined : Buffer.alloc(pixelCount);
-
-    const bgBytes = [
-        Math.round(flattenBg[0] * 255),
-        Math.round(flattenBg[1] * 255),
-        Math.round(flattenBg[2] * 255),
-    ];
 
     for (let i = 0; i < pixelCount; i++) {
         const src = i * channels;
@@ -360,7 +463,7 @@ function decodePngForPdf(
         if (flattenAlpha) {
             const a = alpha / 255;
             for (let c = 0; c < colorChannels; c++) {
-                const bgVal = colorChannels === 1 ? bgBytes[0]! : bgBytes[c]!;
+                const bgVal = colorChannels === 1 ? bgLuma : bgBytes[c]!;
                 colorBuf[dst + c] = Math.round(rawPixels[src + c]! * a + bgVal * (1 - a));
             }
         } else {

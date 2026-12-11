@@ -55,6 +55,8 @@ export interface ParsedCertificate {
     extendedKeyUsage: string[];
     /** Whether ExtendedKeyUsage extension is marked critical */
     extendedKeyUsageCritical: boolean;
+    /** True if the certificate contains any critical extension not recognized/enforced by this library (RFC 5280 §4.2) */
+    hasUnknownCriticalExtension: boolean;
     /** OCSP responder URLs from AIA extension */
     ocspUrls: string[];
     /** CA Issuers URLs from AIA extension */
@@ -120,6 +122,20 @@ export function parseCertificate(input: Buffer | string): ParsedCertificate {
     let keyUsageMalformed = false;
     const extendedKeyUsage: string[] = [];
     let extendedKeyUsageCritical = false;
+    let hasUnknownCriticalExtension = false;
+
+    const RECOGNIZED_EXTENSIONS = new Set<string>([
+        OID.AUTHORITY_INFO_ACCESS,
+        OID.CRL_DISTRIBUTION_POINTS,
+        OID.SUBJECT_KEY_IDENTIFIER,
+        OID.AUTHORITY_KEY_IDENTIFIER,
+        OID.BASIC_CONSTRAINTS,
+        OID.KEY_USAGE,
+        OID.EXTENDED_KEY_USAGE,
+        '2.5.29.17', // SubjectAltName
+        '2.5.29.32', // CertificatePolicies
+        '1.3.6.1.5.5.7.48.1.5', // id-pkix-ocsp-nocheck
+    ]);
 
     // Look for [3] EXPLICIT extensions
     for (let i = idx; i < tbs.children.length; i++) {
@@ -159,6 +175,8 @@ export function parseCertificate(input: Buffer | string): ParsedCertificate {
                 } else if (extOid === OID.EXTENDED_KEY_USAGE) {
                     extendedKeyUsageCritical = isCritical;
                     parseExtendedKeyUsage(valueNode.content, extendedKeyUsage);
+                } else if (isCritical && !RECOGNIZED_EXTENSIONS.has(extOid)) {
+                    hasUnknownCriticalExtension = true;
                 }
             }
         }
@@ -187,6 +205,7 @@ export function parseCertificate(input: Buffer | string): ParsedCertificate {
         keyUsageMalformed,
         extendedKeyUsage,
         extendedKeyUsageCritical,
+        hasUnknownCriticalExtension,
         ocspUrls,
         caIssuersUrls,
         crlUrls,

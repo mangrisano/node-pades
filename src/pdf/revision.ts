@@ -1,8 +1,10 @@
 import { decodeDer } from '../asn1/der.js';
 import {
+    decodePdfName,
     extractDictEntry,
     hasDuplicateDictKeys,
     parseDictEntries,
+    parseNumberArray,
     parseRef,
     parseRefArray,
 } from './dict.js';
@@ -19,7 +21,12 @@ import {
 const ALLOWED_DSS_KEYS = new Set(['Type', 'Certs', 'OCSPs', 'CRLs', 'VRI']);
 const ALLOWED_VRI_KEYS = new Set(['Type', 'Cert', 'OCSP', 'CRL', 'TU', 'TS']);
 const ALLOWED_CATALOG_DSS_KEYS = new Set(['DSS', 'Extensions']);
+const ALLOWED_CATALOG_DOC_TS_KEYS = new Set(['DSS', 'Extensions', 'AcroForm']);
 const ALLOWED_CATALOG_SIG_KEYS = new Set(['DSS', 'Extensions', 'AcroForm', 'Perms']);
+// Only value/appearance keys are permitted when filling a pre-existing empty /FT /Sig field (never Rect, P, F)
+const ALLOWED_EMPTY_SIG_FILL_KEYS = new Set(['V', 'AP', 'AS', 'Lock', 'SV', 'MK']);
+
+export type RevisionValidationMode = 'dss-only' | 'signature' | 'doc-timestamp';
 
 export interface RevisionCheckResult {
     valid: boolean;
@@ -66,25 +73,27 @@ function dictOnlyChangedKeys(
     return true;
 }
 
-function isRefArrayAppendOnly(
+function getAppendedRefs(
     signedDoc: ParsedPdfDocument,
     nextDoc: ParsedPdfDocument,
     oldVal: string | undefined,
     newVal: string | undefined,
-): boolean {
+): { appendOnly: boolean; added: Array<{ objNum: number; genNum: number }> } {
     const oldResolved = oldVal ? resolveValue(signedDoc, oldVal) : undefined;
     const newResolved = newVal ? resolveValue(nextDoc, newVal) : undefined;
     const oldRefs = oldResolved ? parseRefArray(oldResolved) : [];
     const newRefs = newResolved ? parseRefArray(newResolved) : [];
 
-    if (newRefs.length < oldRefs.length) return false;
+    if (newRefs.length < oldRefs.length) return { appendOnly: false, added: [] };
+    const oldSet = new Set(oldRefs.map((r) => `${r.objNum}:${r.genNum}`));
     const newSet = new Set(newRefs.map((r) => `${r.objNum}:${r.genNum}`));
     for (const r of oldRefs) {
         if (!newSet.has(`${r.objNum}:${r.genNum}`)) {
-            return false;
+            return { appendOnly: false, added: [] };
         }
     }
-    return true;
+    const added = newRefs.filter((r) => !oldSet.has(`${r.objNum}:${r.genNum}`));
+    return { appendOnly: true, added };
 }
 
 function isValidStrictDict(body: string, allowedKeys: Set<string>): boolean {
@@ -114,36 +123,144 @@ function validateDssAppendOnly(
     return true;
 }
 
+function isAllowedSignatureWidget(
+    doc: ParsedPdfDocument,
+    widgetObjNum: number,
+    requireInvisibleDocTimestamp: boolean,
+): boolean {
+    const body = getObjectBody(doc, widgetObjNum);
+    if (!body || hasDuplicateDictKeys(body)) return false;
+
+    const subtype = decodePdfName(extractDictEntry(body, 'Subtype')?.trim() ?? '');
+    const ft = decodePdfName(extractDictEntry(body, 'FT')?.trim() ?? '');
+    if (subtype !== '/Widget' || ft !== '/Sig') {
+        return false;
+    }
+
+    // Every newly added signature widget MUST carry a real /V signature dictionary with /ByteRange & /Contents
+    const vVal = resolveValue(doc, extractDictEntry(body, 'V'));
+    if (!vVal || hasDuplicateDictKeys(vVal)) return false;
+    const vType = decodePdfName(extractDictEntry(vVal, 'Type')?.trim() ?? '');
+    const vSubFilter = decodePdfName(extractDictEntry(vVal, 'SubFilter')?.trim() ?? '');
+    if (!extractDictEntry(vVal, 'ByteRange') || !extractDictEntry(vVal, 'Contents')) {
+        return false;
+    }
+    if (vType !== '/Sig' && vType !== '/DocTimeStamp' && vSubFilter !== '/ETSI.RFC3161') {
+        return false;
+    }
+
+    if (requireInvisibleDocTimestamp) {
+        // Fail closed: DocTimeStamp widgets MUST declare an explicit zero-area /Rect [x y x y]
+        const rectRaw = resolveValue(doc, extractDictEntry(body, 'Rect'));
+        if (!rectRaw) return false;
+        const nums = parseNumberArray(rectRaw);
+        if (nums.length !== 4 || nums[2]! - nums[0]! !== 0 || nums[3]! - nums[1]! !== 0) {
+            return false;
+        }
+        if (vType !== '/DocTimeStamp' && vSubFilter !== '/ETSI.RFC3161') {
+            return false;
+        }
+    }
+    return true;
+}
+
 function validateAcroFormAppendOnly(
     signedDoc: ParsedPdfDocument,
     nextDoc: ParsedPdfDocument,
     oldAcroBody: string,
     newAcroBody: string,
+    requireInvisibleDocTimestamp: boolean,
 ): boolean {
     if (!dictOnlyChangedKeys(oldAcroBody, newAcroBody, new Set(['Fields', 'SigFlags']))) {
         return false;
     }
-    return isRefArrayAppendOnly(
+    // Forbid injecting /XFA or /NeedAppearances
+    if (extractDictEntry(newAcroBody, 'XFA') && !extractDictEntry(oldAcroBody, 'XFA')) {
+        return false;
+    }
+    const { appendOnly, added } = getAppendedRefs(
         signedDoc,
         nextDoc,
         extractDictEntry(oldAcroBody, 'Fields'),
         extractDictEntry(newAcroBody, 'Fields'),
     );
+    if (!appendOnly) return false;
+    for (const ref of added) {
+        if (!isAllowedSignatureWidget(nextDoc, ref.objNum, requireInvisibleDocTimestamp)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+function collectDssReachableObjects(doc: ParsedPdfDocument, dss: ExtractedDssInfo): {
+    dictObjs: Set<number>;
+    vriObjs: Set<number>;
+    arrayObjs: Set<number>;
+    streamObjs: Set<number>;
+} {
+    const dictObjs = new Set<number>();
+    const vriObjs = new Set<number>();
+    const arrayObjs = new Set<number>();
+    const streamObjs = new Set<number>();
+
+    if (!dss.dssRef) return { dictObjs, vriObjs, arrayObjs, streamObjs };
+    dictObjs.add(dss.dssRef.objNum);
+
+    const dssBody = getObjectBody(doc, dss.dssRef.objNum);
+    if (dssBody) {
+        for (const key of ['Certs', 'OCSPs', 'CRLs']) {
+            const ref = parseRef(extractDictEntry(dssBody, key) ?? '');
+            if (ref) arrayObjs.add(ref.objNum);
+        }
+        const vriRef = parseRef(extractDictEntry(dssBody, 'VRI') ?? '');
+        if (vriRef) dictObjs.add(vriRef.objNum);
+    }
+
+    if (dss.vriDictRaw) {
+        for (const r of parseRefArray(dss.vriDictRaw)) {
+            vriObjs.add(r.objNum);
+            const vriEntryBody = getObjectBody(doc, r.objNum);
+            if (vriEntryBody) {
+                for (const key of ['Cert', 'OCSP', 'CRL']) {
+                    const arrRef = parseRef(extractDictEntry(vriEntryBody, key) ?? '');
+                    if (arrRef) arrayObjs.add(arrRef.objNum);
+                }
+                const tsRef = parseRef(extractDictEntry(vriEntryBody, 'TS') ?? '');
+                if (tsRef) streamObjs.add(tsRef.objNum);
+            }
+        }
+    }
+
+    for (const r of dss.certsRefs) streamObjs.add(r.objNum);
+    for (const r of dss.ocspsRefs) streamObjs.add(r.objNum);
+    for (const r of dss.crlsRefs) streamObjs.add(r.objNum);
+
+    return { dictObjs, vriObjs, arrayObjs, streamObjs };
 }
 
 /**
  * Validates that every object change between `signedDoc` (ending at `brEnd`) and `nextDoc`
  * is strictly permitted by PDF incremental update rules:
- * - mode `'dss-only'`: only /DSS, /VRI, DER validation streams, and Catalog /DSS+/Extensions.
- * - mode `'signature'`: adds a new signature/DocTimeStamp widget, AcroForm /Fields append,
- *   Page /Annots append, appearance/font resources, and/or DSS updates without altering content.
+ * - `'dss-only'`: only /DSS, /VRI, DER validation streams, and Catalog /DSS+/Extensions.
+ * - `'doc-timestamp'`: only invisible [0 0 0 0] DocTimeStamp widget + AcroForm/Page append + optional DSS.
+ * - `'signature'`: adds a new /FT /Sig widget (or fills a previously empty /FT /Sig field),
+ *   strictly append-only AcroForm /Fields and Page /Annots (only /Sig widgets), without altering content.
  */
 export function validateIncrementalRevision(
     signedDoc: ParsedPdfDocument,
     nextDoc: ParsedPdfDocument,
     brEnd: number,
-    mode: 'dss-only' | 'signature',
+    mode: RevisionValidationMode,
 ): RevisionCheckResult {
+    // Catalog /Root reference must remain immutable across all revisions
+    if (
+        nextDoc.rootRef.objNum !== signedDoc.rootRef.objNum ||
+        nextDoc.rootRef.genNum !== signedDoc.rootRef.genNum
+    ) {
+        return { valid: false, reason: 'Trailer /Root reference was altered after signing' };
+    }
+
     const signedDss = extractDssInfo(signedDoc);
     const nextDss = extractDssInfo(nextDoc);
 
@@ -157,26 +274,74 @@ export function validateIncrementalRevision(
         return { valid: false, reason: 'Could not resolve Catalog across revisions' };
     }
 
-    const signedAcroRef = parseRef(extractDictEntry(signedCatalog, 'AcroForm') ?? '');
-    const rewritableSignedDssObjs = new Set<number>();
-    if (signedDss.dssRef) rewritableSignedDssObjs.add(signedDss.dssRef.objNum);
-    const rewritableSignedVriObjs = new Set<number>();
-    if (signedDss.vriDictRaw) {
-        for (const r of parseRefArray(signedDss.vriDictRaw)) {
-            rewritableSignedVriObjs.add(r.objNum);
+    const requireInvisibleDocTs = mode === 'doc-timestamp';
+    const isSigLikeMode = mode === 'signature' || mode === 'doc-timestamp';
+
+    // Validate Catalog /Perms immutability (existing /Perms /DocMDP cannot be modified, duplicated, or deleted)
+    const oldPerms = resolveValue(signedDoc, extractDictEntry(signedCatalog, 'Perms'));
+    const newPerms = resolveValue(nextDoc, extractDictEntry(nextCatalog, 'Perms'));
+    if (newPerms && hasDuplicateDictKeys(newPerms)) {
+        return { valid: false, reason: 'Catalog /Perms contains duplicate keys' };
+    }
+    if (oldPerms) {
+        const oldDocMdp = extractDictEntry(oldPerms, 'DocMDP');
+        const newDocMdp = newPerms ? extractDictEntry(newPerms, 'DocMDP') : undefined;
+        if (oldDocMdp && (!newDocMdp || normalizePdfValue(oldDocMdp) !== normalizePdfValue(newDocMdp))) {
+            return { valid: false, reason: 'Existing Catalog /Perms /DocMDP entry was modified or removed' };
         }
     }
 
-    const nextVriObjs = new Set<number>();
-    if (nextDss.vriDictRaw) {
-        for (const r of parseRefArray(nextDss.vriDictRaw)) {
-            nextVriObjs.add(r.objNum);
+    // Always enforce DSS append-only semantics whenever a /DSS existed in signedDoc (covers indirect array rewrites)
+    if (signedDss.dssRef) {
+        const nextDssBody = nextDss.dssRef ? getObjectBody(nextDoc, nextDss.dssRef.objNum) : undefined;
+        if (!nextDssBody || !validateDssAppendOnly(signedDss, nextDss, nextDssBody)) {
+            return {
+                valid: false,
+                reason: 'Existing /DSS validation data was removed or altered after signing',
+            };
         }
     }
-    const nextDssStreamObjs = new Set<number>();
-    for (const r of nextDss.certsRefs) nextDssStreamObjs.add(r.objNum);
-    for (const r of nextDss.ocspsRefs) nextDssStreamObjs.add(r.objNum);
-    for (const r of nextDss.crlsRefs) nextDssStreamObjs.add(r.objNum);
+
+    // Validate Catalog /AcroForm regardless of inline <-> indirect transitions
+    const oldAcroRaw = extractDictEntry(signedCatalog, 'AcroForm');
+    const newAcroRaw = extractDictEntry(nextCatalog, 'AcroForm');
+    const signedAcroRef = parseRef(oldAcroRaw ?? '');
+    const oldAcroBody = resolveValue(signedDoc, oldAcroRaw);
+    const newAcroBody = resolveValue(nextDoc, newAcroRaw);
+    if (isSigLikeMode && oldAcroBody) {
+        if (!newAcroBody || !validateAcroFormAppendOnly(signedDoc, nextDoc, oldAcroBody, newAcroBody, requireInvisibleDocTs)) {
+            return { valid: false, reason: 'AcroForm was replaced or modified disallowed entries after signing' };
+        }
+    } else if (isSigLikeMode && !oldAcroBody && newAcroBody) {
+        // Brand-new AcroForm added in this revision: forbid /XFA and verify all fields are valid sig widgets
+        if (hasDuplicateDictKeys(newAcroBody) || extractDictEntry(newAcroBody, 'XFA')) {
+            return { valid: false, reason: 'New AcroForm contains disallowed /XFA or duplicate keys' };
+        }
+        const fieldsResolved = resolveValue(nextDoc, extractDictEntry(newAcroBody, 'Fields'));
+        for (const ref of fieldsResolved ? parseRefArray(fieldsResolved) : []) {
+            if (!isAllowedSignatureWidget(nextDoc, ref.objNum, requireInvisibleDocTs)) {
+                return { valid: false, reason: `New AcroForm added non-signature field ${ref.objNum}` };
+            }
+        }
+    }
+
+    const signedDssObjs = collectDssReachableObjects(signedDoc, signedDss);
+    const nextDssObjs = collectDssReachableObjects(nextDoc, nextDss);
+
+    // Ensure /Size did not shrink and NO pre-existing non-free object disappeared (e.g. via a full xref without /Prev)
+    if (nextDoc.size < signedDoc.size) {
+        return { valid: false, reason: `Trailer /Size shrank after signing (${nextDoc.size} < ${signedDoc.size})` };
+    }
+    for (const [objNum, signedEntry] of signedDoc.xref.entries()) {
+        if (signedEntry.type === 'free') continue;
+        const nextEntry = nextDoc.xref.get(objNum);
+        if (!nextEntry || nextEntry.type === 'free') {
+            return {
+                valid: false,
+                reason: `Signed object ${objNum} was deleted or omitted from a later xref table`,
+            };
+        }
+    }
 
     let sawDssObject = false;
 
@@ -204,19 +369,13 @@ export function validateIncrementalRevision(
         // Catalog rewrite
         if (objNum === nextDoc.rootRef.objNum) {
             const allowedCatalogKeys =
-                mode === 'dss-only' ? ALLOWED_CATALOG_DSS_KEYS : ALLOWED_CATALOG_SIG_KEYS;
+                mode === 'dss-only'
+                    ? ALLOWED_CATALOG_DSS_KEYS
+                    : mode === 'doc-timestamp'
+                        ? ALLOWED_CATALOG_DOC_TS_KEYS
+                        : ALLOWED_CATALOG_SIG_KEYS;
             if (!dictOnlyChangedKeys(signedCatalog, nextCatalog, allowedCatalogKeys)) {
                 return { valid: false, reason: 'Catalog modified disallowed keys after signing' };
-            }
-            // If AcroForm is inline in Catalog, verify it is strictly append-only
-            if (mode === 'signature' && !signedAcroRef) {
-                const oldAcro = extractDictEntry(signedCatalog, 'AcroForm');
-                const newAcro = extractDictEntry(nextCatalog, 'AcroForm');
-                if (oldAcro && newAcro && oldAcro.startsWith('<<') && newAcro.startsWith('<<')) {
-                    if (!validateAcroFormAppendOnly(signedDoc, nextDoc, oldAcro, newAcro)) {
-                        return { valid: false, reason: 'Inline AcroForm modified disallowed keys after signing' };
-                    }
-                }
             }
             continue;
         }
@@ -229,7 +388,7 @@ export function validateIncrementalRevision(
             }
 
             // Rewritten pre-existing /DSS dictionary (must be append-only)
-            if (rewritableSignedDssObjs.has(objNum)) {
+            if (signedDss.dssRef && objNum === signedDss.dssRef.objNum) {
                 if (!validateDssAppendOnly(signedDss, nextDss, newBody)) {
                     return { valid: false, reason: 'Rewritten /DSS dictionary removed existing validation data or added invalid keys' };
                 }
@@ -237,27 +396,27 @@ export function validateIncrementalRevision(
                 continue;
             }
 
-            // Rewritten pre-existing /VRI entry dictionary
-            if (rewritableSignedVriObjs.has(objNum)) {
+            // Rewritten pre-existing /VRI dictionary or /DSS indirect array
+            if (signedDssObjs.vriObjs.has(objNum)) {
                 if (!isValidStrictDict(newBody, ALLOWED_VRI_KEYS)) {
                     return { valid: false, reason: `Rewritten /VRI object ${objNum} contains disallowed keys` };
                 }
                 sawDssObject = true;
                 continue;
             }
+            if (signedDssObjs.dictObjs.has(objNum) || signedDssObjs.arrayObjs.has(objNum)) {
+                sawDssObject = true;
+                continue;
+            }
 
-            if (mode === 'signature') {
-                // Rewritten /AcroForm indirect object (append-only /Fields + /SigFlags)
+            if (isSigLikeMode) {
+                // Rewritten /AcroForm indirect object (already validated above via oldAcroBody vs newAcroBody)
                 if (signedAcroRef && objNum === signedAcroRef.objNum) {
-                    const oldAcroBody = getObjectBody(signedDoc, objNum);
-                    if (!oldAcroBody || !validateAcroFormAppendOnly(signedDoc, nextDoc, oldAcroBody, newBody)) {
-                        return { valid: false, reason: 'AcroForm modified disallowed entries between signatures' };
-                    }
                     continue;
                 }
 
-                // Rewritten /Page object: ONLY /Annots append is allowed (never /Contents, /Resources, etc.)
                 const oldBody = getObjectBody(signedDoc, objNum);
+                // Rewritten /Page object: ONLY /Annots append of valid /FT /Sig widgets is allowed
                 if (oldBody && extractDictEntry(oldBody, 'Type')?.trim() === '/Page') {
                     if (!dictOnlyChangedKeys(oldBody, newBody, new Set(['Annots']))) {
                         return {
@@ -265,20 +424,46 @@ export function validateIncrementalRevision(
                             reason: `Page object ${objNum} modified disallowed keys (e.g. /Contents or /Resources) after signing`,
                         };
                     }
-                    if (
-                        !isRefArrayAppendOnly(
-                            signedDoc,
-                            nextDoc,
-                            extractDictEntry(oldBody, 'Annots'),
-                            extractDictEntry(newBody, 'Annots'),
-                        )
-                    ) {
+                    const { appendOnly, added } = getAppendedRefs(
+                        signedDoc,
+                        nextDoc,
+                        extractDictEntry(oldBody, 'Annots'),
+                        extractDictEntry(newBody, 'Annots'),
+                    );
+                    if (!appendOnly) {
                         return {
                             valid: false,
                             reason: `Page object ${objNum} removed existing annotations after signing`,
                         };
                     }
+                    for (const addedAnnot of added) {
+                        if (!isAllowedSignatureWidget(nextDoc, addedAnnot.objNum, requireInvisibleDocTs)) {
+                            return {
+                                valid: false,
+                                reason: `Page object ${objNum} appended disallowed non-signature annotation ${addedAnnot.objNum}`,
+                            };
+                        }
+                    }
                     continue;
+                }
+
+                // Filling a pre-existing EMPTY signature field (/FT /Sig with no prior /V):
+                // MUST populate /V with a real signature dict and NEVER move/resize /Rect, /P, /F
+                if (
+                    mode === 'signature' &&
+                    oldBody &&
+                    decodePdfName(extractDictEntry(oldBody, 'FT')?.trim() ?? '') === '/Sig' &&
+                    !extractDictEntry(oldBody, 'V')
+                ) {
+                    const filledV = resolveValue(nextDoc, extractDictEntry(newBody, 'V'));
+                    const hasRealSig =
+                        Boolean(filledV) &&
+                        !hasDuplicateDictKeys(filledV!) &&
+                        Boolean(extractDictEntry(filledV!, 'ByteRange')) &&
+                        Boolean(extractDictEntry(filledV!, 'Contents'));
+                    if (hasRealSig && dictOnlyChangedKeys(oldBody, newBody, ALLOWED_EMPTY_SIG_FILL_KEYS)) {
+                        continue;
+                    }
                 }
             }
 
@@ -305,7 +490,7 @@ export function validateIncrementalRevision(
                 sawDssObject = true;
                 continue;
             }
-            if (nextVriObjs.has(objNum)) {
+            if (nextDssObjs.vriObjs.has(objNum)) {
                 const body = getObjectBody(nextDoc, objNum);
                 if (!body || !isValidStrictDict(body, ALLOWED_VRI_KEYS)) {
                     return { valid: false, reason: `New /VRI object ${objNum} contains invalid keys` };
@@ -313,7 +498,11 @@ export function validateIncrementalRevision(
                 sawDssObject = true;
                 continue;
             }
-            if (nextDssStreamObjs.has(objNum)) {
+            if (nextDssObjs.dictObjs.has(objNum) || nextDssObjs.arrayObjs.has(objNum)) {
+                sawDssObject = true;
+                continue;
+            }
+            if (nextDssObjs.streamObjs.has(objNum)) {
                 const streamBytes = getStreamBytes(nextDoc, objNum);
                 if (!streamBytes || streamBytes.length === 0) {
                     return { valid: false, reason: `DSS stream object ${objNum} is empty` };
@@ -326,10 +515,52 @@ export function validateIncrementalRevision(
                 sawDssObject = true;
                 continue;
             }
+            // Repeated addLtv() updates after the last signature may leave superseded /VRI dicts
+            // from an earlier DSS-only update: allow them ONLY if they are strictly valid VRI dicts
+            const orphanBody = getObjectBody(nextDoc, objNum);
+            if (orphanBody && isValidStrictDict(orphanBody, ALLOWED_VRI_KEYS)) {
+                sawDssObject = true;
+                continue;
+            }
             return {
                 valid: false,
                 reason: `Unexpected new object ${objNum} in DSS-only trailing update`,
             };
+        }
+
+        // In 'signature' / 'doc-timestamp' modes, reject newly allocated non-signature annotations (decoding #XX escapes)
+        const newObjBody = getObjectBody(nextDoc, objNum);
+        if (newObjBody) {
+            const objType = decodePdfName(extractDictEntry(newObjBody, 'Type')?.trim() ?? '');
+            const objSubtype = decodePdfName(extractDictEntry(newObjBody, 'Subtype')?.trim() ?? '');
+            const nonSigAnnotSubtypes = new Set([
+                '/FreeText',
+                '/Stamp',
+                '/Square',
+                '/Circle',
+                '/Line',
+                '/Polygon',
+                '/PolyLine',
+                '/Ink',
+                '/Link',
+                '/Text',
+                '/Popup',
+                '/Highlight',
+                '/Underline',
+                '/Squiggly',
+                '/StrikeOut',
+                '/Caret',
+                '/FileAttachment',
+                '/Redact',
+            ]);
+            if (objType === '/Annot' || nonSigAnnotSubtypes.has(objSubtype)) {
+                if (!isAllowedSignatureWidget(nextDoc, objNum, requireInvisibleDocTs)) {
+                    return {
+                        valid: false,
+                        reason: `Disallowed annotation object ${objNum} (${objSubtype || objType}) added after signing`,
+                    };
+                }
+            }
         }
     }
 

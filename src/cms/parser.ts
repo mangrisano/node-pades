@@ -137,16 +137,28 @@ export function parseCmsSignedData(cmsDer: Buffer): ParsedCmsSignedData {
         const signedAttrsNode = si.children[siIdx++]!;
         // Re-tag [0] IMPLICIT as SET (0x31) preserving exact content bytes for verification (RFC 5652 §5.4)
         signedAttrsRawSet = encodeTlv(TAG.SET, signedAttrsNode.content);
+        const seenSignedAttrOids = new Set<string>();
         for (const attr of signedAttrsNode.children) {
             if (attr.children.length < 2) continue;
             const attrOid = decodeOid(attr.children[0]!);
+            if (seenSignedAttrOids.has(attrOid)) {
+                throw new Error(`Duplicate CMS SignedAttribute OID "${attrOid}" (forbidden by RFC 5652 §5.3)`);
+            }
+            seenSignedAttrOids.add(attrOid);
+
             const valSet = attr.children[1]!;
             const firstVal = valSet.children[0];
             if (!firstVal) continue;
 
             if (attrOid === OID.MESSAGE_DIGEST) {
+                if (valSet.children.length !== 1) {
+                    throw new Error('CMS message-digest attribute must have exactly 1 value (RFC 5652 §11.2)');
+                }
                 messageDigest = decodeOctetString(firstVal);
             } else if (attrOid === OID.CONTENT_TYPE) {
+                if (valSet.children.length !== 1) {
+                    throw new Error('CMS content-type attribute must have exactly 1 value (RFC 5652 §11.1)');
+                }
                 contentTypeAttrOid = decodeOid(firstVal);
             } else if (attrOid === OID.SIGNING_TIME) {
                 try {
@@ -155,6 +167,9 @@ export function parseCmsSignedData(cmsDer: Buffer): ParsedCmsSignedData {
                     // ignore malformed
                 }
             } else if (attrOid === OID.SIGNING_CERTIFICATE_V2) {
+                if (valSet.children.length !== 1) {
+                    throw new Error('CMS signing-certificate-v2 attribute must have exactly 1 value');
+                }
                 // SigningCertificateV2 ::= SEQUENCE { certs SEQUENCE OF ESSCertIDv2, ... }
                 const certsSeq = firstVal.children[0];
                 if (certsSeq) {
@@ -363,7 +378,11 @@ export function verifyCmsCrypto(
                         mgfHashAlg = parsedMgfHash;
                     }
                 } else if (p.tagClass === 2 && p.tagNumber === 2 && p.children[0]) {
-                    saltLength = Number(decodeIntegerBigInt(p.children[0]!));
+                    const parsedSalt = Number(decodeIntegerBigInt(p.children[0]!));
+                    if (!Number.isSafeInteger(parsedSalt) || parsedSalt < 0) {
+                        return false;
+                    }
+                    saltLength = parsedSalt;
                 }
             }
         }
@@ -388,7 +407,10 @@ export function verifyCmsCrypto(
 /**
  * Verifies ESSCertIDv2 (or legacy ESSCertID) attribute against the signer certificate.
  */
-export function verifyEssCertId(parsed: ParsedCmsSignedData): boolean {
+export function verifyEssCertId(
+    parsed: ParsedCmsSignedData,
+    options?: { allowWeakAlgorithms?: boolean },
+): boolean {
     const cert = parsed.signerCertificate;
     if (!cert) return false;
     const { essCertIdV2Hashes, essCertIdV1Hashes } = parsed.signerInfo;
@@ -396,10 +418,12 @@ export function verifyEssCertId(parsed: ParsedCmsSignedData): boolean {
     if (essCertIdV2Hashes.length > 0) {
         const first = essCertIdV2Hashes[0]!;
         if (!first.hashAlg) return false;
+        if (!options?.allowWeakAlgorithms && first.hashAlg === 'sha1') return false;
         const expected = createHash(first.hashAlg).update(cert.rawDer).digest();
         return expected.equals(first.certHash);
     }
     if (essCertIdV1Hashes.length > 0) {
+        if (!options?.allowWeakAlgorithms) return false;
         const expected = createHash('sha1').update(cert.rawDer).digest();
         return expected.equals(essCertIdV1Hashes[0]!);
     }
@@ -459,7 +483,13 @@ export function verifyTimestampToken(
         expectedPolicyOid?: string;
         allowWeakAlgorithms?: boolean;
     },
-): { valid: boolean; tstInfo?: ParsedTstInfo; tsaCert?: ParsedCertificate; error?: string } {
+): {
+    valid: boolean;
+    tstInfo?: ParsedTstInfo;
+    tsaCert?: ParsedCertificate;
+    error?: string;
+    ekuNotCritical?: boolean;
+} {
     try {
         const cms = parseCmsSignedData(tokenDer);
         if (cms.encapContentTypeOid !== OID.TST_INFO || !cms.encapContent) {
@@ -561,7 +591,20 @@ export function verifyTimestampToken(
             }
         }
 
-        // 5. Check cryptographic signature of TSA
+        // 5. Check ESSCertIDv2 / ESSCertID binding on TSA certificate when present (RFC 3161 / RFC 5816)
+        if (
+            (cms.signerInfo.essCertIdV2Hashes.length > 0 || cms.signerInfo.essCertIdV1Hashes.length > 0) &&
+            !verifyEssCertId(cms, { allowWeakAlgorithms: options?.allowWeakAlgorithms })
+        ) {
+            return {
+                valid: false,
+                tstInfo,
+                tsaCert: cms.signerCertificate,
+                error: 'Timestamp ESSCertIDv2/ESSCertID does not match TSA certificate',
+            };
+        }
+
+        // 6. Check cryptographic signature of TSA
         const cryptoOk = verifyCmsCrypto(cms, undefined, {
             allowWeakAlgorithms: options?.allowWeakAlgorithms,
         });
@@ -574,7 +617,12 @@ export function verifyTimestampToken(
             };
         }
 
-        return { valid: true, tstInfo, tsaCert: cms.signerCertificate };
+        return {
+            valid: true,
+            tstInfo,
+            tsaCert: cms.signerCertificate,
+            ekuNotCritical: Boolean(cms.signerCertificate && !cms.signerCertificate.extendedKeyUsageCritical),
+        };
     } catch (err) {
         return {
             valid: false,

@@ -1,7 +1,10 @@
 import { inflateSync } from 'node:zlib';
 import {
+    decodePdfName,
     extractDictEntry,
     findDictEntrySpan,
+    findDictStart,
+    hasDuplicateDictKeys,
     parseDictEntries,
     parseNumberArray,
     parseRef,
@@ -14,6 +17,7 @@ import {
     applyPngUnfilter,
     decodePdfString,
     encodePdfLiteralString,
+    encodePdfTextString,
     encodeWinAnsiPdfLiteralString,
     formatPdfDate,
 } from './encoding.js';
@@ -22,6 +26,7 @@ export {
     applyPngUnfilter,
     decodePdfString,
     encodePdfLiteralString,
+    encodePdfTextString,
     encodeWinAnsiPdfLiteralString,
     extractDictEntry,
     findDictEntrySpan,
@@ -112,12 +117,21 @@ export function parsePdfDocument(pdf: Buffer): ParsedPdfDocument {
 
     const visited = new Set<number>();
     const xrefStreamObjNums = new Set<number>();
+    const inflateBudget = { total: 0 };
+    const MAX_PREV_HOPS = 128;
+    let prevHops = 0;
     let currentXrefOffset: number | undefined = startXref;
     let isFirst = true;
 
     while (currentXrefOffset !== undefined && !visited.has(currentXrefOffset)) {
+        if (++prevHops > MAX_PREV_HOPS) {
+            throw new Error(`PDF /Prev xref chain exceeds maximum depth (${MAX_PREV_HOPS})`);
+        }
         visited.add(currentXrefOffset);
-        const section = parseXrefSection(pdf, currentXrefOffset);
+        const section = parseXrefSection(pdf, currentXrefOffset, inflateBudget);
+        if (hasDuplicateDictKeys(section.trailerDict)) {
+            throw new Error('Invalid PDF: trailer or XRef stream dictionary contains duplicate keys');
+        }
         if (section.xrefStreamObjNum !== undefined) {
             xrefStreamObjNums.add(section.xrefStreamObjNum);
         }
@@ -135,7 +149,7 @@ export function parsePdfDocument(pdf: Buffer): ParsedPdfDocument {
             const stmOffset = parseInt(xrefStmStr.trim(), 10);
             if (!Number.isNaN(stmOffset) && !visited.has(stmOffset)) {
                 visited.add(stmOffset);
-                const stmSection = parseXrefSection(pdf, stmOffset);
+                const stmSection = parseXrefSection(pdf, stmOffset, inflateBudget);
                 if (stmSection.xrefStreamObjNum !== undefined) {
                     xrefStreamObjNums.add(stmSection.xrefStreamObjNum);
                 }
@@ -196,7 +210,7 @@ export function parsePdfDocument(pdf: Buffer): ParsedPdfDocument {
         xrefOffsets: visited,
         xrefStreamObjNums,
         size: Number.isNaN(firstSize) ? maxObjNum + 1 : Math.max(firstSize, maxObjNum + 1),
-        inflatedBytesTotal: 0,
+        inflatedBytesTotal: inflateBudget.total,
         objStmCache: new Map(),
     };
 }
@@ -218,6 +232,7 @@ function findLastStartXref(pdf: Buffer): number {
 function parseXrefSection(
     pdf: Buffer,
     offset: number,
+    inflateBudget: { total: number },
 ): { isStream: boolean; entries: Map<number, XrefEntry>; trailerDict: string; xrefStreamObjNum?: number } {
     let pos = offset;
     while (pos < pdf.length && (pdf[pos] === 0x20 || pdf[pos] === 0x09 || pdf[pos] === 0x0a || pdf[pos] === 0x0d)) {
@@ -227,7 +242,7 @@ function parseXrefSection(
     if (head.startsWith('xref')) {
         return parseClassicXrefTable(pdf, pos);
     }
-    return parseXrefStream(pdf, pos);
+    return parseXrefStream(pdf, pos, inflateBudget);
 }
 
 function parseClassicXrefTable(
@@ -271,7 +286,7 @@ function parseClassicXrefTable(
     }
 
     const afterTrailer = pdf.subarray(trailerIdx + trailerMarker.length).toString('latin1');
-    const dictStart = afterTrailer.indexOf('<<');
+    const dictStart = findDictStart(afterTrailer);
     if (dictStart === -1) {
         throw new Error('Invalid PDF: missing trailer dictionary');
     }
@@ -282,13 +297,14 @@ function parseClassicXrefTable(
 function parseXrefStream(
     pdf: Buffer,
     offset: number,
+    inflateBudget: { total: number },
 ): { isStream: boolean; entries: Map<number, XrefEntry>; trailerDict: string; xrefStreamObjNum?: number } {
     const objHeaderMatch = /^\s*(\d+)\s+\d+\s+obj\b/.exec(
         pdf.subarray(offset, Math.min(pdf.length, offset + 48)).toString('latin1'),
     );
     const xrefStreamObjNum = objHeaderMatch ? parseInt(objHeaderMatch[1]!, 10) : undefined;
     const { dictStr, streamData } = readIndirectStreamObject(pdf, offset);
-    const decoded = decodeStreamData(dictStr, streamData);
+    const decoded = decodeStreamData(dictStr, streamData, inflateBudget);
 
     const wStr = extractDictEntry(dictStr, 'W');
     if (!wStr) {
@@ -357,17 +373,28 @@ const MAX_INFLATE_BYTES = 50 * 1024 * 1024; // 50 MiB per-stream zip-bomb protec
 const MAX_TOTAL_INFLATE_BYTES = 100 * 1024 * 1024; // 100 MiB cumulative per-document budget
 const MAX_DSS_STREAM_ENTRIES = 1000;
 
-function decodeStreamData(dictStr: string, rawStream: Buffer, doc?: ParsedPdfDocument): Buffer {
+function decodeStreamData(
+    dictStr: string,
+    rawStream: Buffer,
+    budget?: ParsedPdfDocument | { total: number },
+): Buffer {
     const filter = extractDictEntry(dictStr, 'Filter');
     let data = rawStream;
     if (filter && filter.includes('FlateDecode')) {
-        const remaining = doc
-            ? Math.max(0, MAX_TOTAL_INFLATE_BYTES - doc.inflatedBytesTotal)
-            : MAX_INFLATE_BYTES;
+        const currentTotal = budget
+            ? 'inflatedBytesTotal' in budget
+                ? budget.inflatedBytesTotal
+                : budget.total
+            : 0;
+        const remaining = budget ? Math.max(0, MAX_TOTAL_INFLATE_BYTES - currentTotal) : MAX_INFLATE_BYTES;
         const limit = Math.min(MAX_INFLATE_BYTES, remaining);
         data = inflateSync(rawStream, { maxOutputLength: limit });
-        if (doc) {
-            doc.inflatedBytesTotal += data.length;
+        if (budget) {
+            if ('inflatedBytesTotal' in budget) {
+                budget.inflatedBytesTotal += data.length;
+            } else {
+                budget.total += data.length;
+            }
         }
     }
 
@@ -388,25 +415,27 @@ function readIndirectStreamObject(
     pdf: Buffer,
     offset: number,
 ): { dictStr: string; streamData: Buffer } {
-    // Locate `stream` dynamically without capping dictionary header size at 4096 bytes
-    const streamMarker = Buffer.from('stream', 'ascii');
+    // Parse dictionary starting after `obj` using comment-aware findDictStart, then locate `stream` right after it
     const objMarker = Buffer.from('obj', 'ascii');
     const objAbsPos = pdf.indexOf(objMarker, offset);
     if (objAbsPos === -1) {
         throw new Error(`Expected indirect object at offset ${offset}`);
     }
-    const streamSearchLimit = Math.min(pdf.length, objAbsPos + 1024 * 1024);
-    const streamIdx = pdf.indexOf(streamMarker, objAbsPos + 3);
-    if (streamIdx === -1 || streamIdx > streamSearchLimit) {
-        throw new Error(`Expected stream keyword at offset ${offset}`);
-    }
-    const headerSlice = pdf.subarray(objAbsPos, streamIdx).toString('latin1');
-    const dictStart = headerSlice.indexOf('<<');
+    const afterObjPos = objAbsPos + objMarker.length;
+    const headerWindowEnd = Math.min(pdf.length, afterObjPos + 1024 * 1024);
+    const headerSlice = pdf.subarray(afterObjPos, headerWindowEnd).toString('latin1');
+    const dictStart = findDictStart(headerSlice);
     if (dictStart === -1) {
         throw new Error(`Expected dictionary in stream object at offset ${offset}`);
     }
     const dictStr = readBalancedDict(headerSlice, dictStart);
+    const afterDictPos = afterObjPos + dictStart + dictStr.length;
 
+    const streamMarker = Buffer.from('stream', 'ascii');
+    const streamIdx = pdf.indexOf(streamMarker, afterDictPos);
+    if (streamIdx === -1) {
+        throw new Error(`Expected stream keyword at offset ${offset}`);
+    }
     let dataStart = streamIdx + streamMarker.length;
     if (pdf[dataStart] === 0x0d && pdf[dataStart + 1] === 0x0a) {
         dataStart += 2;
@@ -742,21 +771,34 @@ function extractDocMdpPermission(doc: ParsedPdfDocument, sigBody: string): 1 | 2
     const refArrRaw = resolveValue(doc, extractDictEntry(sigBody, 'Reference'));
     if (!refArrRaw) return undefined;
 
-    // Collect both inline SigRef dictionaries and indirect references inside /Reference [...]
-    const refBodies: string[] = [refArrRaw];
+    // Collect every individual /SigRef dictionary (both inline << ... >> and indirect N G R inside /Reference [...])
+    const sigRefDicts: string[] = [];
     for (const r of parseRefArray(refArrRaw)) {
         const resolved = getObjectBody(doc, r.objNum);
-        if (resolved) refBodies.push(resolved);
+        if (resolved) sigRefDicts.push(resolved);
+    }
+    let scanPos = 0;
+    while (scanPos < refArrRaw.length) {
+        const dictIdx = refArrRaw.indexOf('<<', scanPos);
+        if (dictIdx === -1) break;
+        const dict = readBalancedDict(refArrRaw, dictIdx);
+        sigRefDicts.push(dict);
+        scanPos = dictIdx + dict.length;
     }
 
-    for (const candidate of refBodies) {
-        if (!candidate.includes('/DocMDP')) continue;
-        const tpRaw = resolveValue(doc, extractDictEntry(candidate, 'TransformParams'));
-        const searchTarget = tpRaw ?? candidate;
-        const pMatch = /\/P\s+([123])\b/.exec(searchTarget);
-        if (pMatch) {
-            return Number(pMatch[1]) as 1 | 2 | 3;
+    for (const sigRef of sigRefDicts) {
+        const method = decodePdfName(extractDictEntry(sigRef, 'TransformMethod')?.trim() ?? '');
+        if (method !== '/DocMDP') continue;
+        const tpRaw = resolveValue(doc, extractDictEntry(sigRef, 'TransformParams'));
+        if (!tpRaw) return 2; // ISO 32000-1 §12.8.2.2.2 default /P is 2
+        const pVal = extractDictEntry(tpRaw, 'P');
+        if (pVal) {
+            const pNum = parseInt(pVal.trim(), 10);
+            if (pNum === 1 || pNum === 2 || pNum === 3) {
+                return pNum;
+            }
         }
+        return 2;
     }
     return undefined;
 }
@@ -795,14 +837,33 @@ export function extractExistingSignatures(doc: ParsedPdfDocument): ExtractedPdfS
             const sigObjNum = vRef ? vRef.objNum : fieldRef.objNum;
             const sigBody = vRef ? getObjectBody(doc, vRef.objNum) : vVal;
             if (sigBody && !seenSigObjs.has(sigObjNum)) {
+                if (hasDuplicateDictKeys(sigBody)) {
+                    throw new Error(`Signature dictionary object ${sigObjNum} contains duplicate keys`);
+                }
                 const byteRangeStr = extractDictEntry(sigBody, 'ByteRange');
                 const contentsStr = extractDictEntry(sigBody, 'Contents');
                 if (byteRangeStr && contentsStr) {
                     const br = parseNumberArray(byteRangeStr);
                     if (br.length === 4) {
                         seenSigObjs.add(sigObjNum);
-                        const hexRaw = contentsStr.trim().replace(/^</, '').replace(/>$/, '').replace(/\s+/g, '');
-                        const trimmedDer = trimDerPadding(Buffer.from(hexRaw, 'hex'));
+                        const trimmedContents = contentsStr.trim();
+                        if (!/^<[0-9A-Fa-f\s]*>$/.test(trimmedContents)) {
+                            throw new Error(`Malformed non-hex /Contents in signature object ${sigObjNum}`);
+                        }
+                        const hexRaw = trimmedContents.slice(1, -1).replace(/\s+/g, '');
+                        if (hexRaw.length === 0 || hexRaw.length % 2 !== 0) {
+                            throw new Error(`Invalid hex length in /Contents of signature object ${sigObjNum}`);
+                        }
+                        const rawContentsBuf = Buffer.from(hexRaw, 'hex');
+                        const trimmedDer = trimDerPadding(rawContentsBuf);
+                        // Verify all trailing padding bytes outside the ASN.1 DER envelope are strictly 0x00
+                        for (let p = trimmedDer.length; p < rawContentsBuf.length; p++) {
+                            if (rawContentsBuf[p] !== 0x00) {
+                                throw new Error(
+                                    `Non-zero trailing bytes found in /Contents padding of signature object ${sigObjNum}`,
+                                );
+                            }
+                        }
                         const subFilter = (extractDictEntry(sigBody, 'SubFilter') ?? '').trim().replace(/^\//, '');
                         const type = (extractDictEntry(sigBody, 'Type') ?? '/Sig').trim().replace(/^\//, '');
 

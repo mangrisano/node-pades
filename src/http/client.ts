@@ -2,6 +2,8 @@ import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { PadesError } from '../errors.js';
 
+export type DnsLookupFn = (hostname: string) => Promise<Array<{ address: string }>>;
+
 export interface SafeFetchOptions {
     method: 'GET' | 'POST';
     headers?: Record<string, string>;
@@ -9,6 +11,8 @@ export interface SafeFetchOptions {
     timeoutMs: number;
     maxResponseBytes: number;
     fetchFn?: typeof fetch;
+    /** Optional custom DNS resolver (for deterministic offline tests or custom DNS policies) */
+    lookupFn?: DnsLookupFn;
     /** When true, validates the URL against private/loopback/metadata IP ranges before connecting. */
     enforceSsrfGuard?: boolean;
     /** Override to permit private networks even when enforceSsrfGuard is true. */
@@ -40,13 +44,18 @@ function isPrivateOrReservedIp(ip: string): boolean {
     if (isIP(lower) === 6) {
         if (lower === '::' || lower === '::1') return true;
         if (lower.startsWith('fc') || lower.startsWith('fd')) return true; // ULA fc00::/7
+        if (lower.startsWith('100:')) return true; // Discard-Only 100::/64
         if (lower.startsWith('64:ff9b:')) return true; // NAT64 64:ff9b::/96
         if (lower.startsWith('2002:')) return true; // 6to4 2002::/16
         if (
             lower.startsWith('fe8') ||
             lower.startsWith('fe9') ||
             lower.startsWith('fea') ||
-            lower.startsWith('feb')
+            lower.startsWith('feb') ||
+            lower.startsWith('fec') ||
+            lower.startsWith('fed') ||
+            lower.startsWith('fee') ||
+            lower.startsWith('fef')
         ) {
             return true;
         }
@@ -60,7 +69,11 @@ function isPrivateOrReservedIp(ip: string): boolean {
  * Validates that a URL uses http(s) and, unless `allowPrivateNetworks` is true,
  * does not target localhost or private/link-local/reserved IP ranges (SSRF guard).
  */
-export async function assertSafeHttpUrl(rawUrl: string, allowPrivateNetworks = false): Promise<URL> {
+export async function assertSafeHttpUrl(
+    rawUrl: string,
+    allowPrivateNetworks = false,
+    lookupFn?: DnsLookupFn,
+): Promise<URL> {
     let parsed: URL;
     try {
         parsed = new URL(rawUrl);
@@ -94,7 +107,9 @@ export async function assertSafeHttpUrl(rawUrl: string, allowPrivateNetworks = f
         }
         return parsed;
     }
-    const records = await lookup(hostname, { all: true });
+    const records = lookupFn
+        ? await lookupFn(hostname)
+        : await lookup(hostname, { all: true });
     if (records.length === 0) {
         throw new PadesError(`Could not resolve revocation host "${hostname}"`, {
             code: 'REVOCATION_HTTP_ERROR',
@@ -186,7 +201,11 @@ export async function fetchBytesWithPolicy(
         for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
             // Enforce SSRF guard on initial hop when requested, and ALWAYS on redirect hops (M6)
             if (options.enforceSsrfGuard || hop > 0) {
-                await assertSafeHttpUrl(currentUrl, options.allowPrivateNetworks ?? false);
+                await assertSafeHttpUrl(
+                    currentUrl,
+                    options.allowPrivateNetworks ?? false,
+                    options.lookupFn,
+                );
             }
 
             const response = await fetchFn(currentUrl, {
@@ -198,6 +217,7 @@ export async function fetchBytesWithPolicy(
             });
 
             if (REDIRECT_STATUSES.has(response.status)) {
+                await response.body?.cancel().catch(() => {});
                 const location = response.headers.get('location');
                 if (!location || hop === MAX_REDIRECTS) {
                     return { status: response.status, statusText: response.statusText, ok: false };

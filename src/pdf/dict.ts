@@ -18,6 +18,10 @@ export function readBalancedDict(text: string, startIndex: number): string {
     let i = startIndex;
     while (i < text.length) {
         const ch = text[i]!;
+        if (ch === '%') {
+            while (i < text.length && text[i] !== '\n' && text[i] !== '\r') i++;
+            continue;
+        }
         if (ch === '(') {
             i = skipPdfString(text, i);
             continue;
@@ -89,9 +93,31 @@ export function hasDuplicateDictKeys(dictText: string): boolean {
     return false;
 }
 
+/**
+ * Decodes ISO 32000-1 §7.3.5 `#XX` hex escapes in a PDF Name token (with or without leading `/`).
+ */
+export function decodePdfName(rawName: string): string {
+    if (!rawName.includes('#')) return rawName;
+    return rawName.replace(/#([0-9A-Fa-f]{2})/g, (_, hex: string) =>
+        String.fromCharCode(parseInt(hex, 16)),
+    );
+}
+
+/**
+ * Finds the opening `<<` of a PDF dictionary while skipping leading whitespace and PDF comments (`% ...`).
+ * Prevents differential parsing bypasses where a comment line contains a decoy `% << ... >>`.
+ */
+export function findDictStart(text: string, fromIndex = 0): number {
+    const i = skipWhitespaceAndComments(text, fromIndex);
+    if (text[i] === '<' && text[i + 1] === '<') {
+        return i;
+    }
+    return -1;
+}
+
 function scanDictEntries(dictText: string): Array<[string, string]> {
     const entries: Array<[string, string]> = [];
-    const start = dictText.indexOf('<<');
+    const start = findDictStart(dictText);
     if (start === -1) return entries;
     let i = start + 2;
     const len = dictText.length;
@@ -110,7 +136,7 @@ function scanDictEntries(dictText: string): Array<[string, string]> {
         while (i < len && !isPdfDelimiter(dictText[i]!)) {
             i++;
         }
-        const keyName = dictText.slice(nameStart, i);
+        const keyName = decodePdfName(dictText.slice(nameStart, i));
 
         const valStart = skipWhitespaceAndComments(dictText, i);
         const valEnd = readPdfValueEnd(dictText, valStart);
@@ -124,7 +150,7 @@ function scanDictEntries(dictText: string): Array<[string, string]> {
  * Finds the exact start/end character offsets of a top-level entry value in a PDF dictionary.
  */
 export function findDictEntrySpan(dictText: string, targetKey: string): DictEntrySpan | undefined {
-    const start = dictText.indexOf('<<');
+    const start = findDictStart(dictText);
     if (start === -1) return undefined;
     let i = start + 2;
     const len = dictText.length;
@@ -144,7 +170,7 @@ export function findDictEntrySpan(dictText: string, targetKey: string): DictEntr
         while (i < len && !isPdfDelimiter(dictText[i]!)) {
             i++;
         }
-        const keyName = dictText.slice(nameStart, i);
+        const keyName = decodePdfName(dictText.slice(nameStart, i));
 
         const valStart = skipWhitespaceAndComments(dictText, i);
         const valEnd = readPdfValueEnd(dictText, valStart);
@@ -170,7 +196,7 @@ export function extractDictEntry(dictText: string, key: string): string | undefi
  */
 export function setDictEntry(dictText: string, key: string, value: string): string {
     const trimmed = dictText.trim();
-    const start = trimmed.indexOf('<<');
+    const start = findDictStart(trimmed);
     if (start === -1) {
         throw new Error('Expected PDF dictionary starting with <<');
     }
@@ -237,12 +263,28 @@ function readPdfValueEnd(text: string, start: number): number {
         let depth = 0;
         let i = start;
         while (i < text.length) {
-            if (text[i] === '(') {
+            const c = text[i]!;
+            if (c === '%') {
+                while (i < text.length && text[i] !== '\n' && text[i] !== '\r') i++;
+                continue;
+            }
+            if (c === '(') {
                 i = skipPdfString(text, i);
                 continue;
             }
-            if (text[i] === '[') depth++;
-            else if (text[i] === ']') {
+            if (c === '<' && text[i + 1] === '<') {
+                const dict = readBalancedDict(text, i);
+                i += dict.length;
+                continue;
+            }
+            if (c === '<' && text[i + 1] !== '<') {
+                const close = text.indexOf('>', i + 1);
+                if (close === -1) return text.length;
+                i = close + 1;
+                continue;
+            }
+            if (c === '[') depth++;
+            else if (c === ']') {
                 depth--;
                 if (depth === 0) return i + 1;
             }
@@ -275,28 +317,82 @@ function readPdfValueEnd(text: string, start: number): number {
     return i;
 }
 
+function stripPdfComments(text: string): string {
+    if (!text.includes('%')) return text;
+    let out = '';
+    let i = 0;
+    while (i < text.length) {
+        if (text[i] === '%') {
+            while (i < text.length && text[i] !== '\n' && text[i] !== '\r') i++;
+            out += ' ';
+            continue;
+        }
+        out += text[i++]!;
+    }
+    return out;
+}
+
 export function parseRef(value: string): PdfRef | undefined {
-    const m = /^\s*(\d+)\s+(\d+)\s+R\s*$/.exec(value);
+    const cleaned = stripPdfComments(value);
+    const m = /^\s*(\d+)\s+(\d+)\s+R\s*$/.exec(cleaned);
     if (!m) return undefined;
     return { objNum: parseInt(m[1]!, 10), genNum: parseInt(m[2]!, 10) };
 }
 
+/**
+ * Parses indirect references (`N G R`) from a PDF array or dictionary value,
+ * properly skipping PDF comments (`% ...`), literal strings (`(...)`), and hex strings (`<...>`).
+ */
 export function parseRefArray(value: string): PdfRef[] {
     const refs: PdfRef[] = [];
-    const regex = /(\d+)\s+(\d+)\s+R/g;
-    let m: RegExpExecArray | null;
-    while ((m = regex.exec(value)) !== null) {
-        refs.push({ objNum: parseInt(m[1]!, 10), genNum: parseInt(m[2]!, 10) });
+    let i = skipWhitespaceAndComments(value, 0);
+    if (value[i] === '[') i++;
+    const len = value.length;
+
+    while (i < len) {
+        i = skipWhitespaceAndComments(value, i);
+        if (i >= len || value[i] === ']') break;
+        const ch = value[i]!;
+        if (ch === '(') {
+            i = skipPdfString(value, i);
+            continue;
+        }
+        if (ch === '<' && value[i + 1] === '<') {
+            // Walk inside nested dicts only when caller passes a dict (e.g. VRI dict)
+            i += 2;
+            continue;
+        }
+        if (ch === '>' && value[i + 1] === '>') {
+            i += 2;
+            continue;
+        }
+        if (ch === '<') {
+            const close = value.indexOf('>', i + 1);
+            if (close === -1) break;
+            i = close + 1;
+            continue;
+        }
+        const tokenEnd = readPdfValueEnd(value, i);
+        if (tokenEnd <= i) {
+            i++;
+            continue;
+        }
+        const token = value.slice(i, tokenEnd);
+        const ref = parseRef(token);
+        if (ref) {
+            refs.push(ref);
+        }
+        i = tokenEnd;
     }
     return refs;
 }
 
 export function parseNumberArray(value: string): number[] {
-    const inner = value.trim().replace(/^\[/, '').replace(/\]$/, '');
+    const cleaned = stripPdfComments(value).trim().replace(/^\[/, '').replace(/\]$/, '');
     const nums: number[] = [];
     const regex = /[+-]?(?:\d+\.?\d*|\.\d+)/g;
     let m: RegExpExecArray | null;
-    while ((m = regex.exec(inner)) !== null) {
+    while ((m = regex.exec(cleaned)) !== null) {
         nums.push(Number(m[0]));
     }
     return nums;
