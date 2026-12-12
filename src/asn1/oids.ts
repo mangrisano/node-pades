@@ -7,6 +7,7 @@ export const OID = {
 
     // Public key & signature algorithms
     RSA_ENCRYPTION: '1.2.840.113549.1.1.1',
+    MD5_WITH_RSA: '1.2.840.113549.1.1.4',
     SHA1_WITH_RSA: '1.2.840.113549.1.1.5',
     SHA256_WITH_RSA: '1.2.840.113549.1.1.11',
     SHA384_WITH_RSA: '1.2.840.113549.1.1.12',
@@ -30,6 +31,10 @@ export const OID = {
     SIGNING_CERTIFICATE: '1.2.840.113549.1.9.16.2.12',
     SIGNING_CERTIFICATE_V2: '1.2.840.113549.1.9.16.2.47',
     SIGNATURE_TIMESTAMP_TOKEN: '1.2.840.113549.1.9.16.2.14',
+    CONTENT_HINTS: '1.2.840.113549.1.9.16.2.4',
+    CONTENT_IDENTIFIER: '1.2.840.113549.1.9.16.2.7',
+    CONTENT_REFERENCE: '1.2.840.113549.1.9.16.2.10',
+    SIGNER_LOCATION: '1.2.840.113549.1.9.16.2.17',
 
     // X.509 Extensions
     SUBJECT_KEY_IDENTIFIER: '2.5.29.14',
@@ -49,6 +54,7 @@ export const OID = {
     // OCSP
     OCSP_BASIC: '1.3.6.1.5.5.7.48.1.1',
     OCSP_NONCE: '1.3.6.1.5.5.7.48.1.2',
+    OCSP_NO_CHECK: '1.3.6.1.5.5.7.48.1.5',
 } as const;
 
 export type HashAlgorithmName = 'sha256' | 'sha384' | 'sha512';

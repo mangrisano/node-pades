@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { PadesError } from '../errors.js';
 import type { ValidationDataBundle, VisibleSignatureOptions } from '../pades/types.js';
 import {
@@ -18,6 +19,7 @@ import {
     parsePdfDocument,
     parseRef,
     parseRefArray,
+    resolveValue,
     setDictEntry,
     type ParsedPdfDocument,
     type PdfRef,
@@ -317,13 +319,15 @@ export function prepareIncrementalSignature(
                 catalogModified = true;
             }
         }
-        if (options.type === 'DocTimeStamp') {
-            updatedCatalogBody = mergeAdbeExtension(doc, updatedCatalogBody, 8);
+        const extLevel = options.type === 'DocTimeStamp' ? 5 : 2;
+        const withExt = mergeEsicExtension(doc, updatedCatalogBody, extLevel);
+        if (withExt !== updatedCatalogBody) {
+            updatedCatalogBody = withExt;
             catalogModified = true;
         }
         if (options.docMdpPermission !== undefined) {
-            const existingPerms = extractDictEntry(updatedCatalogBody, 'Perms');
-            const mergedPerms = existingPerms
+            const existingPerms = resolveValue(doc, extractDictEntry(updatedCatalogBody, 'Perms'));
+            const mergedPerms = existingPerms && existingPerms.trim().startsWith('<<')
                 ? setDictEntry(existingPerms, 'DocMDP', `${sigObjNum} 0 R`)
                 : `<< /DocMDP ${sigObjNum} 0 R >>`;
             updatedCatalogBody = setDictEntry(updatedCatalogBody, 'Perms', mergedPerms);
@@ -342,12 +346,11 @@ export function prepareIncrementalSignature(
             content: Buffer.from(`<<\n/Fields [${widgetObjNum} 0 R]\n/SigFlags 3\n>>`, 'latin1'),
         });
         updatedCatalogBody = setDictEntry(updatedCatalogBody, 'AcroForm', `${acroObjNum} 0 R`);
-        if (options.type === 'DocTimeStamp') {
-            updatedCatalogBody = mergeAdbeExtension(doc, updatedCatalogBody, 8);
-        }
+        const extLevel = options.type === 'DocTimeStamp' ? 5 : 2;
+        updatedCatalogBody = mergeEsicExtension(doc, updatedCatalogBody, extLevel);
         if (options.docMdpPermission !== undefined) {
-            const existingPerms = extractDictEntry(updatedCatalogBody, 'Perms');
-            const mergedPerms = existingPerms
+            const existingPerms = resolveValue(doc, extractDictEntry(updatedCatalogBody, 'Perms'));
+            const mergedPerms = existingPerms && existingPerms.trim().startsWith('<<')
                 ? setDictEntry(existingPerms, 'DocMDP', `${sigObjNum} 0 R`)
                 : `<< /DocMDP ${sigObjNum} 0 R >>`;
             updatedCatalogBody = setDictEntry(updatedCatalogBody, 'Perms', mergedPerms);
@@ -523,24 +526,55 @@ export function appendDssIncrementalUpdate(
     const allOcspRefs = mergeUniqueRefs(existingDss.ocspsRefs, existingOcspObjNums, bundle.ocsps);
     const allCrlRefs = mergeUniqueRefs(existingDss.crlsRefs, existingCrlObjNums, bundle.crls);
 
-    // Build /VRI entries
+    // Build /VRI entries (merging with existing VRI entries on renewal and adding /TU per ETSI EN 319 142-1)
     let vriDictStr = existingDss.vriDictRaw ?? '<< >>';
+    const tuDateStr = formatPdfDate(new Date());
     for (const vri of vriEntries) {
-        const vriCerts = vri.certs.map((c) => `${getOrCreateStream(c)} 0 R`);
-        const vriOcsps = vri.ocsps.map((o) => `${getOrCreateStream(o)} 0 R`);
-        const vriCrls = vri.crls.map((c) => `${getOrCreateStream(c)} 0 R`);
+        const keyUpper = vri.vriKey.toUpperCase();
+        const existingVriEntryRaw = extractDictEntry(vriDictStr, keyUpper);
+        const existingVriEntryBody = existingVriEntryRaw
+            ? resolveValue(doc, existingVriEntryRaw)
+            : undefined;
+
+        const existingVriCerts = existingVriEntryBody
+            ? parseRefArray(resolveValue(doc, extractDictEntry(existingVriEntryBody, 'Cert')) ?? '')
+            : [];
+        const existingVriOcsps = existingVriEntryBody
+            ? parseRefArray(resolveValue(doc, extractDictEntry(existingVriEntryBody, 'OCSP')) ?? '')
+            : [];
+        const existingVriCrls = existingVriEntryBody
+            ? parseRefArray(resolveValue(doc, extractDictEntry(existingVriEntryBody, 'CRL')) ?? '')
+            : [];
+
+        const mergeVriRefs = (prev: PdfRef[], nextBufs: Buffer[]): string[] => {
+            const seen = new Set(prev.map((r) => r.objNum));
+            const out = prev.map((r) => `${r.objNum} ${r.genNum} R`);
+            for (const b of nextBufs) {
+                const objNum = getOrCreateStream(b);
+                if (!seen.has(objNum)) {
+                    seen.add(objNum);
+                    out.push(`${objNum} 0 R`);
+                }
+            }
+            return out;
+        };
+
+        const vriCerts = mergeVriRefs(existingVriCerts, vri.certs);
+        const vriOcsps = mergeVriRefs(existingVriOcsps, vri.ocsps);
+        const vriCrls = mergeVriRefs(existingVriCrls, vri.crls);
 
         const vriFields: string[] = [];
         if (vriCerts.length > 0) vriFields.push(`/Cert [${vriCerts.join(' ')}]`);
         if (vriOcsps.length > 0) vriFields.push(`/OCSP [${vriOcsps.join(' ')}]`);
         if (vriCrls.length > 0) vriFields.push(`/CRL [${vriCrls.join(' ')}]`);
+        vriFields.push(`/TU ${tuDateStr}`);
 
         const vriEntryObjNum = allocateObjNum();
         newObjects.push({
             objNum: vriEntryObjNum,
             content: Buffer.from(`<<\n${vriFields.join('\n')}\n>>`, 'latin1'),
         });
-        vriDictStr = setDictEntry(vriDictStr, vri.vriKey.toUpperCase(), `${vriEntryObjNum} 0 R`);
+        vriDictStr = setDictEntry(vriDictStr, keyUpper, `${vriEntryObjNum} 0 R`);
     }
 
     const dssFields: string[] = [];
@@ -568,7 +602,7 @@ export function appendDssIncrementalUpdate(
         updatedCatalog = setDictEntry(updatedCatalog, 'DSS', `${dssObjNum} 0 R`);
         catalogChanged = true;
     }
-    const mergedCatalog = mergeAdbeExtension(doc, updatedCatalog, 5);
+    const mergedCatalog = mergeEsicExtension(doc, updatedCatalog, 5);
     if (mergedCatalog !== updatedCatalog) {
         updatedCatalog = mergedCatalog;
         catalogChanged = true;
@@ -583,7 +617,21 @@ export function appendDssIncrementalUpdate(
     return appendIncrementalUpdate(doc, newObjects, allocateObjNum);
 }
 
-function mergeAdbeExtension(doc: ParsedPdfDocument, catalogBody: string, level: number): string {
+function isPdf20Document(doc: ParsedPdfDocument, catalogBody: string): boolean {
+    const head = doc.pdf.subarray(0, Math.min(doc.pdf.length, 32)).toString('latin1');
+    if (/%PDF-2\.\d/.test(head)) return true;
+    const catVersion = extractDictEntry(catalogBody, 'Version')?.trim();
+    return Boolean(catVersion && /^\/2\.\d/.test(catVersion));
+}
+
+/**
+ * Declares ETSI-registered `/ESIC` developer extension level (ISO 32000-1 + ETSI EN 319 142-1)
+ * on PDF 1.x documents. Omitted on PDF 2.0 where CAdES, /DSS, and /DocTimeStamp are native.
+ */
+function mergeEsicExtension(doc: ParsedPdfDocument, catalogBody: string, level: number): string {
+    if (isPdf20Document(doc, catalogBody)) {
+        return catalogBody;
+    }
     const existingExtRaw = extractDictEntry(catalogBody, 'Extensions');
     let existingExtDict: string | undefined;
     if (existingExtRaw) {
@@ -594,26 +642,39 @@ function mergeAdbeExtension(doc: ParsedPdfDocument, catalogBody: string, level: 
         }
     }
 
-    let effectiveLevel = level;
     if (existingExtDict) {
-        const existingAdbe = extractDictEntry(existingExtDict, 'ADBE');
-        if (existingAdbe) {
-            const lvlMatch = /\/ExtensionLevel\s+(\d+)\b/.exec(existingAdbe);
-            if (lvlMatch) {
-                const currentLevel = parseInt(lvlMatch[1]!, 10);
-                if (currentLevel >= effectiveLevel) {
-                    return catalogBody; // Never downgrade an existing ADBE ExtensionLevel
-                }
+        const existingEsic = extractDictEntry(existingExtDict, 'ESIC');
+        if (existingEsic) {
+            const lvlMatch = /\/ExtensionLevel\s+(\d+)\b/.exec(existingEsic);
+            if (lvlMatch && parseInt(lvlMatch[1]!, 10) >= level) {
+                return catalogBody; // Never downgrade an existing ESIC ExtensionLevel
             }
         }
     }
 
-    const adbeDict = `<< /BaseVersion /1.7 /ExtensionLevel ${effectiveLevel} >>`;
+    const esicDict = `<< /BaseVersion /1.7 /ExtensionLevel ${level} >>`;
     if (existingExtDict) {
-        const merged = setDictEntry(existingExtDict, 'ADBE', adbeDict);
+        const merged = setDictEntry(existingExtDict, 'ESIC', esicDict);
         return setDictEntry(catalogBody, 'Extensions', merged);
     }
-    return setDictEntry(catalogBody, 'Extensions', `<< /ADBE ${adbeDict} >>`);
+    return setDictEntry(catalogBody, 'Extensions', `<< /ESIC ${esicDict} >>`);
+}
+
+/**
+ * Updates the second element of trailer `/ID [id1 id2]` on incremental updates per ISO 32000-1 §14.4.
+ */
+function updateTrailerId(existingIdEntry: string | undefined, seedOffset: number): string | undefined {
+    if (!existingIdEntry) return undefined;
+    const firstMatch = /(<[0-9A-Fa-f\s]+>|\([^)]*\))/.exec(existingIdEntry);
+    if (!firstMatch) return existingIdEntry;
+    const id1 = firstMatch[1]!;
+    const id2Hex = createHash('sha256')
+        .update(id1)
+        .update(String(seedOffset))
+        .digest('hex')
+        .slice(0, 32)
+        .toUpperCase();
+    return `[${id1} <${id2Hex}>]`;
 }
 
 /**
@@ -685,8 +746,9 @@ function appendIncrementalUpdate(
         if (doc.infoRef) {
             trailerEntries.push(`/Info ${doc.infoRef.objNum} ${doc.infoRef.genNum} R`);
         }
-        if (doc.idEntry) {
-            trailerEntries.push(`/ID ${doc.idEntry}`);
+        const updatedId = updateTrailerId(doc.idEntry, xrefOffset);
+        if (updatedId) {
+            trailerEntries.push(`/ID ${updatedId}`);
         }
 
         const trailerBlock =
@@ -748,8 +810,9 @@ function appendIncrementalUpdate(
     if (doc.infoRef) {
         dictEntries.push(`/Info ${doc.infoRef.objNum} ${doc.infoRef.genNum} R`);
     }
-    if (doc.idEntry) {
-        dictEntries.push(`/ID ${doc.idEntry}`);
+    const updatedXrefId = updateTrailerId(doc.idEntry, xrefStreamOffset);
+    if (updatedXrefId) {
+        dictEntries.push(`/ID ${updatedXrefId}`);
     }
 
     const xrefObjHeader = Buffer.from(

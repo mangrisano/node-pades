@@ -201,7 +201,8 @@ export interface AssemblePadesCmsOptions {
 export function preparePadesSignedAttrs(options: PreparePadesCmsOptions): PreparedPadesCms {
     const { documentDigest, hashAlgorithm, signerCert, pssSaltLength } = options;
     const signatureAlgorithm = options.signatureAlgorithm ?? inferSignatureAlgorithm(signerCert);
-    const digestAlgId = encodeAlgorithmIdentifier(hashNameToOid(hashAlgorithm));
+    // RFC 5754 §2: SHA-2 digest AlgorithmIdentifiers MUST omit parameters (absent, not NULL)
+    const digestAlgId = encodeAlgorithmIdentifier(hashNameToOid(hashAlgorithm), null);
     const sigAlgEncoded = encodeSignatureAlgorithmIdentifier(
         signatureAlgorithm,
         hashAlgorithm,
@@ -279,7 +280,7 @@ export async function assemblePadesCms(options: AssemblePadesCmsOptions): Promis
         }
     }
 
-    const digestAlgId = encodeAlgorithmIdentifier(hashNameToOid(hashAlgorithm));
+    const digestAlgId = encodeAlgorithmIdentifier(hashNameToOid(hashAlgorithm), null);
     const sigAlgId = encodeSignatureAlgorithmIdentifier(
         signatureAlgorithm,
         hashAlgorithm,

@@ -86,6 +86,10 @@ export interface ExtractedPdfSignature {
     signingDate?: string;
     /** Extracted DocMDP /P permission level (1, 2, or 3) if this is a certification signature */
     docMdpPermission?: 1 | 2 | 3;
+    /** True if the PDF signature dictionary contains a /Cert entry (forbidden for ETSI.CAdES.detached) */
+    hasCertEntry?: boolean;
+    /** True if the PDF signature dictionary contains a /Reference entry (forbidden for DocTimeStamp) */
+    hasReferenceEntry?: boolean;
 }
 
 export interface ExtractedDssInfo {
@@ -907,6 +911,8 @@ export function extractExistingSignatures(doc: ParsedPdfDocument): ExtractedPdfS
                             name: optDecodePdfString(extractDictEntry(sigBody, 'Name')),
                             signingDate: optDecodePdfString(extractDictEntry(sigBody, 'M')),
                             docMdpPermission,
+                            hasCertEntry: Boolean(extractDictEntry(sigBody, 'Cert')),
+                            hasReferenceEntry: Boolean(extractDictEntry(sigBody, 'Reference')),
                         });
                     }
                 }

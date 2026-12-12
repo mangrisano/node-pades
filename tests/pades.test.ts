@@ -7,6 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
     addDocTimestamp,
     addLtv,
+    extendLta,
     finalizeSignature,
     PadesError,
     prepareSignature,
@@ -487,13 +488,14 @@ describe('node-pades', () => {
         });
 
         const goodOcsp = createSignedOcspResponse(pki, pki.rsaSignerCertPem, 'good');
+        const goodTsaOcsp = createSignedOcspResponse(pki, pki.tsaCertPem, 'good');
         const goodPdf = await signPdf(classicPdf, {
             signer,
             level: 'B-LT',
             tsa,
             revocationProvider: {
                 async collectValidationData(certs) {
-                    return { certs: [...certs, pki.rootCertDer], ocsps: [goodOcsp], crls: [] };
+                    return { certs: [...certs, pki.rootCertDer], ocsps: [goodOcsp, goodTsaOcsp], crls: [] };
                 },
             },
         });
@@ -509,7 +511,7 @@ describe('node-pades', () => {
             tsa,
             revocationProvider: {
                 async collectValidationData(certs) {
-                    return { certs: [...certs, pki.rootCertDer], ocsps: [revokedOcsp], crls: [] };
+                    return { certs: [...certs, pki.rootCertDer], ocsps: [revokedOcsp, goodTsaOcsp], crls: [] };
                 },
             },
         });
@@ -900,7 +902,7 @@ describe('node-pades', () => {
         expect(derNode.children[0]!.tag).toBe(TAG.INTEGER);
         expect(derNode.children[1]!.tag).toBe(TAG.INTEGER);
 
-        // B4: B-LT with empty revocation provider throws PadesError('REVOCATION_HTTP_ERROR')
+        // B4: B-LT with empty revocation provider throws PadesError('LTV_INCOMPLETE')
         const emptyProvider: RevocationProvider = {
             async collectValidationData(certs) {
                 return { certs, ocsps: [], crls: [] };
@@ -908,7 +910,7 @@ describe('node-pades', () => {
         };
         await expect(
             signPdf(classicPdf, { signer, level: 'B-LT', tsa, revocationProvider: emptyProvider }),
-        ).rejects.toSatisfy((err: unknown) => err instanceof PadesError && err.code === 'REVOCATION_HTTP_ERROR');
+        ).rejects.toSatisfy((err: unknown) => err instanceof PadesError && err.code === 'LTV_INCOMPLETE');
 
         // B6: non-Latin-1 /Reason round-trips via UTF-16BE without corruption
         const unicodeReason = 'Zatwierdzono – Łódź €';
@@ -1080,6 +1082,86 @@ describe('node-pades', () => {
             'latin1',
         );
         expect(() => parsePdfDocument(dupTrailerPdf)).toThrow(/duplicate keys/i);
+    });
+
+    it('enforces ETSI EN 319 142-1 Milestone 1: strict per-cert LTV, rejectRevoked, extendLta, /ESIC vs PDF 2.0, /VRI /TU, and RFC 5754', async () => {
+        const signer = createAsyncTestSigner({
+            certPem: pki.rsaSignerCertPem,
+            keyPem: pki.rsaSignerKeyPem,
+            chainPems: [pki.rootCertPem],
+        });
+
+        // 1. strictLtv rejects when TSA cert lacks OCSP/CRL even if signer cert has OCSP
+        const signerOnlyOcsp = createSignedOcspResponse(pki, pki.rsaSignerCertPem, 'good');
+        await expect(
+            signPdf(classicPdf, {
+                signer,
+                level: 'B-LT',
+                tsa,
+                revocationProvider: {
+                    async collectValidationData(certs) {
+                        return { certs: [...certs, pki.rootCertDer], ocsps: [signerOnlyOcsp], crls: [] };
+                    },
+                },
+            }),
+        ).rejects.toSatisfy(
+            (err: unknown) =>
+                err instanceof PadesError &&
+                err.code === 'LTV_INCOMPLETE' &&
+                err.message.includes('NodePades Test TSA') &&
+                err.partialPdf instanceof Buffer,
+        );
+
+        // 2. rejectRevoked rejects revoked signer with SIGNER_REVOKED and carries partialPdf
+        await expect(
+            signPdf(classicPdf, {
+                signer,
+                level: 'B-LT',
+                tsa,
+                rejectRevoked: true,
+                revocationProvider: {
+                    async collectValidationData(certs) {
+                        return { certs: [...certs, pki.rootCertDer], ocsps: [], crls: [pki.revokedRsaCrlDer] };
+                    },
+                },
+            }),
+        ).rejects.toSatisfy(
+            (err: unknown) =>
+                err instanceof PadesError &&
+                err.code === 'SIGNER_REVOKED' &&
+                err.partialPdf instanceof Buffer,
+        );
+
+        // 3. extendLta() renews an existing B-LTA document (DSS -> DocTimeStamp) with /ESIC and /VRI /TU
+        const initialLta = await signPdf(classicPdf, {
+            signer,
+            level: 'B-LTA',
+            tsa,
+            revocationProvider,
+        });
+        const renewedLta = await extendLta(initialLta, { tsa, revocationProvider });
+        const renewedRes = verifyPdf(renewedLta, { trustedCertificates: [pki.rootCertPem] });
+        expect(renewedRes.valid).toBe(true);
+        expect(renewedRes.overallLevel).toBe('B-LTA');
+        expect(renewedRes.signatures).toHaveLength(3); // Sig1 + DocTS1 + DocTS2
+        const renewedText = renewedLta.toString('latin1');
+        expect(renewedText).toMatch(/\/ESIC\s+<<\s*\/BaseVersion\s+\/1\.7\s+\/ExtensionLevel\s+5\s*>>/);
+        expect(renewedText).toContain('/TU (D:');
+
+        // 4. PDF 2.0 document does NOT get /Extensions << /ESIC /BaseVersion /1.7 ... >>
+        const pdf20 = Buffer.from(classicPdf.toString('latin1').replace('%PDF-1.4', '%PDF-2.0'), 'latin1');
+        const signedPdf20 = await signPdf(pdf20, { signer, level: 'B-B' });
+        expect(verifyPdf(signedPdf20, { trustedCertificates: [pki.rootCertPem] }).valid).toBe(true);
+        expect(signedPdf20.subarray(pdf20.length).toString('latin1')).not.toContain('/BaseVersion /1.7');
+
+        // 5. RFC 5754 §2: SHA-256 digest AlgorithmIdentifier in CMS SignedData has absent parameters (1 child, no NULL)
+        const parsed = parsePdfDocument(signedPdf20);
+        const extracted = extractExistingSignatures(parsed)[0]!;
+        const contentInfo = decodeDer(extracted.contentsDer);
+        const signedData = contentInfo.children[1]!.children[0]!;
+        const digestAlgorithms = signedData.children[1]!;
+        const digestAlgId = digestAlgorithms.children[0]!;
+        expect(digestAlgId.children).toHaveLength(1);
     });
 });
 

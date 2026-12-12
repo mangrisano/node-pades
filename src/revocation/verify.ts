@@ -21,7 +21,10 @@ export interface RevocationCheckResult {
     signatureValid: boolean;
     thisUpdate?: Date;
     nextUpdate?: Date;
+    producedAt?: Date;
     revocationTime?: Date;
+    /** Delegated OCSP responder certificate that signed the BasicOCSPResponse, if distinct from issuer */
+    responderCert?: ParsedCertificate;
     error?: string;
 }
 
@@ -295,7 +298,8 @@ export function verifyOcspForCertificate(
             idx++;
         }
         /* responderID */ idx++;
-        /* producedAt */ idx++;
+        const producedAtNode = tbsResponseData.children[idx++];
+        const producedAt = producedAtNode ? decodeTime(producedAtNode) : undefined;
         const responsesSeq = tbsResponseData.children[idx];
         if (!responsesSeq || responsesSeq.tag !== TAG.SEQUENCE) return undefined;
 
@@ -340,7 +344,7 @@ export function verifyOcspForCertificate(
 
         // Verify OCSP responder signature (RFC 6960 §4.2.2.2):
         // Either signed directly by issuerCert, or by a delegated responder cert issued by issuerCert
-        // with id-kp-OCSPSigning EKU and valid at thisUpdate
+        // with id-kp-OCSPSigning EKU and valid at producedAt (or thisUpdate)
         let signatureValid = verifyAsn1Signature(
             tbsResponseData.bytes,
             sigAlgNode,
@@ -348,13 +352,17 @@ export function verifyOcspForCertificate(
             issuerCert,
             Boolean(options?.allowWeakAlgorithms),
         );
+        let delegatedResponderCert: ParsedCertificate | undefined;
+        const responderCheckTime = producedAt ?? thisUpdate;
         if (!signatureValid) {
             for (const rc of responderCerts) {
                 const responderTimeValid =
-                    thisUpdate.getTime() >= rc.validFrom.getTime() &&
-                    thisUpdate.getTime() <= rc.validTo.getTime();
+                    responderCheckTime.getTime() >= rc.validFrom.getTime() &&
+                    responderCheckTime.getTime() <= rc.validTo.getTime();
                 const isAuthorizedDelegated =
                     responderTimeValid &&
+                    !rc.hasUnknownCriticalExtension &&
+                    !rc.keyUsageMalformed &&
                     rc.extendedKeyUsage.includes(OID.EKU_OCSP_SIGNING) &&
                     rc.x509.checkIssued(issuerCert.x509) &&
                     rc.x509.verify(issuerCert.x509.publicKey);
@@ -370,6 +378,9 @@ export function verifyOcspForCertificate(
                     )
                 ) {
                     signatureValid = true;
+                    if (!isSameAsIssuer) {
+                        delegatedResponderCert = rc;
+                    }
                     break;
                 }
             }
@@ -382,13 +393,22 @@ export function verifyOcspForCertificate(
                 signatureValid: false,
                 thisUpdate,
                 nextUpdate,
+                producedAt,
                 error: 'OCSP response signature verification failed or unauthorized responder',
             };
         }
 
         // CertStatus ::= CHOICE { good [0] IMPLICIT NULL, revoked [1] IMPLICIT RevokedInfo, unknown [2] IMPLICIT UnknownInfo }
         if (certStatusNode.tagClass === 2 && certStatusNode.tagNumber === 0) {
-            return { status: 'good', source: 'ocsp', signatureValid: true, thisUpdate, nextUpdate };
+            return {
+                status: 'good',
+                source: 'ocsp',
+                signatureValid: true,
+                thisUpdate,
+                nextUpdate,
+                producedAt,
+                responderCert: delegatedResponderCert,
+            };
         }
         if (certStatusNode.tagClass === 2 && certStatusNode.tagNumber === 1) {
             let revocationTime: Date | undefined;
@@ -405,10 +425,20 @@ export function verifyOcspForCertificate(
                 signatureValid: true,
                 thisUpdate,
                 nextUpdate,
+                producedAt,
                 revocationTime,
+                responderCert: delegatedResponderCert,
             };
         }
-        return { status: 'unknown', source: 'ocsp', signatureValid: true, thisUpdate, nextUpdate };
+        return {
+            status: 'unknown',
+            source: 'ocsp',
+            signatureValid: true,
+            thisUpdate,
+            nextUpdate,
+            producedAt,
+            responderCert: delegatedResponderCert,
+        };
     } catch {
         return undefined;
     }
