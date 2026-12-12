@@ -8,6 +8,7 @@ import {
     parseRef,
     parseRefArray,
 } from './dict.js';
+import { decodePdfString } from './encoding.js';
 import {
     extractDssInfo,
     getObjectBody,
@@ -25,7 +26,8 @@ const ALLOWED_CATALOG_DOC_TS_KEYS = new Set(['DSS', 'Extensions', 'AcroForm']);
 const ALLOWED_CATALOG_SIG_KEYS = new Set(['DSS', 'Extensions', 'AcroForm', 'Perms']);
 // Only value/appearance keys are permitted when filling a pre-existing empty /FT /Sig field (never Rect, P, F)
 const ALLOWED_EMPTY_SIG_FILL_KEYS = new Set(['V', 'AP', 'AS', 'Lock', 'SV', 'MK']);
-const ALLOWED_FORM_FIELD_FILL_KEYS = new Set(['V', 'AP', 'AS', 'DV', 'Ff']);
+// Never allow mutating /Ff (could clear ReadOnly bit) or /DV on form fields
+const ALLOWED_FORM_FIELD_FILL_KEYS = new Set(['V', 'AP', 'AS']);
 const FILLABLE_FORM_FIELD_TYPES = new Set(['/Tx', '/Btn', '/Ch']);
 
 export type RevisionValidationMode = 'dss-only' | 'signature' | 'doc-timestamp';
@@ -36,8 +38,40 @@ export interface RevisionCheckResult {
 }
 
 export interface RevisionValidationOptions {
-    /** Active DocMDP permission level (1, 2, or 3) from an earlier certification signature, if any */
+    /** Active DocMDP permission level (1, 2, or 3) from the Catalog /Perms /DocMDP certifying signature */
     docMdpPermission?: 1 | 2 | 3;
+    /** Accumulated FieldMDP locking policies from earlier signatures */
+    fieldMdpLocks?: Array<{ action: 'All' | 'Include' | 'Exclude'; fields?: string[] }>;
+}
+
+function isFieldLockedByFieldMdp(
+    fieldName: string,
+    locks: Array<{ action: 'All' | 'Include' | 'Exclude'; fields?: string[] }> | undefined,
+): boolean {
+    if (!locks || locks.length === 0) return false;
+    for (const lock of locks) {
+        if (lock.action === 'All') return true;
+        const listed = (lock.fields ?? []).includes(fieldName);
+        if (lock.action === 'Include' && listed) return true;
+        if (lock.action === 'Exclude' && !listed) return true;
+    }
+    return false;
+}
+
+function isAllowedP3Annotation(doc: ParsedPdfDocument, annotObjNum: number): boolean {
+    const body = getObjectBody(doc, annotObjNum);
+    if (!body || hasDuplicateDictKeys(body)) return false;
+    const objType = decodePdfName(extractDictEntry(body, 'Type')?.trim() ?? '');
+    const subtype = decodePdfName(extractDictEntry(body, 'Subtype')?.trim() ?? '');
+    if (objType && objType !== '/Annot') return false;
+    // P=3 does NOT allow adding new non-signature form /Widget fields or active /A / /AA JavaScript actions
+    if (subtype === '/Widget') {
+        return isAllowedSignatureWidget(doc, annotObjNum, false);
+    }
+    if (extractDictEntry(body, 'A') || extractDictEntry(body, 'AA')) {
+        return false;
+    }
+    return Boolean(subtype);
 }
 
 function xrefEntriesEqual(a: XrefEntry | undefined, b: XrefEntry): boolean {
@@ -288,7 +322,8 @@ export function validateIncrementalRevision(
     const requireInvisibleDocTs = mode === 'doc-timestamp';
     const isSigLikeMode = mode === 'signature' || mode === 'doc-timestamp';
 
-    // Validate Catalog /Perms immutability (existing /Perms /DocMDP cannot be modified, duplicated, or deleted)
+    // Validate Catalog /Perms immutability: existing /Perms /DocMDP cannot be modified or deleted,
+    // and a later signature MUST NOT retroactively add /Perms /DocMDP to an already-signed document
     const oldPerms = resolveValue(signedDoc, extractDictEntry(signedCatalog, 'Perms'));
     const newPerms = resolveValue(nextDoc, extractDictEntry(nextCatalog, 'Perms'));
     if (newPerms && hasDuplicateDictKeys(newPerms)) {
@@ -300,6 +335,8 @@ export function validateIncrementalRevision(
         if (oldDocMdp && (!newDocMdp || normalizePdfValue(oldDocMdp) !== normalizePdfValue(newDocMdp))) {
             return { valid: false, reason: 'Existing Catalog /Perms /DocMDP entry was modified or removed' };
         }
+    } else if (newPerms && extractDictEntry(newPerms, 'DocMDP')) {
+        return { valid: false, reason: 'Subsequent revision retroactively added Catalog /Perms /DocMDP after signing' };
     }
 
     // Always enforce DSS append-only semantics whenever a /DSS existed in signedDoc (covers indirect array rewrites)
@@ -447,26 +484,47 @@ export function validateIncrementalRevision(
                             reason: `Page object ${objNum} removed existing annotations after signing`,
                         };
                     }
-                    if (!allowAnnotations) {
-                        for (const addedAnnot of added) {
-                            if (!isAllowedSignatureWidget(nextDoc, addedAnnot.objNum, requireInvisibleDocTs)) {
+                    for (const addedAnnot of added) {
+                        if (allowAnnotations) {
+                            if (!isAllowedP3Annotation(nextDoc, addedAnnot.objNum)) {
                                 return {
                                     valid: false,
-                                    reason: `Page object ${objNum} appended disallowed non-signature annotation ${addedAnnot.objNum}`,
+                                    reason: `Page object ${objNum} appended disallowed annotation/widget ${addedAnnot.objNum} under DocMDP P=3`,
                                 };
                             }
+                        } else if (!isAllowedSignatureWidget(nextDoc, addedAnnot.objNum, requireInvisibleDocTs)) {
+                            return {
+                                valid: false,
+                                reason: `Page object ${objNum} appended disallowed non-signature annotation ${addedAnnot.objNum}`,
+                            };
                         }
                     }
                     continue;
                 }
 
-                // Under DocMDP P=2 or P=3, filling pre-existing form fields (/Tx, /Btn, /Ch) is permitted (ISO 32000-1 §12.8.2.2.2)
+                // Under DocMDP P=2 or P=3, filling pre-existing unlocked non-ReadOnly form fields (/Tx, /Btn, /Ch) is permitted
                 if (
                     allowFormFill &&
                     oldBody &&
                     FILLABLE_FORM_FIELD_TYPES.has(decodePdfName(extractDictEntry(oldBody, 'FT')?.trim() ?? '')) &&
                     dictOnlyChangedKeys(oldBody, newBody, ALLOWED_FORM_FIELD_FILL_KEYS)
                 ) {
+                    const oldFf = parseInt(extractDictEntry(oldBody, 'Ff')?.trim() ?? '0', 10);
+                    const isReadOnly = !Number.isNaN(oldFf) && (oldFf & 1) !== 0;
+                    const tRaw = extractDictEntry(oldBody, 'T');
+                    const fieldName = tRaw ? decodePdfString(tRaw) : '';
+                    if (isReadOnly) {
+                        return {
+                            valid: false,
+                            reason: `ReadOnly form field "${fieldName || objNum}" was modified after signing`,
+                        };
+                    }
+                    if (isFieldLockedByFieldMdp(fieldName, options?.fieldMdpLocks)) {
+                        return {
+                            valid: false,
+                            reason: `Form field "${fieldName || objNum}" is locked by /FieldMDP and was modified after signing`,
+                        };
+                    }
                     continue;
                 }
 
@@ -576,8 +634,15 @@ export function validateIncrementalRevision(
                 '/FileAttachment',
                 '/Redact',
             ]);
-            if (!allowAnnotations && (objType === '/Annot' || nonSigAnnotSubtypes.has(objSubtype))) {
-                if (!isAllowedSignatureWidget(nextDoc, objNum, requireInvisibleDocTs)) {
+            if (objType === '/Annot' || nonSigAnnotSubtypes.has(objSubtype)) {
+                if (allowAnnotations) {
+                    if (!isAllowedP3Annotation(nextDoc, objNum)) {
+                        return {
+                            valid: false,
+                            reason: `Disallowed annotation/action object ${objNum} (${objSubtype || objType}) added under DocMDP P=3`,
+                        };
+                    }
+                } else if (!isAllowedSignatureWidget(nextDoc, objNum, requireInvisibleDocTs)) {
                     return {
                         valid: false,
                         reason: `Disallowed annotation object ${objNum} (${objSubtype || objType}) added after signing`,

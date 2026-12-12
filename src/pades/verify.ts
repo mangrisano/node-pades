@@ -10,10 +10,14 @@ import {
 } from '../cms/parser.js';
 import { extractSignedBytes } from '../pdf/incremental.js';
 import {
+    extractDictEntry,
     extractDssInfo,
     extractDssStreams,
     extractExistingSignatures,
+    getObjectBody,
     parsePdfDocument,
+    parseRef,
+    resolveValue,
     type ExtractedDssInfo,
     type ExtractedDssStreams,
     type ExtractedPdfSignature,
@@ -76,7 +80,20 @@ export function verifyPdf(pdf: Buffer, options: VerifyPdfOptions = {}): Verifica
         }
     });
 
-    let activeDocMdpP1 = false;
+    // Determine the single authoritative DocMDP certification level ONLY from Catalog /Perms /DocMDP
+    // bound to the first signature (ISO 32000-1 §12.8.2.2.1), and propagate it + accumulated FieldMDP locks
+    let activeDocMdp: 1 | 2 | 3 | undefined;
+    if (extracted.length > 0) {
+        const firstSig = extracted[0]!;
+        const catalogBody = getObjectBody(ctx.doc, ctx.doc.rootRef.objNum);
+        const permsBody = catalogBody ? resolveValue(ctx.doc, extractDictEntry(catalogBody, 'Perms')) : undefined;
+        const docMdpRef = permsBody ? parseRef(extractDictEntry(permsBody, 'DocMDP') ?? '') : undefined;
+        if (docMdpRef && docMdpRef.objNum === firstSig.sigObjNum && firstSig.docMdpPermission) {
+            activeDocMdp = firstSig.docMdpPermission;
+        }
+    }
+
+    const accumulatedFieldMdpLocks: Array<{ action: 'All' | 'Include' | 'Exclude'; fields?: string[] }> = [];
     const details: SignatureVerificationDetail[] = extracted.map((sig, idx) => {
         const nextSig = idx + 1 < extracted.length ? extracted[idx + 1] : undefined;
         const signedRevDoc = revisionDocs[idx];
@@ -85,12 +102,13 @@ export function verifyPdf(pdf: Buffer, options: VerifyPdfOptions = {}): Verifica
         const warnings: string[] = [];
         const isDocTimestamp = sig.type === 'DocTimeStamp' || sig.subFilter === 'ETSI.RFC3161';
 
-        // N4: Enforce DocMDP P=1 across ALL subsequent signatures (even if a DocTimeStamp sits in between)
-        if (activeDocMdpP1 && !isDocTimestamp) {
+        // Enforce DocMDP P=1 across ALL subsequent signatures (even if a DocTimeStamp sits in between)
+        if (idx > 0 && activeDocMdp === 1 && !isDocTimestamp) {
             errors.push('Signature added after an earlier DocMDP P=1 certification (no changes permitted)');
         }
-        if (sig.docMdpPermission === 1) {
-            activeDocMdpP1 = true;
+
+        if (sig.fieldMdp) {
+            accumulatedFieldMdpLocks.push(sig.fieldMdp);
         }
 
         const coverage = validateByteRangeAndCoverage(
@@ -99,6 +117,8 @@ export function verifyPdf(pdf: Buffer, options: VerifyPdfOptions = {}): Verifica
             signedRevDoc,
             nextSig,
             nextRevDoc,
+            activeDocMdp,
+            [...accumulatedFieldMdpLocks],
             errors,
         );
 
@@ -157,6 +177,8 @@ function validateByteRangeAndCoverage(
     signedRevDoc: ParsedPdfDocument | undefined,
     nextSig: ExtractedPdfSignature | undefined,
     nextRevDoc: ParsedPdfDocument | undefined,
+    activeDocMdp: 1 | 2 | 3 | undefined,
+    fieldMdpLocks: Array<{ action: 'All' | 'Include' | 'Exclude'; fields?: string[] }>,
     errors: string[],
 ): ByteRangeCheckResult {
     const [o1, l1, o2, l2] = sig.byteRange;
@@ -218,7 +240,8 @@ function validateByteRangeAndCoverage(
                 } else {
                     const revMode = nextIsDocTs ? 'doc-timestamp' : 'signature';
                     const check = validateIncrementalRevision(signedRevDoc, nextRevDoc, brEnd, revMode, {
-                        docMdpPermission: sig.docMdpPermission,
+                        docMdpPermission: activeDocMdp,
+                        fieldMdpLocks,
                     });
                     if (!check.valid) {
                         postSignatureModificationDetected = true;
@@ -804,6 +827,7 @@ function checkCertificateRevocation(
     ocsps: Buffer[],
     crls: Buffer[],
     allowWeakAlgorithms = false,
+    visitedResponders = new Set<string>(),
 ): RevocationCheckResult | undefined {
     const issuer = certPool.find(
         (c) =>
@@ -817,6 +841,25 @@ function checkCertificateRevocation(
     for (const ocspDer of ocsps) {
         const res = verifyOcspForCertificate(ocspDer, cert, issuer, { allowWeakAlgorithms });
         if (res && res.signatureValid && res.status !== 'unknown') {
+            // If signed by a delegated OCSP responder lacking id-pkix-ocsp-nocheck, verify the responder itself is not revoked
+            if (
+                res.responderCert &&
+                !res.responderCert.hasOcspNoCheck &&
+                !visitedResponders.has(res.responderCert.fingerprint256)
+            ) {
+                visitedResponders.add(res.responderCert.fingerprint256);
+                const responderRev = checkCertificateRevocation(
+                    res.responderCert,
+                    certPool,
+                    ocsps,
+                    crls,
+                    allowWeakAlgorithms,
+                    visitedResponders,
+                );
+                if (responderRev?.status === 'revoked') {
+                    continue; // Reject OCSP response signed by a revoked delegated responder
+                }
+            }
             candidates.push(res);
         }
     }
@@ -865,7 +908,13 @@ function verifyCertChain(
     // Memoize failed (fingerprint, intermediatesBelow) pairs to prevent factorial DoS on cross-signed CA meshes (N2)
     const failedStates = new Set<string>();
 
-    const WEAK_CERT_SIG_OIDS = new Set<string>([OID.MD5_WITH_RSA, OID.SHA1_WITH_RSA]);
+    const WEAK_CERT_SIG_OIDS = new Set<string>([
+        OID.MD2_WITH_RSA,
+        OID.MD5_WITH_RSA,
+        OID.SHA1_WITH_RSA,
+        OID.DSA_WITH_SHA1,
+        OID.ECDSA_WITH_SHA1,
+    ]);
     const isCertSigAlgStrong = (cert: ParsedCertificate): boolean => {
         if (allowWeakAlgorithms) return true;
         return !WEAK_CERT_SIG_OIDS.has(cert.signatureAlgorithmOid);

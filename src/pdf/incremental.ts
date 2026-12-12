@@ -251,15 +251,23 @@ export function prepareIncrementalSignature(
                     { code: 'CONFIGURATION_ERROR' },
                 );
             }
+            // ISO 32000-1 Tables 233 & 256: /Fields MUST be omitted when /Action is /All; /Data is required for /FieldMDP
             const fieldsEntry =
-                fields && fields.length > 0
+                action !== 'All' && fields && fields.length > 0
                     ? ` /Fields [${fields.map((f) => encodePdfTextString(f)).join(' ')}]`
                     : '';
             sigRefs.push(
                 `<< /Type /SigRef /TransformMethod /FieldMDP ` +
-                    `/TransformParams << /Type /TransformParams /Action /${action}${fieldsEntry} /V /1.2 >> >>`,
+                    `/TransformParams << /Type /TransformParams /Action /${action}${fieldsEntry} /V /1.2 >> ` +
+                    `/Data ${doc.rootRef.objNum} ${doc.rootRef.genNum} R >>`,
             );
-            lockDictStr = `<< /Type /SigFieldLock /Action /${action}${fieldsEntry} >>`;
+            // ISO 32000-1 Table 232: /Lock SHALL be an indirect reference to a SigFieldLock dictionary
+            const lockObjNum = allocateObjNum();
+            newObjects.push({
+                objNum: lockObjNum,
+                content: Buffer.from(`<< /Type /SigFieldLock /Action /${action}${fieldsEntry} >>`, 'latin1'),
+            });
+            lockDictStr = `${lockObjNum} 0 R`;
         }
         if (sigRefs.length > 0) {
             sigEntries.push(`/Reference [${sigRefs.join(' ')}]`);
@@ -282,11 +290,30 @@ export function prepareIncrementalSignature(
             content: Buffer.from(updatedFieldBody, 'latin1'),
         });
 
-        // Update Catalog only if /Perms or /Extensions needs updating (no AcroForm /Fields or Page /Annots change!)
+        // Ensure AcroForm /SigFlags 3 (SignaturesExist | AppendOnly) and update Catalog if /Perms or /Extensions changes
         const catalogBody = getObjectBody(doc, doc.rootRef.objNum);
         if (catalogBody) {
             let updatedCatalogBody = catalogBody;
             let catalogModified = false;
+
+            const existingAcroVal = extractDictEntry(catalogBody, 'AcroForm');
+            if (existingAcroVal) {
+                const acroRef = parseRef(existingAcroVal);
+                const acroBody = acroRef ? getObjectBody(doc, acroRef.objNum) : existingAcroVal;
+                if (acroBody && extractDictEntry(acroBody, 'SigFlags')?.trim() !== '3') {
+                    const updatedAcro = setDictEntry(acroBody, 'SigFlags', '3');
+                    if (acroRef) {
+                        newObjects.push({
+                            objNum: acroRef.objNum,
+                            content: Buffer.from(updatedAcro, 'latin1'),
+                        });
+                    } else {
+                        updatedCatalogBody = setDictEntry(updatedCatalogBody, 'AcroForm', updatedAcro);
+                        catalogModified = true;
+                    }
+                }
+            }
+
             if (!isPdfA1) {
                 const withExt = mergeEsicExtension(doc, updatedCatalogBody, 2);
                 if (withExt !== updatedCatalogBody) {
@@ -689,10 +716,14 @@ export function appendDssIncrementalUpdate(
         updatedCatalog = setDictEntry(updatedCatalog, 'DSS', `${dssObjNum} 0 R`);
         catalogChanged = true;
     }
-    const mergedCatalog = mergeEsicExtension(doc, updatedCatalog, 5);
-    if (mergedCatalog !== updatedCatalog) {
-        updatedCatalog = mergedCatalog;
-        catalogChanged = true;
+    const dssPdfAInfo = detectPdfAInfo(doc);
+    const isDssPdfA1 = dssPdfAInfo.isPdfA && dssPdfAInfo.part === 1;
+    if (!isDssPdfA1) {
+        const mergedCatalog = mergeEsicExtension(doc, updatedCatalog, 5);
+        if (mergedCatalog !== updatedCatalog) {
+            updatedCatalog = mergedCatalog;
+            catalogChanged = true;
+        }
     }
     if (catalogChanged) {
         newObjects.push({
@@ -752,7 +783,7 @@ function mergeEsicExtension(doc: ParsedPdfDocument, catalogBody: string, level: 
  */
 function updateTrailerId(existingIdEntry: string | undefined, seedOffset: number): string | undefined {
     if (!existingIdEntry) return undefined;
-    const firstMatch = /(<[0-9A-Fa-f\s]+>|\([^)]*\))/.exec(existingIdEntry);
+    const firstMatch = /(<[0-9A-Fa-f\s]+>|\((?:\\.|[^\\)])*\))/.exec(existingIdEntry);
     if (!firstMatch) return existingIdEntry;
     const id1 = firstMatch[1]!;
     const id2Hex = createHash('sha256')

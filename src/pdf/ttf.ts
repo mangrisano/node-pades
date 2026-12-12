@@ -279,21 +279,30 @@ export function buildEmbeddedUnicodeTtfObjects(
         ),
     };
 
-    // Build /ToUnicode CMap stream (ISO 32000-1 §9.10.3)
-    const bfCharLines = sortedGids.map((gid) => {
-        const cp = usedGidToUnicode.get(gid)!;
-        const gidHex = gid.toString(16).toUpperCase().padStart(4, '0');
-        let uniHex: string;
-        if (cp <= 0xffff) {
-            uniHex = cp.toString(16).toUpperCase().padStart(4, '0');
-        } else {
-            const adj = cp - 0x10000;
-            const hi = 0xd800 + (adj >> 10);
-            const lo = 0xdc00 + (adj & 0x3ff);
-            uniHex = hi.toString(16).toUpperCase().padStart(4, '0') + lo.toString(16).toUpperCase().padStart(4, '0');
-        }
-        return `<${gidHex}> <${uniHex}>`;
-    });
+    // Build /ToUnicode CMap stream (ISO 32000-1 §9.10.3 & Adobe TN #5411: max 100 entries per beginbfchar, omit GID 0)
+    const bfCharLines = sortedGids
+        .filter((gid) => gid !== 0)
+        .map((gid) => {
+            const cp = usedGidToUnicode.get(gid)!;
+            const gidHex = gid.toString(16).toUpperCase().padStart(4, '0');
+            let uniHex: string;
+            if (cp <= 0xffff) {
+                uniHex = cp.toString(16).toUpperCase().padStart(4, '0');
+            } else {
+                const adj = cp - 0x10000;
+                const hi = 0xd800 + (adj >> 10);
+                const lo = 0xdc00 + (adj & 0x3ff);
+                uniHex =
+                    hi.toString(16).toUpperCase().padStart(4, '0') +
+                    lo.toString(16).toUpperCase().padStart(4, '0');
+            }
+            return `<${gidHex}> <${uniHex}>`;
+        });
+    const bfCharSections: string[] = [];
+    for (let i = 0; i < bfCharLines.length; i += 100) {
+        const chunk = bfCharLines.slice(i, i + 100);
+        bfCharSections.push(`${chunk.length} beginbfchar\n${chunk.join('\n')}\nendbfchar\n`);
+    }
     const cmapText =
         '/CIDInit /ProcSet findresource begin\n' +
         '12 dict begin\n' +
@@ -302,7 +311,7 @@ export function buildEmbeddedUnicodeTtfObjects(
         '/CMapName /Adobe-Identity-UCS def\n' +
         '/CMapType 2 def\n' +
         '1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n' +
-        `${bfCharLines.length} beginbfchar\n${bfCharLines.join('\n')}\nendbfchar\n` +
+        bfCharSections.join('') +
         'endcmap\n' +
         'CMapName currentdict /CMap defineresource pop\n' +
         'end\nend\n';
@@ -417,9 +426,10 @@ function buildCmapLookup(
         if (format12Offset === undefined) return 0;
         const numGroups = ttf.readUInt32BE(format12Offset + 12);
         const groupsStart = format12Offset + 16;
-        // Binary search over sorted SequentialMapGroup records (12 bytes each)
+        const maxGroups = Math.floor((Math.min(ttf.length, cmapOffset + cmapLength) - groupsStart) / 12);
+        // Binary search over sorted SequentialMapGroup records (12 bytes each), clamped to table bounds
         let lo = 0;
-        let hi = numGroups - 1;
+        let hi = Math.min(numGroups, maxGroups) - 1;
         while (lo <= hi) {
             const mid = (lo + hi) >>> 1;
             const off = groupsStart + mid * 12;

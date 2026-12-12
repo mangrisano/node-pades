@@ -75,8 +75,8 @@ export function detectPdfAInfo(doc: ParsedPdfDocument): PdfAInfo {
             if (m) {
                 const streamBytes = getStreamBytes(doc, parseInt(m[1]!, 10));
                 if (streamBytes && streamBytes.length > 0) {
-                    const info = parsePdfAFromXmp(streamBytes);
-                    if (info.isPdfA) return info;
+                    // Catalog /Metadata XMP is authoritative: do not fall back to raw buffer scan
+                    return parsePdfAFromXmp(streamBytes);
                 }
             }
         }
