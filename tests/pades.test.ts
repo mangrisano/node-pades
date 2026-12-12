@@ -1423,6 +1423,60 @@ describe('node-pades', () => {
         const untrustedPoeRes = verifyPdf(withDocTs, { trustedCertificates: [pki.untrustedCaCertPem] });
         expect(untrustedPoeRes.valid).toBe(false);
         expect(untrustedPoeRes.signatures[0]!.bestSignatureTime).toBeUndefined();
+
+        // 6. v0.4.2 hardening: allowUntrusted -> INDETERMINATE (never TOTAL_PASSED) & no eidasQualification
+        const allowUntrustedCheck = verifyPdf(bbOnly, { allowUntrusted: true });
+        expect(allowUntrustedCheck.valid).toBe(true);
+        expect(allowUntrustedCheck.status).toBe('INDETERMINATE');
+        expect(allowUntrustedCheck.signatures[0]!.subIndication).toBe('NO_CERTIFICATE_CHAIN_FOUND');
+        expect(allowUntrustedCheck.signatures[0]!.signerCertificate?.eidasQualification).toBeUndefined();
+
+        // 7. v0.4.2 hardening: requireRevocationData on B-B (no /DSS) -> INDETERMINATE / TRY_LATER
+        const strictRevRes = verifyPdf(bbOnly, {
+            trustedCertificates: [pki.rootCertPem],
+            requireRevocationData: true,
+        });
+        expect(strictRevRes.status).toBe('INDETERMINATE');
+        expect(strictRevRes.signatures[0]!.subIndication).toBe('TRY_LATER');
+
+        // 8. v0.4.2 hardening: B-T -> DocTimeStamp -> addLtv MUST be classified B-LT,
+        //    whereas B-LTA -> addLtv (updating /DSS after DocTS) MUST remain B-LTA
+        const btSig = await signPdf(classicPdf, { signer, level: 'B-T', tsa });
+        const btDocTs = await addDocTimestamp(btSig, { tsa });
+        const btDocTsThenLtv = await addLtv(btDocTs, { revocationProvider });
+        const orderRes = verifyPdf(btDocTsThenLtv, { trustedCertificates: [pki.rootCertPem] });
+        expect(orderRes.valid).toBe(true);
+        expect(orderRes.overallLevel).toBe('B-LT');
+
+        const ltaThenLtv = await addLtv(epesPdf, { revocationProvider });
+        const ltaThenLtvRes = verifyPdf(ltaThenLtv, { trustedCertificates: [pki.rootCertPem] });
+        expect(ltaThenLtvRes.valid).toBe(true);
+        expect(ltaThenLtvRes.overallLevel).toBe('B-LTA');
+
+        // Polyglot trailing payload (even with a copied `startxref N %%EOF` tail) after a DSS update MUST fail
+        const smuggledEof = Buffer.concat([ltaThenLtv, Buffer.from('\n% smuggled payload\n%%EOF\n', 'ascii')]);
+        expect(verifyPdf(smuggledEof, { trustedCertificates: [pki.rootCertPem] }).valid).toBe(false);
+        const lastSx = ltaThenLtv.lastIndexOf(Buffer.from('startxref', 'ascii'));
+        const copiedTail = ltaThenLtv.subarray(lastSx);
+        const smuggledCopiedTail = Buffer.concat([
+            ltaThenLtv,
+            Buffer.from('\n1 0 obj\n<< /Evil true >>\nendobj\n', 'ascii'),
+            copiedTail,
+        ]);
+        expect(verifyPdf(smuggledCopiedTail, { trustedCertificates: [pki.rootCertPem] }).valid).toBe(false);
+
+        // 9. v0.4.2 hardening: IPv6 canonicalized loopback (::127.0.0.1 -> ::7f00:1) blocked; invalid policy hash rejected
+        await expect(assertSafeRevocationUrl('http://[::127.0.0.1]/ocsp')).rejects.toThrow(/Blocked/);
+        await expect(assertSafeRevocationUrl('http://[::169.254.169.254]/latest')).rejects.toThrow(/Blocked/);
+        await expect(
+            signPdf(classicPdf, {
+                signer,
+                level: 'B-B',
+                signaturePolicy: { oid: '1.2.3.4', hashAlgorithm: 'sha256', hashValue: Buffer.from([1, 2, 3]) },
+            }),
+        ).rejects.toSatisfy(
+            (err: unknown) => err instanceof PadesError && err.code === 'CONFIGURATION_ERROR',
+        );
     });
 });
 

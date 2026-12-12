@@ -96,13 +96,20 @@ function verifyAsn1Signature(
 ): boolean {
     if (!sigAlgNode.children[0]) return false;
     const sigAlgOid = decodeOid(sigAlgNode.children[0]!);
+    const sigBytes = decodeBitString(sigBitStringNode);
+
+    if (sigAlgOid === OID.ED25519 || sigAlgOid === OID.ED448) {
+        const expectedKeyType = sigAlgOid === OID.ED25519 ? 'ed25519' : 'ed448';
+        if (signerCert.x509.publicKey.asymmetricKeyType !== expectedKeyType) return false;
+        return cryptoVerify(null, tbsBytes, signerCert.x509.publicKey, sigBytes);
+    }
+
     const digestAlg = resolveSignatureDigestAlg(sigAlgOid, sigAlgNode.children[1]);
     if (!digestAlg) return false;
     if (!allowWeakAlgorithms && (digestAlg === 'sha1' || !isPublicKeyStrongEnough(signerCert))) {
         return false;
     }
 
-    const sigBytes = decodeBitString(sigBitStringNode);
     if (sigAlgOid === OID.RSASSA_PSS) {
         return cryptoVerify(
             digestAlg,

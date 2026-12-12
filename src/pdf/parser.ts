@@ -663,7 +663,7 @@ export function collectPageRefs(doc: ParsedPdfDocument): PdfRef[] {
         visited.add(ref.objNum);
         const body = getObjectBody(doc, ref.objNum);
         if (!body) return;
-        const typeVal = extractDictEntry(body, 'Type')?.trim();
+        const typeVal = decodePdfName(extractDictEntry(body, 'Type')?.trim() ?? '');
         if (typeVal === '/Page') {
             pages.push(ref);
             return;
@@ -954,7 +954,7 @@ export function extractExistingSignatures(doc: ParsedPdfDocument): ExtractedPdfS
         const localName = tRaw ? decodePdfString(tRaw) : '';
         const fullName = parentName && localName ? `${parentName}.${localName}` : localName || parentName;
 
-        const ft = extractDictEntry(body, 'FT')?.trim();
+        const ft = decodePdfName(extractDictEntry(body, 'FT')?.trim() ?? '');
         const vVal = extractDictEntry(body, 'V');
         if (vVal && (ft === '/Sig' || !ft)) {
             const vRef = parseRef(vVal);
@@ -966,30 +966,35 @@ export function extractExistingSignatures(doc: ParsedPdfDocument): ExtractedPdfS
                 }
                 const byteRangeStr = extractDictEntry(sigBody, 'ByteRange');
                 const contentsStr = extractDictEntry(sigBody, 'Contents');
-                if (byteRangeStr && contentsStr) {
+                if (byteRangeStr || contentsStr || ft === '/Sig') {
+                    if (!byteRangeStr || !contentsStr) {
+                        throw new Error(`Malformed signature object ${sigObjNum}: missing /ByteRange or /Contents`);
+                    }
                     const br = parseNumberArray(byteRangeStr);
-                    if (br.length === 4) {
-                        seenSigObjs.add(sigObjNum);
-                        const trimmedContents = contentsStr.trim();
-                        if (!/^<[0-9A-Fa-f\s]*>$/.test(trimmedContents)) {
-                            throw new Error(`Malformed non-hex /Contents in signature object ${sigObjNum}`);
+                    if (br.length !== 4) {
+                        throw new Error(`Malformed /ByteRange in signature object ${sigObjNum} (expected 4 integers)`);
+                    }
+                    seenSigObjs.add(sigObjNum);
+                    const trimmedContents = contentsStr.trim();
+                    if (!/^<[0-9A-Fa-f\s]*>$/.test(trimmedContents)) {
+                        throw new Error(`Malformed non-hex /Contents in signature object ${sigObjNum}`);
+                    }
+                    const hexRaw = trimmedContents.slice(1, -1).replace(/\s+/g, '');
+                    if (hexRaw.length === 0 || hexRaw.length % 2 !== 0) {
+                        throw new Error(`Invalid hex length in /Contents of signature object ${sigObjNum}`);
+                    }
+                    const rawContentsBuf = Buffer.from(hexRaw, 'hex');
+                    const trimmedDer = trimDerPadding(rawContentsBuf);
+                    // Verify all trailing padding bytes outside the ASN.1 DER envelope are strictly 0x00
+                    for (let p = trimmedDer.length; p < rawContentsBuf.length; p++) {
+                        if (rawContentsBuf[p] !== 0x00) {
+                            throw new Error(
+                                `Non-zero trailing bytes found in /Contents padding of signature object ${sigObjNum}`,
+                            );
                         }
-                        const hexRaw = trimmedContents.slice(1, -1).replace(/\s+/g, '');
-                        if (hexRaw.length === 0 || hexRaw.length % 2 !== 0) {
-                            throw new Error(`Invalid hex length in /Contents of signature object ${sigObjNum}`);
-                        }
-                        const rawContentsBuf = Buffer.from(hexRaw, 'hex');
-                        const trimmedDer = trimDerPadding(rawContentsBuf);
-                        // Verify all trailing padding bytes outside the ASN.1 DER envelope are strictly 0x00
-                        for (let p = trimmedDer.length; p < rawContentsBuf.length; p++) {
-                            if (rawContentsBuf[p] !== 0x00) {
-                                throw new Error(
-                                    `Non-zero trailing bytes found in /Contents padding of signature object ${sigObjNum}`,
-                                );
-                            }
-                        }
-                        const subFilter = (extractDictEntry(sigBody, 'SubFilter') ?? '').trim().replace(/^\//, '');
-                        const type = (extractDictEntry(sigBody, 'Type') ?? '/Sig').trim().replace(/^\//, '');
+                    }
+                    const subFilter = decodePdfName((extractDictEntry(sigBody, 'SubFilter') ?? '').trim()).replace(/^\//, '');
+                    const type = decodePdfName((extractDictEntry(sigBody, 'Type') ?? '/Sig').trim()).replace(/^\//, '');
 
                         // Locate exact byte span of /Contents <...> in the PDF buffer for ByteRange gap binding
                         let contentsSpan: [number, number] | undefined;
@@ -1036,7 +1041,6 @@ export function extractExistingSignatures(doc: ParsedPdfDocument): ExtractedPdfS
                             hasCertEntry: Boolean(extractDictEntry(sigBody, 'Cert')),
                             hasReferenceEntry: Boolean(extractDictEntry(sigBody, 'Reference')),
                         });
-                    }
                 }
             }
         }

@@ -138,11 +138,12 @@ export class HttpRevocationProvider implements RevocationProvider {
             }
 
             const allKnownCerts = [...certMap.values()];
-            // Find issuer in the chain
+            // Find cryptographically verified issuer in the chain (safe under CA key rollover)
             const issuer = allKnownCerts.find(
                 (candidate) =>
                     candidate.fingerprint256 !== cert.fingerprint256 &&
-                    candidate.subjectDer.equals(cert.issuerDer),
+                    cert.x509.checkIssued(candidate.x509) &&
+                    cert.x509.verify(candidate.x509.publicKey),
             );
 
             // 1. Try OCSP if issuer is known and AIA has OCSP URLs
@@ -244,7 +245,8 @@ export class HttpRevocationProvider implements RevocationProvider {
                 const hasIssuer = current.some(
                     (c) =>
                         c.fingerprint256 !== cert.fingerprint256 &&
-                        c.subjectDer.equals(cert.issuerDer),
+                        cert.x509.checkIssued(c.x509) &&
+                        cert.x509.verify(c.x509.publicKey),
                 );
                 if (hasIssuer) continue;
 
