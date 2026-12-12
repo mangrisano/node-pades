@@ -140,12 +140,28 @@ function resolveCommitmentTypeOid(commitment: CommitmentType): string {
  */
 function encodeSignaturePolicyAttribute(policy: SignaturePolicyOptions): Buffer {
     const policyHashAlg = policy.hashAlgorithm ?? 'sha256';
+    const expectedLen = hashByteLength(policyHashAlg);
+    if (!Buffer.isBuffer(policy.hashValue) || policy.hashValue.length !== expectedLen) {
+        throw new PadesError(
+            `signaturePolicy.hashValue length (${policy.hashValue?.length ?? 0}) does not match ${policyHashAlg} (${expectedLen} bytes)`,
+            { code: 'CONFIGURATION_ERROR' },
+        );
+    }
     const sigPolicyHash = encodeSequence([
         encodeAlgorithmIdentifier(hashNameToOid(policyHashAlg), null),
         encodeOctetString(policy.hashValue),
     ]);
     const fields: Buffer[] = [encodeOid(policy.oid), sigPolicyHash];
-    if (policy.qualifierUri) {
+    if (policy.qualifierUri !== undefined) {
+        // IA5String must contain only 7-bit ASCII characters (0x00..0x7F)
+        for (let i = 0; i < policy.qualifierUri.length; i++) {
+            if (policy.qualifierUri.charCodeAt(i) > 0x7f) {
+                throw new PadesError(
+                    'signaturePolicy.qualifierUri must be a 7-bit ASCII URI (IA5String)',
+                    { code: 'CONFIGURATION_ERROR' },
+                );
+            }
+        }
         const spUriQualifier = encodeSequence([
             encodeOid(OID.SIGNATURE_POLICY_SPURI),
             encodeTlv(TAG.IA5_STRING, Buffer.from(policy.qualifierUri, 'ascii')),
@@ -264,6 +280,20 @@ export interface AssemblePadesCmsOptions {
 export function preparePadesSignedAttrs(options: PreparePadesCmsOptions): PreparedPadesCms {
     const { documentDigest, hashAlgorithm, signerCert, pssSaltLength } = options;
     const signatureAlgorithm = options.signatureAlgorithm ?? inferSignatureAlgorithm(signerCert);
+    // Validate early that requested signatureAlgorithm matches the certificate public key type
+    const pubKeyType = signerCert.x509.publicKey.asymmetricKeyType;
+    const algMatchesKey =
+        ((signatureAlgorithm === 'rsa-pkcs1v15' || signatureAlgorithm === 'rsa-pss') &&
+            (pubKeyType === 'rsa' || pubKeyType === 'rsa-pss')) ||
+        (signatureAlgorithm === 'ecdsa' && pubKeyType === 'ec') ||
+        (signatureAlgorithm === 'ed25519' && pubKeyType === 'ed25519') ||
+        (signatureAlgorithm === 'ed448' && pubKeyType === 'ed448');
+    if (!algMatchesKey) {
+        throw new PadesError(
+            `Requested signatureAlgorithm "${signatureAlgorithm}" is incompatible with certificate key type "${String(pubKeyType)}"`,
+            { code: 'CONFIGURATION_ERROR' },
+        );
+    }
     if (signatureAlgorithm === 'ed25519' && hashAlgorithm !== 'sha512') {
         throw new PadesError(
             `Ed25519 requires hashAlgorithm="sha512" per RFC 8419 §3.1 (got "${hashAlgorithm}")`,

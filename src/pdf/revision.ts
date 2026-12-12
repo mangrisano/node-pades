@@ -42,6 +42,8 @@ export interface RevisionValidationOptions {
     docMdpPermission?: 1 | 2 | 3;
     /** Accumulated FieldMDP locking policies from earlier signatures */
     fieldMdpLocks?: Array<{ action: 'All' | 'Include' | 'Exclude'; fields?: string[] }>;
+    /** Exact object number of the signature dictionary introduced in `nextDoc` (binds widget /V against overlays) */
+    expectedSigObjNum?: number;
 }
 
 function resolveFullyQualifiedFieldName(doc: ParsedPdfDocument, objNum: number, fieldBody: string): string {
@@ -80,6 +82,24 @@ function resolveInheritedFieldFlags(doc: ParsedPdfDocument, objNum: number, fiel
     return 0;
 }
 
+function resolveInheritedFieldType(doc: ParsedPdfDocument, objNum: number, fieldBody: string): string {
+    const visited = new Set<number>([objNum]);
+    let currentBody: string | undefined = fieldBody;
+    while (currentBody) {
+        const ftRaw = extractDictEntry(currentBody, 'FT');
+        if (ftRaw) return decodePdfName(ftRaw.trim());
+        const parentRef = parseRef(extractDictEntry(currentBody, 'Parent') ?? '');
+        if (!parentRef || visited.has(parentRef.objNum)) break;
+        visited.add(parentRef.objNum);
+        currentBody = getObjectBody(doc, parentRef.objNum);
+    }
+    return '';
+}
+
+function fieldNameMatchesLockEntry(fieldName: string, lockTarget: string): boolean {
+    return fieldName === lockTarget || fieldName.startsWith(`${lockTarget}.`);
+}
+
 function isFieldLockedByFieldMdp(
     fieldName: string,
     locks: Array<{ action: 'All' | 'Include' | 'Exclude'; fields?: string[] }> | undefined,
@@ -87,14 +107,18 @@ function isFieldLockedByFieldMdp(
     if (!locks || locks.length === 0) return false;
     for (const lock of locks) {
         if (lock.action === 'All') return true;
-        const listed = (lock.fields ?? []).includes(fieldName);
+        const listed = (lock.fields ?? []).some((target) => fieldNameMatchesLockEntry(fieldName, target));
         if (lock.action === 'Include' && listed) return true;
         if (lock.action === 'Exclude' && !listed) return true;
     }
     return false;
 }
 
-function isAllowedP3Annotation(doc: ParsedPdfDocument, annotObjNum: number): boolean {
+function isAllowedP3Annotation(
+    doc: ParsedPdfDocument,
+    annotObjNum: number,
+    expectedSigObjNum?: number,
+): boolean {
     const body = getObjectBody(doc, annotObjNum);
     if (!body || hasDuplicateDictKeys(body)) return false;
     const objType = decodePdfName(extractDictEntry(body, 'Type')?.trim() ?? '');
@@ -102,7 +126,7 @@ function isAllowedP3Annotation(doc: ParsedPdfDocument, annotObjNum: number): boo
     if (objType && objType !== '/Annot') return false;
     // P=3 does NOT allow adding new non-signature form /Widget fields or active /A / /AA JavaScript actions
     if (subtype === '/Widget') {
-        return isAllowedSignatureWidget(doc, annotObjNum, false);
+        return isAllowedSignatureWidget(doc, annotObjNum, false, expectedSigObjNum);
     }
     if (extractDictEntry(body, 'A') || extractDictEntry(body, 'AA')) {
         return false;
@@ -204,6 +228,7 @@ function isAllowedSignatureWidget(
     doc: ParsedPdfDocument,
     widgetObjNum: number,
     requireInvisibleDocTimestamp: boolean,
+    expectedSigObjNum?: number,
 ): boolean {
     const body = getObjectBody(doc, widgetObjNum);
     if (!body || hasDuplicateDictKeys(body)) return false;
@@ -214,12 +239,21 @@ function isAllowedSignatureWidget(
         return false;
     }
 
-    // Every newly added signature widget MUST carry a real /V signature dictionary with /ByteRange & /Contents
-    const vVal = resolveValue(doc, extractDictEntry(body, 'V'));
+    // Bind /V strictly to the verified signature object introduced by this revision (blocks unverified widget overlays)
+    const vRaw = extractDictEntry(body, 'V');
+    if (!vRaw) return false;
+    const vRef = parseRef(vRaw);
+    const vObjNum = vRef ? vRef.objNum : widgetObjNum;
+    if (expectedSigObjNum !== undefined && vObjNum !== expectedSigObjNum) {
+        return false;
+    }
+
+    const vVal = resolveValue(doc, vRaw);
     if (!vVal || hasDuplicateDictKeys(vVal)) return false;
     const vType = decodePdfName(extractDictEntry(vVal, 'Type')?.trim() ?? '');
     const vSubFilter = decodePdfName(extractDictEntry(vVal, 'SubFilter')?.trim() ?? '');
-    if (!extractDictEntry(vVal, 'ByteRange') || !extractDictEntry(vVal, 'Contents')) {
+    const brRaw = extractDictEntry(vVal, 'ByteRange');
+    if (!brRaw || parseNumberArray(brRaw).length !== 4 || !extractDictEntry(vVal, 'Contents')) {
         return false;
     }
     if (vType !== '/Sig' && vType !== '/DocTimeStamp' && vSubFilter !== '/ETSI.RFC3161') {
@@ -247,6 +281,7 @@ function validateAcroFormAppendOnly(
     oldAcroBody: string,
     newAcroBody: string,
     requireInvisibleDocTimestamp: boolean,
+    expectedSigObjNum?: number,
 ): boolean {
     if (!dictOnlyChangedKeys(oldAcroBody, newAcroBody, new Set(['Fields', 'SigFlags']))) {
         return false;
@@ -263,7 +298,7 @@ function validateAcroFormAppendOnly(
     );
     if (!appendOnly) return false;
     for (const ref of added) {
-        if (!isAllowedSignatureWidget(nextDoc, ref.objNum, requireInvisibleDocTimestamp)) {
+        if (!isAllowedSignatureWidget(nextDoc, ref.objNum, requireInvisibleDocTimestamp, expectedSigObjNum)) {
             return false;
         }
     }
@@ -332,6 +367,7 @@ export function validateIncrementalRevision(
     options?: RevisionValidationOptions,
 ): RevisionCheckResult {
     const docMdp = options?.docMdpPermission;
+    const expectedSigObjNum = options?.expectedSigObjNum;
     const allowFormFill = mode === 'signature' && (docMdp === 2 || docMdp === 3);
     const allowAnnotations = mode === 'signature' && docMdp === 3;
     // Catalog /Root reference must remain immutable across all revisions
@@ -392,7 +428,17 @@ export function validateIncrementalRevision(
     const oldAcroBody = resolveValue(signedDoc, oldAcroRaw);
     const newAcroBody = resolveValue(nextDoc, newAcroRaw);
     if (isSigLikeMode && oldAcroBody) {
-        if (!newAcroBody || !validateAcroFormAppendOnly(signedDoc, nextDoc, oldAcroBody, newAcroBody, requireInvisibleDocTs)) {
+        if (
+            !newAcroBody ||
+            !validateAcroFormAppendOnly(
+                signedDoc,
+                nextDoc,
+                oldAcroBody,
+                newAcroBody,
+                requireInvisibleDocTs,
+                expectedSigObjNum,
+            )
+        ) {
             return { valid: false, reason: 'AcroForm was replaced or modified disallowed entries after signing' };
         }
     } else if (isSigLikeMode && !oldAcroBody && newAcroBody) {
@@ -402,7 +448,7 @@ export function validateIncrementalRevision(
         }
         const fieldsResolved = resolveValue(nextDoc, extractDictEntry(newAcroBody, 'Fields'));
         for (const ref of fieldsResolved ? parseRefArray(fieldsResolved) : []) {
-            if (!isAllowedSignatureWidget(nextDoc, ref.objNum, requireInvisibleDocTs)) {
+            if (!isAllowedSignatureWidget(nextDoc, ref.objNum, requireInvisibleDocTs, expectedSigObjNum)) {
                 return { valid: false, reason: `New AcroForm added non-signature field ${ref.objNum}` };
             }
         }
@@ -499,8 +545,8 @@ export function validateIncrementalRevision(
                 }
 
                 const oldBody = getObjectBody(signedDoc, objNum);
-                // Rewritten /Page object: ONLY /Annots append of valid /FT /Sig widgets is allowed
-                if (oldBody && extractDictEntry(oldBody, 'Type')?.trim() === '/Page') {
+                // Rewritten /Page object: ONLY /Annots append of valid /FT /Sig widgets (or P=3 annotations) is allowed
+                if (oldBody && decodePdfName(extractDictEntry(oldBody, 'Type')?.trim() ?? '') === '/Page') {
                     if (!dictOnlyChangedKeys(oldBody, newBody, new Set(['Annots']))) {
                         return {
                             valid: false,
@@ -521,13 +567,20 @@ export function validateIncrementalRevision(
                     }
                     for (const addedAnnot of added) {
                         if (allowAnnotations) {
-                            if (!isAllowedP3Annotation(nextDoc, addedAnnot.objNum)) {
+                            if (!isAllowedP3Annotation(nextDoc, addedAnnot.objNum, expectedSigObjNum)) {
                                 return {
                                     valid: false,
                                     reason: `Page object ${objNum} appended disallowed annotation/widget ${addedAnnot.objNum} under DocMDP P=3`,
                                 };
                             }
-                        } else if (!isAllowedSignatureWidget(nextDoc, addedAnnot.objNum, requireInvisibleDocTs)) {
+                        } else if (
+                            !isAllowedSignatureWidget(
+                                nextDoc,
+                                addedAnnot.objNum,
+                                requireInvisibleDocTs,
+                                expectedSigObjNum,
+                            )
+                        ) {
                             return {
                                 valid: false,
                                 reason: `Page object ${objNum} appended disallowed non-signature annotation ${addedAnnot.objNum}`,
@@ -537,11 +590,11 @@ export function validateIncrementalRevision(
                     continue;
                 }
 
-                // Under DocMDP P=2 or P=3, filling pre-existing unlocked non-ReadOnly form fields (/Tx, /Btn, /Ch) is permitted
+                // Under DocMDP P=2 or P=3, filling pre-existing unlocked non-ReadOnly form fields (including inherited /FT) is permitted
                 if (
                     allowFormFill &&
                     oldBody &&
-                    FILLABLE_FORM_FIELD_TYPES.has(decodePdfName(extractDictEntry(oldBody, 'FT')?.trim() ?? '')) &&
+                    FILLABLE_FORM_FIELD_TYPES.has(resolveInheritedFieldType(signedDoc, objNum, oldBody)) &&
                     dictOnlyChangedKeys(oldBody, newBody, ALLOWED_FORM_FIELD_FILL_KEYS)
                 ) {
                     const oldFf = resolveInheritedFieldFlags(signedDoc, objNum, oldBody);
@@ -563,19 +616,38 @@ export function validateIncrementalRevision(
                 }
 
                 // Filling a pre-existing EMPTY signature field (/FT /Sig with no prior /V):
-                // MUST populate /V with a real signature dict and NEVER move/resize /Rect, /P, /F
+                // MUST populate /V with the expected signature object, respect ReadOnly & /FieldMDP, and NEVER move/resize /Rect
                 if (
                     mode === 'signature' &&
                     oldBody &&
-                    decodePdfName(extractDictEntry(oldBody, 'FT')?.trim() ?? '') === '/Sig' &&
+                    resolveInheritedFieldType(signedDoc, objNum, oldBody) === '/Sig' &&
                     !extractDictEntry(oldBody, 'V')
                 ) {
-                    const filledV = resolveValue(nextDoc, extractDictEntry(newBody, 'V'));
+                    const oldFf = resolveInheritedFieldFlags(signedDoc, objNum, oldBody);
+                    const fieldName = resolveFullyQualifiedFieldName(signedDoc, objNum, oldBody);
+                    if ((oldFf & 1) !== 0) {
+                        return {
+                            valid: false,
+                            reason: `ReadOnly empty signature field "${fieldName || objNum}" was modified after signing`,
+                        };
+                    }
+                    if (isFieldLockedByFieldMdp(fieldName, options?.fieldMdpLocks)) {
+                        return {
+                            valid: false,
+                            reason: `Empty signature field "${fieldName || objNum}" is locked by /FieldMDP`,
+                        };
+                    }
+                    const newVRaw = extractDictEntry(newBody, 'V');
+                    const newVRef = newVRaw ? parseRef(newVRaw) : undefined;
+                    const newVObjNum = newVRef ? newVRef.objNum : objNum;
+                    const filledV = resolveValue(nextDoc, newVRaw);
+                    const brRaw = filledV ? extractDictEntry(filledV, 'ByteRange') : undefined;
                     const hasRealSig =
                         Boolean(filledV) &&
                         !hasDuplicateDictKeys(filledV!) &&
-                        Boolean(extractDictEntry(filledV!, 'ByteRange')) &&
-                        Boolean(extractDictEntry(filledV!, 'Contents'));
+                        Boolean(brRaw && parseNumberArray(brRaw).length === 4) &&
+                        Boolean(extractDictEntry(filledV!, 'Contents')) &&
+                        (expectedSigObjNum === undefined || newVObjNum === expectedSigObjNum);
                     if (hasRealSig && dictOnlyChangedKeys(oldBody, newBody, ALLOWED_EMPTY_SIG_FILL_KEYS)) {
                         continue;
                     }
@@ -670,13 +742,13 @@ export function validateIncrementalRevision(
             ]);
             if (objType === '/Annot' || nonSigAnnotSubtypes.has(objSubtype)) {
                 if (allowAnnotations) {
-                    if (!isAllowedP3Annotation(nextDoc, objNum)) {
+                    if (!isAllowedP3Annotation(nextDoc, objNum, expectedSigObjNum)) {
                         return {
                             valid: false,
                             reason: `Disallowed annotation/action object ${objNum} (${objSubtype || objType}) added under DocMDP P=3`,
                         };
                     }
-                } else if (!isAllowedSignatureWidget(nextDoc, objNum, requireInvisibleDocTs)) {
+                } else if (!isAllowedSignatureWidget(nextDoc, objNum, requireInvisibleDocTs, expectedSigObjNum)) {
                     return {
                         valid: false,
                         reason: `Disallowed annotation object ${objNum} (${objSubtype || objType}) added after signing`,

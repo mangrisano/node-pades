@@ -99,6 +99,7 @@ const { preparedPdf, state, toBeSigned } = prepareSignature(pdfBuffer, {
 // Store `preparedPdf` in S3/object storage and `JSON.stringify(state)` in Redis/DB.
 // Send `toBeSigned.digest` (and `toBeSigned.signatureAlgorithmOid` / `signatureAlgorithmParamsDer`)
 // to CSC `credentials/authorize` + `signatures/signHash`.
+// Note: for PureEdDSA (Ed25519), send `toBeSigned.signedAttrsDer` (Ed25519 signs the message directly, not a pre-hash).
 
 // Phase 2 (e.g. POST /sign/finalize on any pod)
 try {

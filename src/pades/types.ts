@@ -466,6 +466,11 @@ export interface VerifyPdfOptions {
      * Defaults to false (rejects SHA-1 and weak keys).
      */
     allowWeakAlgorithms?: boolean;
+    /**
+     * When true (strict ETSI EN 319 102-1 mode), missing OCSP/CRL revocation evidence for any
+     * non-root certificate in the chain yields `INDETERMINATE` / `TRY_LATER` instead of `TOTAL_PASSED`.
+     */
+    requireRevocationData?: boolean;
 }
 
 export interface TimestampVerificationDetail {

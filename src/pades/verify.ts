@@ -8,6 +8,7 @@ import {
     verifyEssCertId,
     verifyTimestampToken,
 } from '../cms/parser.js';
+import { findDictStart, readBalancedDict } from '../pdf/dict.js';
 import { extractSignedBytes } from '../pdf/incremental.js';
 import {
     extractDictEntry,
@@ -159,8 +160,8 @@ export function verifyPdf(pdf: Buffer, options: VerifyPdfOptions = {}): Verifica
         );
         details[idx] = detail;
 
-        const tsaTrustSatisfied = ctx.trustAnchors.length > 0 ? detail.chainTrusted === true : Boolean(ctx.options.allowUntrusted);
-        if (detail.valid && tsaTrustSatisfied && detail.timestamp?.genTime) {
+        // Untrusted DocTimeStamps MUST NEVER grant POE (even when allowUntrusted is set)
+        if (detail.valid && detail.chainTrusted === true && detail.timestamp?.genTime) {
             trustedDocTsPoes.push({ brEnd: sigBrEnd, genTime: detail.timestamp.genTime });
         }
     }
@@ -182,7 +183,19 @@ export function verifyPdf(pdf: Buffer, options: VerifyPdfOptions = {}): Verifica
     }
 
     const hasDss = Boolean(ctx.dss.dssRef);
-    const overallLevel = classifyPadesLevels(details, hasDss);
+    // Determine which DocTimeStamp indices actually cover a revision containing /DSS revocation data
+    // (handles both `Sig -> LTV -> DocTS -> LTV` = B-LTA and `Sig -> DocTS -> LTV` = B-LT, plus compressed /ObjStm /DSS)
+    const docTsCoversDss = new Set<number>();
+    for (let idx = 0; idx < extracted.length; idx++) {
+        if (!details[idx]?.isDocTimestamp || !details[idx]?.valid) continue;
+        const revDoc = revisionDocs[idx];
+        if (!revDoc) continue;
+        const revDss = extractDssInfo(revDoc);
+        if (revDss.dssRef && (revDss.ocspsRefs.length > 0 || revDss.crlsRefs.length > 0)) {
+            docTsCoversDss.add(idx);
+        }
+    }
+    const overallLevel = classifyPadesLevels(details, hasDss, docTsCoversDss);
 
     const overallStatus: EtsiValidationStatus =
         details.length === 0
@@ -288,6 +301,13 @@ function validateByteRangeAndCoverage(
                         errors.push(
                             `Unsigned incremental update or trailing modification detected after the last signature: ${check.reason ?? 'disallowed change'}`,
                         );
+                    } else {
+                        // Anchor strictly to the end of the final xref section at ctx.doc.lastStartXref
+                        // so neither extra bytes nor a duplicated `startxref N %%EOF` tail can be smuggled
+                        if (!hasCleanFinalXrefTail(ctx.doc, brEnd)) {
+                            postSignatureModificationDetected = true;
+                            errors.push('Unreferenced trailing data detected after final xref section');
+                        }
                     }
                 }
             }
@@ -306,6 +326,7 @@ function validateByteRangeAndCoverage(
                     const check = validateIncrementalRevision(signedRevDoc, nextRevDoc, brEnd, revMode, {
                         docMdpPermission: activeDocMdp,
                         fieldMdpLocks,
+                        expectedSigObjNum: nextSig.sigObjNum,
                     });
                     if (!check.valid) {
                         postSignatureModificationDetected = true;
@@ -329,6 +350,32 @@ function validateByteRangeAndCoverage(
         coversWholeDocument: endsAtEofBoundary && !postSignatureModificationDetected,
         signedBytes: byteRangeGapValid ? extractSignedBytes(ctx.pdf, sig.byteRange) : Buffer.alloc(0),
     };
+}
+
+function hasCleanFinalXrefTail(doc: ParsedPdfDocument, brEnd: number): boolean {
+    const xrefStart = doc.lastStartXref;
+    if (xrefStart < brEnd || xrefStart >= doc.pdf.length) return false;
+
+    let xrefSectionEnd = -1;
+    if (!doc.usesXrefStream) {
+        const trailerIdx = doc.pdf.indexOf(Buffer.from('trailer', 'ascii'), xrefStart);
+        if (trailerIdx === -1) return false;
+        const afterTrailerPos = trailerIdx + 7;
+        const afterTrailerStr = doc.pdf.subarray(afterTrailerPos).toString('latin1');
+        const dictStart = findDictStart(afterTrailerStr);
+        if (dictStart === -1) return false;
+        const dictStr = readBalancedDict(afterTrailerStr, dictStart);
+        xrefSectionEnd = afterTrailerPos + dictStart + dictStr.length;
+    } else {
+        const endStreamIdx = doc.pdf.indexOf(Buffer.from('endstream', 'ascii'), xrefStart);
+        const searchFrom = endStreamIdx !== -1 ? endStreamIdx + 9 : xrefStart;
+        const endObjIdx = doc.pdf.indexOf(Buffer.from('endobj', 'ascii'), searchFrom);
+        if (endObjIdx === -1) return false;
+        xrefSectionEnd = endObjIdx + 6;
+    }
+
+    const tail = doc.pdf.subarray(xrefSectionEnd).toString('latin1');
+    return /^\s*startxref\s+\d+\s+%%EOF\s*$/.test(tail);
 }
 
 function checkCertificateTimeWindow(
@@ -391,6 +438,7 @@ function verifyDocTimestampSignature(
 
     let signerCertInfo: SignatureVerificationDetail['signerCertificate'];
     let chainTrusted: boolean | undefined;
+    let tsaAllChainRevocationCovered = false;
     if (tsRes.tsaCert) {
         // Verify both that tstInfo.genTime falls within the TSA cert validity window AND that the TSA cert
         // is valid at validationDate / subsequent DocTimeStamp POE / now (ETSI EN 319 102-1 §5.5.4)
@@ -437,7 +485,7 @@ function verifyDocTimestampSignature(
         }
 
         if (ctx.dssStreams.ocsps.length > 0 || ctx.dssStreams.crls.length > 0) {
-            verifyRevocationAcrossChain(
+            const tsaRev = verifyRevocationAcrossChain(
                 tsRes.tsaCert,
                 combinedTsaPool,
                 refDate,
@@ -446,7 +494,16 @@ function verifyDocTimestampSignature(
                 errors,
                 warnings,
                 verifiedTsaChain,
+                'TSA certificate',
             );
+            tsaAllChainRevocationCovered = tsaRev.allChainCovered;
+        }
+        if (ctx.options.requireRevocationData && !tsaAllChainRevocationCovered) {
+            warnings.push('Incomplete OCSP/CRL revocation data for TSA certificate chain');
+        }
+        // Only expose eIDAS qualification when trust chain was actually verified
+        if (signerCertInfo && chainTrusted !== true) {
+            signerCertInfo.eidasQualification = undefined;
         }
     }
 
@@ -459,6 +516,8 @@ function verifyDocTimestampSignature(
         coversWholeDocument: coverage.coversWholeDocument,
         chainTrusted,
         signerCertInfo,
+        allChainRevocationCovered: tsaAllChainRevocationCovered,
+        requireRevocationData: Boolean(ctx.options.requireRevocationData),
         errors,
     });
 
@@ -497,6 +556,7 @@ function verifyCmsPadesSignature(
     let signerCertInfo: SignatureVerificationDetail['signerCertificate'];
     let chainTrusted: boolean | undefined;
     let revocationCheck: RevocationCheckResult | undefined;
+    let allChainRevocationCovered = false;
     let timestampDetail: TimestampVerificationDetail | undefined;
     let signaturePolicyOid: string | undefined;
     let commitmentTypeOid: string | undefined;
@@ -652,7 +712,7 @@ function verifyCmsPadesSignature(
             }
 
             if (ctx.dssStreams.ocsps.length > 0 || ctx.dssStreams.crls.length > 0) {
-                revocationCheck = verifyRevocationAcrossChain(
+                const chainRev = verifyRevocationAcrossChain(
                     cms.signerCertificate,
                     combinedPool,
                     refDate,
@@ -661,7 +721,17 @@ function verifyCmsPadesSignature(
                     errors,
                     warnings,
                     verifiedChain,
+                    'Signer certificate',
                 );
+                revocationCheck = chainRev.leafRevocation;
+                allChainRevocationCovered = chainRev.allChainCovered;
+            }
+            if (ctx.options.requireRevocationData && !allChainRevocationCovered) {
+                warnings.push('Incomplete OCSP/CRL revocation data for signer certificate chain');
+            }
+            // Only expose eIDAS qualification classification when trust chain was actually verified (Opus B2)
+            if (signerCertInfo && chainTrusted !== true) {
+                signerCertInfo.eidasQualification = undefined;
             }
         } else {
             errors.push('Signer certificate not found in CMS SignedData');
@@ -683,7 +753,8 @@ function verifyCmsPadesSignature(
         coversWholeDocument: coverage.coversWholeDocument,
         chainTrusted,
         signerCertInfo,
-        revocationStatus: revocationCheck?.status,
+        allChainRevocationCovered,
+        requireRevocationData: Boolean(ctx.options.requireRevocationData),
         errors,
     });
 
@@ -771,10 +842,11 @@ function verifyEmbeddedSignatureTimestamp(
             tsError = 'Signature timestamp TSA certificate was not valid at timestamp time';
         }
 
+        const tsaCms = parseCmsSignedData(tokenDer);
+        const combinedTsaPool = [...tsaCms.certificates, ...ctx.dssParsedCerts, ...ctx.trustAnchors];
+        let tsaChain: ParsedCertificate[] | undefined;
         if (tsValid && ctx.trustAnchors.length > 0) {
-            const tsaCms = parseCmsSignedData(tokenDer);
-            const combinedTsaPool = [...tsaCms.certificates, ...ctx.dssParsedCerts, ...ctx.trustAnchors];
-            const tsaChain = verifyCertChain(
+            tsaChain = verifyCertChain(
                 tsRes.tsaCert,
                 combinedTsaPool,
                 ctx.trustAnchors,
@@ -787,23 +859,25 @@ function verifyEmbeddedSignatureTimestamp(
                 tsError = 'Signature timestamp TSA certificate chain is not trusted';
             } else {
                 trusted = true;
-                if (ctx.dssStreams.ocsps.length > 0 || ctx.dssStreams.crls.length > 0) {
-                    const beforeErrCount = errors.length;
-                    verifyRevocationAcrossChain(
-                        tsRes.tsaCert,
-                        combinedTsaPool,
-                        tsRefDate,
-                        ctx.dssStreams,
-                        Boolean(ctx.options.allowWeakAlgorithms),
-                        errors,
-                        warnings,
-                        tsaChain,
-                    );
-                    if (errors.length > beforeErrCount) {
-                        tsValid = false;
-                        tsError = 'Signature timestamp TSA certificate is revoked';
-                    }
-                }
+            }
+        }
+        // Check /DSS revocation for embedded TSA cert even when allowUntrusted is set (Gemini #4)
+        if (tsValid && (ctx.dssStreams.ocsps.length > 0 || ctx.dssStreams.crls.length > 0)) {
+            const beforeErrCount = errors.length;
+            verifyRevocationAcrossChain(
+                tsRes.tsaCert,
+                combinedTsaPool,
+                tsRefDate,
+                ctx.dssStreams,
+                Boolean(ctx.options.allowWeakAlgorithms),
+                errors,
+                warnings,
+                tsaChain,
+                'TSA certificate',
+            );
+            if (errors.length > beforeErrCount) {
+                tsValid = false;
+                tsError = 'Signature timestamp TSA certificate is revoked';
             }
         }
     }
@@ -831,11 +905,13 @@ function verifyRevocationAcrossChain(
     errors: string[],
     warnings: string[],
     verifiedChain?: ParsedCertificate[],
-): RevocationCheckResult | undefined {
+    leafLabel = 'Signer certificate',
+): { leafRevocation?: RevocationCheckResult; allChainCovered: boolean } {
     const chainCerts = verifiedChain
         ? verifiedChain.filter((c) => !c.subjectDer.equals(c.issuerDer))
         : collectNonRootChain(leaf, combinedPool);
     let leafRevocation: RevocationCheckResult | undefined;
+    let allChainCovered = chainCerts.length > 0;
 
     for (let cIdx = 0; cIdx < chainCerts.length; cIdx++) {
         const targetCert = chainCerts[cIdx]!;
@@ -849,13 +925,16 @@ function verifyRevocationAcrossChain(
         if (cIdx === 0) {
             leafRevocation = rev;
         }
+        if (!rev && !targetCert.hasOcspNoCheck) {
+            allChainCovered = false;
+        }
         if (rev?.nextUpdate && refDate.getTime() > rev.nextUpdate.getTime()) {
             warnings.push(
                 `Revocation evidence (${rev.source.toUpperCase()}) for "${targetCert.subject}" expired at ${rev.nextUpdate.toISOString()}`,
             );
         }
         if (rev?.status === 'revoked') {
-            const label = cIdx === 0 ? 'Signer certificate' : `Chain certificate (${targetCert.subject})`;
+            const label = cIdx === 0 ? leafLabel : `Chain certificate (${targetCert.subject})`;
             const isCompromiseReason =
                 rev.revocationReason === 'keyCompromise' ||
                 rev.revocationReason === 'cACompromise' ||
@@ -877,21 +956,23 @@ function verifyRevocationAcrossChain(
             }
         }
     }
-    return leafRevocation;
+    return { leafRevocation, allChainCovered };
 }
 
 function classifyPadesLevels(
     details: SignatureVerificationDetail[],
     hasDss: boolean,
+    docTsCoversDss: Set<number>,
 ): PadesLevel | undefined {
-    const hasValidDocTimestampAfter = (sigIndex: number): boolean => {
+    const hasValidDocTimestampAfter = (sigIndex: number, requireDssCoverage: boolean): boolean => {
         const sigEnd = details[sigIndex]!.byteRange[2] + details[sigIndex]!.byteRange[3];
         return details.some(
             (d, idx) =>
                 idx > sigIndex &&
                 d.isDocTimestamp &&
                 d.valid &&
-                d.byteRange[2] + d.byteRange[3] > sigEnd,
+                d.byteRange[2] + d.byteRange[3] > sigEnd &&
+                (!requireDssCoverage || docTsCoversDss.has(idx)),
         );
     };
 
@@ -900,11 +981,12 @@ function classifyPadesLevels(
         const d = details[i]!;
         if (d.isDocTimestamp) continue;
 
-        const hasValidTimestamp = Boolean(d.timestamp?.valid) || hasValidDocTimestampAfter(i);
-        // M3: PAdES B-LT requires cryptographically verified revocation status for this signature's chain
+        const hasValidTimestamp = Boolean(d.timestamp?.valid) || hasValidDocTimestampAfter(i, false);
+        // PAdES B-LT requires cryptographically verified revocation status for this signature's chain
         const hasLtv =
             hasDss && (d.revocationStatus === 'good' || d.revocationStatus === 'revoked');
-        const hasLta = hasLtv && hasValidDocTimestampAfter(i);
+        // PAdES B-LTA requires a valid DocTimeStamp covering BOTH the signature AND a /DSS with revocation data
+        const hasLta = hasLtv && hasValidDocTimestampAfter(i, true);
 
         let level: PadesLevel = 'B-B';
         if (hasValidTimestamp) level = 'B-T';
@@ -966,10 +1048,18 @@ function deriveEtsiStatus(input: {
     coversWholeDocument: boolean;
     chainTrusted?: boolean;
     signerCertInfo?: SignatureVerificationDetail['signerCertificate'];
-    revocationStatus?: 'good' | 'revoked' | 'unknown';
+    allChainRevocationCovered?: boolean;
+    requireRevocationData?: boolean;
     errors: string[];
 }): { status: EtsiValidationStatus; subIndication?: EtsiSubIndication } {
     if (input.valid) {
+        // Untrusted (allowUntrusted: true) MUST never claim TOTAL_PASSED per ETSI EN 319 102-1
+        if (input.chainTrusted !== true) {
+            return { status: 'INDETERMINATE', subIndication: 'NO_CERTIFICATE_CHAIN_FOUND' };
+        }
+        if (input.requireRevocationData && !input.allChainRevocationCovered) {
+            return { status: 'INDETERMINATE', subIndication: 'TRY_LATER' };
+        }
         return { status: 'TOTAL_PASSED' };
     }
     // 1. Format / structural / post-signature modification failures (checked BEFORE integrity/crypto fallback)

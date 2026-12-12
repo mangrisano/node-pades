@@ -263,7 +263,16 @@ export async function finalizeSignature(
             needsTsa && tsaClient
                 ? async (signatureValue: Buffer) => {
                       const sigDigest = createHash(state.hashAlgorithm).update(signatureValue).digest();
-                      const tokenDer = await tsaClient.getTimestampToken(sigDigest, state.hashAlgorithm);
+                      let tokenDer: Buffer;
+                      try {
+                          tokenDer = await tsaClient.getTimestampToken(sigDigest, state.hashAlgorithm);
+                      } catch (err) {
+                          if (err instanceof PadesError) throw err;
+                          throw new PadesError(
+                              `TSA request failed: ${err instanceof Error ? err.message : String(err)}`,
+                              { code: 'TSA_HTTP_ERROR', retryable: true, cause: err },
+                          );
+                      }
                       const check = verifyTimestampToken(tokenDer, sigDigest, {
                           isPreHashed: true,
                           expectedHashAlgorithm: state.hashAlgorithm,
@@ -419,9 +428,21 @@ export async function addLtv(pdf: Buffer, options: AddLtvOptions = {}): Promise<
         if (!map.has(key)) map.set(key, buf);
     };
 
+    // Determine indices to enforce strictLtv / rejectRevoked on:
+    // both the latest non-DocTimeStamp signature AND the latest overall signature (covers extendLta on Sig + DocTS)
+    let latestSigIdx = signatures.length - 1;
+    let latestNonDocTsIdx = -1;
+    for (let i = signatures.length - 1; i >= 0; i--) {
+        const s = signatures[i]!;
+        if (s.type !== 'DocTimeStamp' && s.subFilter !== 'ETSI.RFC3161') {
+            latestNonDocTsIdx = i;
+            break;
+        }
+    }
+
     for (let sigIdx = 0; sigIdx < signatures.length; sigIdx++) {
         const sig = signatures[sigIdx]!;
-        const isLatestSig = sigIdx === signatures.length - 1;
+        const shouldEnforceStrict = sigIdx === latestSigIdx || sigIdx === latestNonDocTsIdx;
         const sigCertsDer: Buffer[] = [];
         try {
             const cms = parseCmsSignedData(sig.contentsDer);
@@ -462,9 +483,8 @@ export async function addLtv(pdf: Buffer, options: AddLtvOptions = {}): Promise<
         for (const o of sigOcsps) addUnique(allOcspsMap, o);
         for (const r of sigCrls) addUnique(allCrlsMap, r);
 
-        // Enforce per-certificate LTV completeness & rejectRevoked ONLY on the latest signature
-        // (earlier signatures may be years old and already covered by existing /DSS streams)
-        if (isLatestSig && (options.strictLtv || options.rejectRevoked)) {
+        // Enforce per-certificate LTV completeness & rejectRevoked on the latest signature AND latest DocTimeStamp
+        if (shouldEnforceStrict && (options.strictLtv || options.rejectRevoked)) {
             const availableOcsps = deduplicateBuffers([...sigOcsps, ...existingDssStreams.ocsps]);
             const availableCrls = deduplicateBuffers([...sigCrls, ...existingDssStreams.crls]);
             const parsedSigCerts = sigCerts
