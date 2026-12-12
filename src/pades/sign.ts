@@ -12,6 +12,8 @@ import {
 } from '../pdf/incremental.js';
 import {
     collectAllFieldNames,
+    extractDssInfo,
+    extractDssStreams,
     extractExistingSignatures,
     findEmptySignatureField,
     parsePdfDocument,
@@ -373,6 +375,10 @@ export async function signPdf(pdf: Buffer, options: SignPdfOptions): Promise<Buf
 export async function addLtv(pdf: Buffer, options: AddLtvOptions = {}): Promise<Buffer> {
     const doc = parsePdfDocument(pdf);
     const signatures = extractExistingSignatures(doc);
+    const existingDss = extractDssInfo(doc);
+    const existingDssStreams = existingDss.dssRef
+        ? extractDssStreams(doc, existingDss)
+        : { certs: [], ocsps: [], crls: [] };
     const provider = options.revocationProvider ?? new HttpRevocationProvider();
 
     const allCertsMap = new Map<string, Buffer>();
@@ -385,7 +391,9 @@ export async function addLtv(pdf: Buffer, options: AddLtvOptions = {}): Promise<
         if (!map.has(key)) map.set(key, buf);
     };
 
-    for (const sig of signatures) {
+    for (let sigIdx = 0; sigIdx < signatures.length; sigIdx++) {
+        const sig = signatures[sigIdx]!;
+        const isLatestSig = sigIdx === signatures.length - 1;
         const sigCertsDer: Buffer[] = [];
         try {
             const cms = parseCmsSignedData(sig.contentsDer);
@@ -407,9 +415,9 @@ export async function addLtv(pdf: Buffer, options: AddLtvOptions = {}): Promise<
             continue;
         }
 
-        // Merge with extra certs so issuer lookup succeeds if chain wasn't fully embedded
+        // Merge with extra certs and existing /DSS /Certs so issuer lookup succeeds offline and on renewal
         const extraCerts = options.extraValidationData?.certs ?? [];
-        const lookupCerts = deduplicateBuffers([...sigCertsDer, ...extraCerts]);
+        const lookupCerts = deduplicateBuffers([...sigCertsDer, ...extraCerts, ...existingDssStreams.certs]);
         const collected = await provider.collectValidationData(lookupCerts);
 
         const sigOcsps = deduplicateBuffers([
@@ -426,8 +434,11 @@ export async function addLtv(pdf: Buffer, options: AddLtvOptions = {}): Promise<
         for (const o of sigOcsps) addUnique(allOcspsMap, o);
         for (const r of sigCrls) addUnique(allCrlsMap, r);
 
-        // Per-certificate LTV completeness & revocation status checks (ETSI EN 319 142-1 §5.4.2)
-        if (options.strictLtv || options.rejectRevoked) {
+        // Enforce per-certificate LTV completeness & rejectRevoked ONLY on the latest signature
+        // (earlier signatures may be years old and already covered by existing /DSS streams)
+        if (isLatestSig && (options.strictLtv || options.rejectRevoked)) {
+            const availableOcsps = deduplicateBuffers([...sigOcsps, ...existingDssStreams.ocsps]);
+            const availableCrls = deduplicateBuffers([...sigCrls, ...existingDssStreams.crls]);
             const parsedSigCerts = sigCerts
                 .map((der) => {
                     try {
@@ -438,8 +449,18 @@ export async function addLtv(pdf: Buffer, options: AddLtvOptions = {}): Promise<
                 })
                 .filter((c): c is ParsedCertificate => c !== undefined);
 
+            const targetCerts = deduplicateBuffers([...sigCertsDer])
+                .map((der) => {
+                    try {
+                        return parseCertificate(der);
+                    } catch {
+                        return undefined;
+                    }
+                })
+                .filter((c): c is ParsedCertificate => c !== undefined);
+
             const missingRevocation: string[] = [];
-            for (const cert of parsedSigCerts) {
+            for (const cert of targetCerts) {
                 if (cert.subjectDer.equals(cert.issuerDer) || cert.hasOcspNoCheck) continue;
                 const issuer = parsedSigCerts.find(
                     (cand) =>
@@ -452,7 +473,7 @@ export async function addLtv(pdf: Buffer, options: AddLtvOptions = {}): Promise<
                     continue;
                 }
                 let statusFound: 'good' | 'revoked' | undefined;
-                for (const ocspDer of sigOcsps) {
+                for (const ocspDer of availableOcsps) {
                     const r = verifyOcspForCertificate(ocspDer, cert, issuer);
                     if (r?.signatureValid && r.status !== 'unknown') {
                         statusFound = r.status;
@@ -460,7 +481,7 @@ export async function addLtv(pdf: Buffer, options: AddLtvOptions = {}): Promise<
                     }
                 }
                 if (statusFound !== 'revoked') {
-                    for (const crlDer of sigCrls) {
+                    for (const crlDer of availableCrls) {
                         const r = verifyCrlForCertificate(crlDer, cert, issuer);
                         if (r?.signatureValid && r.status !== 'unknown') {
                             statusFound = r.status;

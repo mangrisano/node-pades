@@ -201,8 +201,10 @@ export interface AssemblePadesCmsOptions {
 export function preparePadesSignedAttrs(options: PreparePadesCmsOptions): PreparedPadesCms {
     const { documentDigest, hashAlgorithm, signerCert, pssSaltLength } = options;
     const signatureAlgorithm = options.signatureAlgorithm ?? inferSignatureAlgorithm(signerCert);
-    // RFC 5754 §2: SHA-2 digest AlgorithmIdentifiers MUST omit parameters (absent, not NULL)
+    // RFC 5754 §2: SHA-2 digest AlgorithmIdentifiers in CMS MUST omit parameters (absent, not NULL)
     const digestAlgId = encodeAlgorithmIdentifier(hashNameToOid(hashAlgorithm), null);
+    // RFC 8017 §9.2 (EMSA-PKCS1-v1_5): DigestInfo MUST include explicit ASN.1 NULL parameter for PKCS#11 / HSM
+    const digestInfoAlgId = encodeAlgorithmIdentifier(hashNameToOid(hashAlgorithm));
     const sigAlgEncoded = encodeSignatureAlgorithmIdentifier(
         signatureAlgorithm,
         hashAlgorithm,
@@ -222,7 +224,7 @@ export function preparePadesSignedAttrs(options: PreparePadesCmsOptions): Prepar
     );
     const signedAttrsImplicit0 = encodeContext(0, sortedAttrsContent, true);
     const digest = createHash(hashAlgorithm).update(signedAttrsSetDer).digest();
-    const digestInfoDer = encodeSequence([digestAlgId, encodeOctetString(digest)]);
+    const digestInfoDer = encodeSequence([digestInfoAlgId, encodeOctetString(digest)]);
 
     return {
         signerCert,

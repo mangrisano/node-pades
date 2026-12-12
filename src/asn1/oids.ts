@@ -7,8 +7,11 @@ export const OID = {
 
     // Public key & signature algorithms
     RSA_ENCRYPTION: '1.2.840.113549.1.1.1',
+    MD2_WITH_RSA: '1.2.840.113549.1.1.2',
     MD5_WITH_RSA: '1.2.840.113549.1.1.4',
     SHA1_WITH_RSA: '1.2.840.113549.1.1.5',
+    DSA_WITH_SHA1: '1.2.840.10040.4.3',
+    ECDSA_WITH_SHA1: '1.2.840.10045.4.1',
     SHA256_WITH_RSA: '1.2.840.113549.1.1.11',
     SHA384_WITH_RSA: '1.2.840.113549.1.1.12',
     SHA512_WITH_RSA: '1.2.840.113549.1.1.13',

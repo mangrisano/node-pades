@@ -1210,7 +1210,23 @@ describe('node-pades', () => {
         expect(tplRes.signatures).toHaveLength(1);
         expect(tplRes.signatures[0]!.fieldName).toBe('TemplateSig1');
         expect(tplRes.signatures[0]!.fieldMdp).toEqual({ action: 'Include', fields: ['Amount', 'Date'] });
-        expect(signedTemplate.subarray(templatePdf.length).toString('latin1')).toContain('/Type /SigFieldLock');
+        const tplTail = signedTemplate.subarray(templatePdf.length).toString('latin1');
+        expect(tplTail).toContain('/Type /SigFieldLock');
+        expect(tplTail).toMatch(/\/Lock\s+\d+\s+0\s+R/);
+        expect(tplTail).toContain('/Data 1 0 R');
+
+        // 1b. RFC 8017 §9.2: raw PKCS#11 CKM_RSA_PKCS signing over toBeSigned.digestInfoDer MUST verify
+        const { privateEncrypt, constants: cConsts } = await import('node:crypto');
+        const pkcs11Prep = prepareSignature(classicPdf, { certificate: pki.rsaSignerCertPem });
+        const rawPkcs11Sig = privateEncrypt(
+            { key: pki.rsaSignerKeyPem, padding: cConsts.RSA_PKCS1_PADDING },
+            pkcs11Prep.toBeSigned.digestInfoDer,
+        );
+        const pkcs11Signed = await finalizeSignature(pkcs11Prep.preparedPdf, pkcs11Prep.state, {
+            signatureValue: rawPkcs11Sig,
+            certificateChain: [pki.rootCertPem],
+        });
+        expect(verifyPdf(pkcs11Signed, { trustedCertificates: [pki.rootCertPem] }).valid).toBe(true);
 
         // 2. XMP UTF-8 and UTF-16BE PDF/A detection
         const xmpUtf8 = Buffer.from('<x:xmpmeta><pdfaid:part>2</pdfaid:part><pdfaid:conformance>B</pdfaid:conformance></x:xmpmeta>', 'utf8');

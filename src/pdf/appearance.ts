@@ -68,7 +68,7 @@ export function buildVisibleSignatureAppearance(
 
     let imageObjNum: number | undefined;
     if (options.image) {
-        const imgResult = buildImageXObject(options.image, allocateObjNum, flattenAlpha, flattenBg);
+        const imgResult = buildImageXObject(options.image, allocateObjNum, flattenAlpha, flattenBg, pdfA);
         imageObjNum = imgResult.imageObjNum;
         objects.push(...imgResult.objects);
     }
@@ -171,9 +171,10 @@ export function buildVisibleSignatureAppearance(
     const streamBytes = Buffer.from(ops.join('\n') + '\n', 'latin1');
     const resourceParts: string[] = [];
     if (pdfA && (options.backgroundColor || drawBorder || lines.length > 0)) {
-        // sRGB-calibrated device-independent /CalRGB color space (ISO 19005-1/2/3 safe)
+        // sRGB-calibrated device-independent /CalRGB with sRGB-to-XYZ /Matrix (ISO 19005-1/2/3 safe)
         resourceParts.push(
-            '/ColorSpace << /CS1 [/CalRGB << /WhitePoint [0.9505 1 1.089] /Gamma [2.2 2.2 2.2] >>] >>',
+            '/ColorSpace << /CS1 [/CalRGB << /WhitePoint [0.9505 1 1.089] /Gamma [2.2 2.2 2.2] ' +
+                '/Matrix [0.4124 0.2126 0.0193 0.3576 0.7152 0.1192 0.1805 0.0722 0.9505] >>] >>',
         );
     }
     if (fontObjNum !== undefined) {
@@ -212,16 +213,30 @@ export function buildVisibleSignatureAppearance(
     return { appearanceObjNum, objects };
 }
 
+const CAL_RGB_CS =
+    '[/CalRGB << /WhitePoint [0.9505 1 1.089] /Gamma [2.2 2.2 2.2] ' +
+    '/Matrix [0.4124 0.2126 0.0193 0.3576 0.7152 0.1192 0.1805 0.0722 0.9505] >>]';
+const CAL_GRAY_CS = '[/CalGray << /WhitePoint [0.9505 1 1.089] /Gamma 2.2 >>]';
+
 function buildImageXObject(
     image: VisibleSignatureImage,
     allocateObjNum: () => number,
     flattenAlpha = false,
     flattenBg: [number, number, number] = [1, 1, 1],
+    pdfA = false,
 ): { imageObjNum: number; objects: PdfIndirectObject[] } {
     if (image.format === 'jpeg') {
         const { width, height, components } = parseJpegHeader(image.data);
         const colorSpace =
-            components === 1 ? '/DeviceGray' : components === 4 ? '/DeviceCMYK' : '/DeviceRGB';
+            components === 1
+                ? pdfA
+                    ? CAL_GRAY_CS
+                    : '/DeviceGray'
+                : components === 4
+                    ? '/DeviceCMYK'
+                    : pdfA
+                        ? CAL_RGB_CS
+                        : '/DeviceRGB';
         // Adobe CMYK JPEGs store inverted channels; /Decode [1 0 1 0 1 0 1 0] prevents inverted colors
         const decodePart = components === 4 ? ' /Decode [1 0 1 0 1 0 1 0]' : '';
         const dict =
@@ -244,7 +259,7 @@ function buildImageXObject(
         };
     }
 
-    // PNG decoding (supports Grayscale, RGB, Grayscale+Alpha, RGBA 8-bit)
+    // PNG decoding (supports Grayscale, RGB, Indexed Palette, Grayscale+Alpha, RGBA 8-bit)
     const png = decodePngForPdf(image.data, flattenAlpha, flattenBg);
     const objects: PdfIndirectObject[] = [];
     let smaskRefStr = '';
@@ -266,10 +281,15 @@ function buildImageXObject(
         smaskRefStr = ` /SMask ${smaskObjNum} 0 R`;
     }
 
+    const imgColorSpace = pdfA
+        ? png.colorSpace === '/DeviceGray'
+            ? CAL_GRAY_CS
+            : CAL_RGB_CS
+        : png.colorSpace;
     const imageObjNum = allocateObjNum();
     const imgDict =
         `<< /Type /XObject /Subtype /Image /Width ${png.width} /Height ${png.height} ` +
-        `/ColorSpace ${png.colorSpace} /BitsPerComponent 8 /Filter /FlateDecode` +
+        `/ColorSpace ${imgColorSpace} /BitsPerComponent 8 /Filter /FlateDecode` +
         `${smaskRefStr} /Length ${png.rgbCompressed.length} >>`;
     objects.push({
         objNum: imageObjNum,
