@@ -2,7 +2,11 @@ import { deflateSync, inflateSync } from 'node:zlib';
 import { PadesError } from '../errors.js';
 import type { VisibleSignatureImage, VisibleSignatureOptions } from '../pades/types.js';
 import { applyPngUnfilter, encodeWinAnsiPdfLiteralString } from './encoding.js';
-import { buildEmbeddedTtfObjects } from './ttf.js';
+import {
+    buildEmbeddedTtfObjects,
+    buildEmbeddedUnicodeTtfObjects,
+    needsUnicodeCompositeFont,
+} from './ttf.js';
 
 const MAX_PNG_INFLATE_BYTES = 50 * 1024 * 1024; // 50 MiB zip-bomb protection
 
@@ -71,11 +75,23 @@ export function buildVisibleSignatureAppearance(
 
     // Only emit a /Font object when text is actually drawn (keeps image-only signatures 100% PDF/A-safe)
     let fontObjNum: number | undefined;
+    let encodeTextLine: (line: string) => string = encodeWinAnsiPdfLiteralString;
     if (lines.length > 0) {
         if (options.fontData) {
-            const ttfResult = buildEmbeddedTtfObjects(options.fontData, allocateObjNum);
-            fontObjNum = ttfResult.fontObjNum;
-            objects.push(...ttfResult.objects);
+            if (needsUnicodeCompositeFont(lines)) {
+                const uniResult = buildEmbeddedUnicodeTtfObjects(
+                    options.fontData,
+                    lines,
+                    allocateObjNum,
+                );
+                fontObjNum = uniResult.fontObjNum;
+                encodeTextLine = uniResult.encodeText;
+                objects.push(...uniResult.objects);
+            } else {
+                const ttfResult = buildEmbeddedTtfObjects(options.fontData, allocateObjNum);
+                fontObjNum = ttfResult.fontObjNum;
+                objects.push(...ttfResult.objects);
+            }
         } else {
             fontObjNum = allocateObjNum();
             objects.push({
@@ -94,12 +110,22 @@ export function buildVisibleSignatureAppearance(
     const [tr, tg, tb] = options.textColor ?? [0.1, 0.1, 0.1];
     const imageFit = options.imageFit ?? 'left';
 
+    // In PDF/A mode use device-independent /CalRGB (/CS1) so we never emit /DeviceRGB into CMYK/Gray OutputIntent PDFs
+    const fillColorOp = (r: number, g: number, b: number): string =>
+        pdfA
+            ? `/CS1 cs ${r.toFixed(3)} ${g.toFixed(3)} ${b.toFixed(3)} scn`
+            : `${r.toFixed(3)} ${g.toFixed(3)} ${b.toFixed(3)} rg`;
+    const strokeColorOp = (r: number, g: number, b: number): string =>
+        pdfA
+            ? `/CS1 CS ${r.toFixed(3)} ${g.toFixed(3)} ${b.toFixed(3)} SCN`
+            : `${r.toFixed(3)} ${g.toFixed(3)} ${b.toFixed(3)} RG`;
+
     const ops: string[] = [];
 
     // Optional background fill
     if (options.backgroundColor) {
         const [r, g, b] = options.backgroundColor;
-        ops.push(`q ${r.toFixed(3)} ${g.toFixed(3)} ${b.toFixed(3)} rg 0 0 ${width} ${height} re f Q`);
+        ops.push(`q ${fillColorOp(r, g, b)} 0 0 ${width} ${height} re f Q`);
     }
 
     // Optional image
@@ -118,7 +144,7 @@ export function buildVisibleSignatureAppearance(
     // Optional border (drawn on top of background/image)
     if (drawBorder) {
         ops.push(
-            `q 0.5 w ${br.toFixed(3)} ${bg.toFixed(3)} ${bb.toFixed(3)} RG 0.25 0.25 ${(width - 0.5).toFixed(2)} ${(height - 0.5).toFixed(2)} re S Q`,
+            `q 0.5 w ${strokeColorOp(br, bg, bb)} 0.25 0.25 ${(width - 0.5).toFixed(2)} ${(height - 0.5).toFixed(2)} re S Q`,
         );
     }
 
@@ -128,11 +154,11 @@ export function buildVisibleSignatureAppearance(
         const startY = Math.max(4, height - fontSize - 4);
         ops.push('BT');
         ops.push(`/F1 ${fontSize} Tf`);
-        ops.push(`${tr.toFixed(3)} ${tg.toFixed(3)} ${tb.toFixed(3)} rg`);
+        ops.push(fillColorOp(tr, tg, tb));
         ops.push(`${textLeftPadding.toFixed(2)} ${startY.toFixed(2)} Td`);
         ops.push(`${lineHeight.toFixed(2)} TL`);
         for (let i = 0; i < lines.length; i++) {
-            const escaped = encodeWinAnsiPdfLiteralString(lines[i]!);
+            const escaped = encodeTextLine(lines[i]!);
             if (i === 0) {
                 ops.push(`${escaped} Tj`);
             } else {
@@ -144,6 +170,12 @@ export function buildVisibleSignatureAppearance(
 
     const streamBytes = Buffer.from(ops.join('\n') + '\n', 'latin1');
     const resourceParts: string[] = [];
+    if (pdfA && (options.backgroundColor || drawBorder || lines.length > 0)) {
+        // sRGB-calibrated device-independent /CalRGB color space (ISO 19005-1/2/3 safe)
+        resourceParts.push(
+            '/ColorSpace << /CS1 [/CalRGB << /WhitePoint [0.9505 1 1.089] /Gamma [2.2 2.2 2.2] >>] >>',
+        );
+    }
     if (fontObjNum !== undefined) {
         resourceParts.push(`/Font << /F1 ${fontObjNum} 0 R >>`);
     }

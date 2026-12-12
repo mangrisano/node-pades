@@ -25,12 +25,19 @@ const ALLOWED_CATALOG_DOC_TS_KEYS = new Set(['DSS', 'Extensions', 'AcroForm']);
 const ALLOWED_CATALOG_SIG_KEYS = new Set(['DSS', 'Extensions', 'AcroForm', 'Perms']);
 // Only value/appearance keys are permitted when filling a pre-existing empty /FT /Sig field (never Rect, P, F)
 const ALLOWED_EMPTY_SIG_FILL_KEYS = new Set(['V', 'AP', 'AS', 'Lock', 'SV', 'MK']);
+const ALLOWED_FORM_FIELD_FILL_KEYS = new Set(['V', 'AP', 'AS', 'DV', 'Ff']);
+const FILLABLE_FORM_FIELD_TYPES = new Set(['/Tx', '/Btn', '/Ch']);
 
 export type RevisionValidationMode = 'dss-only' | 'signature' | 'doc-timestamp';
 
 export interface RevisionCheckResult {
     valid: boolean;
     reason?: string;
+}
+
+export interface RevisionValidationOptions {
+    /** Active DocMDP permission level (1, 2, or 3) from an earlier certification signature, if any */
+    docMdpPermission?: 1 | 2 | 3;
 }
 
 function xrefEntriesEqual(a: XrefEntry | undefined, b: XrefEntry): boolean {
@@ -252,7 +259,11 @@ export function validateIncrementalRevision(
     nextDoc: ParsedPdfDocument,
     brEnd: number,
     mode: RevisionValidationMode,
+    options?: RevisionValidationOptions,
 ): RevisionCheckResult {
+    const docMdp = options?.docMdpPermission;
+    const allowFormFill = mode === 'signature' && (docMdp === 2 || docMdp === 3);
+    const allowAnnotations = mode === 'signature' && docMdp === 3;
     // Catalog /Root reference must remain immutable across all revisions
     if (
         nextDoc.rootRef.objNum !== signedDoc.rootRef.objNum ||
@@ -436,14 +447,26 @@ export function validateIncrementalRevision(
                             reason: `Page object ${objNum} removed existing annotations after signing`,
                         };
                     }
-                    for (const addedAnnot of added) {
-                        if (!isAllowedSignatureWidget(nextDoc, addedAnnot.objNum, requireInvisibleDocTs)) {
-                            return {
-                                valid: false,
-                                reason: `Page object ${objNum} appended disallowed non-signature annotation ${addedAnnot.objNum}`,
-                            };
+                    if (!allowAnnotations) {
+                        for (const addedAnnot of added) {
+                            if (!isAllowedSignatureWidget(nextDoc, addedAnnot.objNum, requireInvisibleDocTs)) {
+                                return {
+                                    valid: false,
+                                    reason: `Page object ${objNum} appended disallowed non-signature annotation ${addedAnnot.objNum}`,
+                                };
+                            }
                         }
                     }
+                    continue;
+                }
+
+                // Under DocMDP P=2 or P=3, filling pre-existing form fields (/Tx, /Btn, /Ch) is permitted (ISO 32000-1 §12.8.2.2.2)
+                if (
+                    allowFormFill &&
+                    oldBody &&
+                    FILLABLE_FORM_FIELD_TYPES.has(decodePdfName(extractDictEntry(oldBody, 'FT')?.trim() ?? '')) &&
+                    dictOnlyChangedKeys(oldBody, newBody, ALLOWED_FORM_FIELD_FILL_KEYS)
+                ) {
                     continue;
                 }
 
@@ -553,7 +576,7 @@ export function validateIncrementalRevision(
                 '/FileAttachment',
                 '/Redact',
             ]);
-            if (objType === '/Annot' || nonSigAnnotSubtypes.has(objSubtype)) {
+            if (!allowAnnotations && (objType === '/Annot' || nonSigAnnotSubtypes.has(objSubtype))) {
                 if (!isAllowedSignatureWidget(nextDoc, objNum, requireInvisibleDocTs)) {
                     return {
                         valid: false,

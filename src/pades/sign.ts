@@ -13,6 +13,7 @@ import {
 import {
     collectAllFieldNames,
     extractExistingSignatures,
+    findEmptySignatureField,
     parsePdfDocument,
 } from '../pdf/parser.js';
 import { HttpRevocationProvider } from '../revocation/client.js';
@@ -46,7 +47,13 @@ export function prepareSignature(pdf: Buffer, options: PrepareSignatureOptions):
 
     const parsedDoc = parsePdfDocument(pdf);
     const existingNames = collectAllFieldNames(parsedDoc);
-    const fieldName = resolveUniqueFieldName(options.fieldName, existingNames, 'Signature');
+    // Permit targeting an existing EMPTY /FT /Sig field; reject already-signed or non-signature collisions
+    const isExistingEmptySig =
+        options.fieldName !== undefined &&
+        findEmptySignatureField(parsedDoc, options.fieldName) !== undefined;
+    const fieldName = isExistingEmptySig
+        ? options.fieldName!
+        : resolveUniqueFieldName(options.fieldName, existingNames, 'Signature');
 
     const signerCert = parseCertificate(options.certificate);
     const minEstimatedCmsSize = signerCert.rawDer.length + (options.reserveTsaSpace ? 2048 : 512);
@@ -79,6 +86,7 @@ export function prepareSignature(pdf: Buffer, options: PrepareSignatureOptions):
         visible: options.visible,
         defaultVisibleTextLines: defaultVisibleLines,
         docMdpPermission: options.docMdpPermission,
+        fieldMdp: options.fieldMdp,
         pdfA: options.pdfA,
     });
 
@@ -334,6 +342,7 @@ export async function signPdf(pdf: Buffer, options: SignPdfOptions): Promise<Buf
         signingDate: options.signingDate,
         visible: options.visible,
         docMdpPermission: options.docMdpPermission,
+        fieldMdp: options.fieldMdp,
         pdfA: options.pdfA,
         signatureLength: options.signatureLength,
         reserveTsaSpace: needsTsa,

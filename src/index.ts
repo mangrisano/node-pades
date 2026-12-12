@@ -33,6 +33,7 @@ export type {
     AddDocTimestampOptions,
     AddLtvOptions,
     ExtendLtaOptions,
+    FieldMdpOptions,
     FinalizeSignatureOptions,
     HashAlgorithmName,
     HttpTsaOptions,
