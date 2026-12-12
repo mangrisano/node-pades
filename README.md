@@ -1,34 +1,42 @@
 # node-pades
 
-Zero-dependency Node.js TypeScript library for **PAdES** (**B-B**, **B-T**, **B-LT**, **B-LTA**) PDF digital signatures compliant with **ETSI EN 319 142-1 V1.2.1**, **ISO 32000-1 / ISO 32000-2**, **ISO 19005 (PDF/A-safe)**, **RFC 5652**, **RFC 5035**, **RFC 3161**, **RFC 6960**, and **RFC 5280**.
+Zero-dependency Node.js TypeScript library for **PAdES** (**B-B**, **B-T**, **B-LT**, **B-LTA**) PDF digital signatures compliant with **ETSI EN 319 142-1**, **ETSI EN 319 102-1**, **ETSI EN 319 412-5 (eIDAS QCStatements)**, **ISO 32000-1 / ISO 32000-2**, **ISO 19005 (PDF/A-safe)**, **RFC 5652**, **RFC 5035**, **RFC 3161 / 5816**, **RFC 6960**, **RFC 5280**, and **RFC 8419**.
+
+## Installation
+
+```bash
+npm install node-pades
+```
+
+Requires Node.js `>= 20.0.0`. Ships dual **ESM + CJS** builds with full TypeScript declarations (`.d.ts` / `.d.cts`).
 
 ## Features
 
-- **All PAdES conformance levels**: `B-B`, `B-T` (RFC 3161), `B-LT` (`/DSS` + `/VRI` + OCSP/CRL + AIA `caIssuers`), `B-LTA` (`DocTimeStamp` `/ETSI.RFC3161`)
-- **PDF/A-safe signing (`pdfA: true`)**: preserves ISO 19005-1/2/3 compliance with native TrueType (`.ttf`) font embedding (`/FontFile2`), automatic PNG alpha flattening (no `/SMask` for PDF/A-1b), and compliant `/AP /N` appearances on all widgets
-- **Custom Async `Signer`**: decoupled interface for HSM, KMS, PKCS#11, and remote signing services (supports RSA PKCS#1 v1.5, RSA-PSS, ECDSA, and both CMS `SignerInfo` v1 `IssuerAndSerialNumber` and v3 `SubjectKeyIdentifier`)
-- **True PDF Incremental Updates**: preserves all original PDF bytes untouched (compatible with classic xref tables and PDF 1.5+ xref/object streams)
-- **Incremental multi-signing & `/DocMDP` certification**: apply multiple sequential signatures without invalidating previous ones, plus ISO 32000-1 `/DocMDP` permission levels (`1`, `2`, `3`)
-- **Frontend-ready visible signatures**: placeable on any page with `origin: 'top-left' | 'bottom-left'`, `units: 'points' | 'percent'`, custom text/colors, embedded `.ttf` fonts, JPEG/PNG images (`imageFit: 'left' | 'fill' | 'background'`), or image-only canvas stamps (`textLines: []`)
-- **Strict verification (`verifyPdf`)**: validates `/ByteRange` integrity, CMS cryptographic signature, `ESSCertIDv2`, RFC 3161 timestamps (`nonce`, `messageImprint`, TSA `id-kp-timeStamping` EKU), RFC 5280 chain constraints (`BasicConstraints`, `KeyUsage`, `pathLenConstraint`), cryptographic OCSP/CRL revocation status from `/DSS`, and automatic PAdES level detection
-- **Dual ESM + CJS build** with TypeScript declarations (`.d.ts` / `.d.cts`)
+- **All PAdES conformance levels**: `B-B`, `B-T` (RFC 3161), `B-LT` (`/DSS` + `/VRI` with `/TU` + per-certificate OCSP/CRL + delegated OCSP responder recursion + AIA `caIssuers`), `B-LTA` (`DocTimeStamp` `/ETSI.RFC3161` + `extendLta()` archival renewal)
+- **Stateless Two-Step Remote Signing (`prepareSignature` / `finalizeSignature`)**: built for **CSC API v2 (SCAL2)**, OTP/push approval flows, and multi-document batch signing across microservices with JSON-serializable `PreparedSignatureState`, SHA-256 PDF binding, deterministic `SignedAttributes` re-binding, `digestInfoDer` for PKCS#11, pre-TSA self-verification, and `partialPdf` recovery
+- **Modern Cryptography**: RSA PKCS#1 v1.5, RSA-PSS (configurable `pssSaltLength`), ECDSA (NIST P-256/384/521 & Brainpool with automatic IEEE P1363 → DER normalization), **Ed25519 (RFC 8419)**, and both CMS `SignerInfo` v1 (`IssuerAndSerialNumber`) and v3 (`SubjectKeyIdentifier`)
+- **ETSI EN 319 142-1 Table 1 Attributes**: PAdES-EPES (`signaturePolicy`) and `commitmentType` (automatically suppressing `/Reason`), with RFC 5754 parameterless SHA-2 CMS `AlgorithmIdentifier`s
+- **ISO 32000-1 / 2.0 Workflows**: true incremental updates (classic xref tables, PDF 1.5+ xref/object streams, hybrid xrefs, PDF 2.0 native), signing **pre-existing empty `/FT /Sig` template fields** in-place, `/DocMDP` (`P=1/2/3`), and `/FieldMDP` + indirect `/Lock`
+- **PDF/A-safe & Pan-EU Unicode Visible Signatures**: auto-detects PDF/A XMP (UTF-8 & UTF-16), emits device-independent `/CalRGB`/`/CalGray`, automatically embeds **Unicode Type0 / `CIDFontType2` + `/Identity-H` + `/ToUnicode` CMap** for non-WinAnsi scripts, flattens PNG alpha (`PLTE`/`tRNS`/RGBA), handles `/Rotate` (`90`/`180`/`270`), and supports frontend `origin: 'top-left'`, `units: 'percent'`, and image-only stamps
+- **Hardened ETSI EN 319 102-1 Verification (`verifyPdf`)**: fail-closed trust (`trustedCertificates` required unless `allowUntrusted: true`), 3-valued `status` (`TOTAL_PASSED` / `TOTAL_FAILED` / `INDETERMINATE`) + `subIndication`, per-revision integrity diffing against shadow/overlay/DocMDP/FieldMDP attacks, reverse-order trusted `DocTimeStamp` POE (`bestSignatureTime`), bounded DFS chain validation, `CRLReason`, and eIDAS `QCStatements` (`QES` / `QSeal` / `AdES-QC` / `AdES`)
+- **Enterprise Resilience**: typed `PadesError` (`code`, `retryable`, `partialPdf`), injectable `fetchFn` & `lookupFn`, and built-in SSRF/redirect/size-limit hardening on HTTP TSA & revocation clients
 
-## Example: Custom Async Signer (HSM / KMS / Remote Signing)
+## Quick Start: Single-Call Signing & Verification
 
 ```ts
 import { readFileSync, writeFileSync } from 'node:fs';
 import { signPdf, verifyPdf, type Signer } from 'node-pades';
 
 const remoteSigner: Signer = {
-    signatureAlgorithm: 'rsa-pkcs1v15', // or 'rsa-pss' | 'ecdsa'
+    signatureAlgorithm: 'rsa-pkcs1v15', // or 'rsa-pss' | 'ecdsa' | 'ed25519'
     async getCertificate() {
         return mySignerCertPemOrDer;
     },
     async getCertificateChain() {
         return [intermediateCaCertPem, rootCaCertPem];
     },
-    async sign({ signedAttrsDer, digest, hashAlgorithm, signatureAlgorithm }) {
-        // Send `signedAttrsDer` or the pre-hashed `digest` to your HSM / KMS / remote signing API
+    async sign({ signedAttrsDer, digest, digestInfoDer, hashAlgorithm, signatureAlgorithm }) {
+        // Send `signedAttrsDer`, `digest`, or `digestInfoDer` (PKCS#11 CKM_RSA_PKCS) to your HSM / KMS / QTSP
         return await callMyRemoteSigningApi({ digest, hashAlgorithm, signatureAlgorithm });
     },
 };
@@ -41,8 +49,9 @@ const signedPdf = await signPdf(pdf, {
     level: 'B-LTA',
     pdfA: true,
     docMdpPermission: 2,
-    reason: 'Contract approval',
-    location: 'New York, US',
+    fieldMdp: { action: 'Include', fields: ['Amount', 'Date'] },
+    commitmentType: 'proofOfApproval',
+    location: 'Milan, IT',
     tsa: {
         url: 'https://tsa.example.com/tsp',
         username: 'user',
@@ -58,35 +67,78 @@ const signedPdf = await signPdf(pdf, {
         imageFit: 'fill',
         textLines: [],
         border: false,
-        // Option B: PDF/A-safe vector text by providing a TrueType font:
+        // Option B: PDF/A-safe Unicode vector text by providing a TrueType font:
         // fontData: readFileSync('Roboto-Regular.ttf'),
-        // textLines: ['Digitally signed by John Doe', 'Contract approval'],
+        // textLines: ['Digitally signed by Mario Rossi', 'Łódź / București'],
     },
 });
 
 writeFileSync('document-signed.pdf', signedPdf);
 
-// Verify
+// Verify (fail-closed: pass trustedCertificates, or opt in to allowUntrusted: true for integrity-only)
 const report = verifyPdf(signedPdf, {
     trustedCertificates: [rootCaCertPem],
 });
-console.log(report.valid, report.overallLevel, report.signatures);
+console.log(report.valid, report.status, report.overallLevel, report.signatures);
 ```
 
-## Upgrading Existing Signatures
+## Stateless Two-Step Remote Signing (CSC API v2 / OTP / Batch)
+
+Use `prepareSignature()` and `finalizeSignature()` when signing across HTTP requests or microservices (e.g. waiting for user OTP/push approval in CSC v2 SCAL2):
 
 ```ts
-import { addLtv, addDocTimestamp } from 'node-pades';
+import { prepareSignature, finalizeSignature, PadesError } from 'node-pades';
 
+// Phase 1 (e.g. POST /sign/prepare) — synchronous, no remote signer call
+const { preparedPdf, state, toBeSigned } = prepareSignature(pdfBuffer, {
+    certificate: userLeafCertDer,
+    reserveTsaSpace: true,
+    reason: 'Remote QES approval',
+});
+
+// Store `preparedPdf` in S3/object storage and `JSON.stringify(state)` in Redis/DB.
+// Send `toBeSigned.digest` (and `toBeSigned.signatureAlgorithmOid` / `signatureAlgorithmParamsDer`)
+// to CSC `credentials/authorize` + `signatures/signHash`.
+
+// Phase 2 (e.g. POST /sign/finalize on any pod)
+try {
+    const finalPdf = await finalizeSignature(preparedPdfFromStorage, savedState, {
+        signatureValue: rawSignatureFromQtsp,
+        certificateChain: chainFromQtsp,
+        level: 'B-LTA',
+        tsa: { url: 'https://tsa.example.com/tsp' },
+        rejectRevoked: true,
+    });
+} catch (err) {
+    if (err instanceof PadesError && err.partialPdf) {
+        // Recover the already-signed B-T/B-LT PDF without asking the user for a new OTP
+        saveFallbackPdf(err.partialPdf);
+    }
+    throw err;
+}
+```
+
+## Upgrading & Archival Renewal (B-LT / B-LTA)
+
+```ts
+import { addLtv, addDocTimestamp, extendLta } from 'node-pades';
+
+// Upgrade an existing B-T signature step by step
 const withLtv = await addLtv(signedBtPdf, { revocationProvider });
 const withLta = await addDocTimestamp(withLtv, { tsa: { url: 'https://tsa.example.com/tsp' } });
+
+// Periodic PAdES B-LTA archival renewal (DSS for all signatures + prior DocTimeStamps -> new DocTimeStamp)
+const renewed = await extendLta(withLta, {
+    tsa: { url: 'https://tsa.example.com/tsp' },
+    revocationProvider,
+});
 ```
 
 ## Interactive Demos & Development Scripts
 
 ```bash
 npm run typecheck   # TypeScript type checking
-npm test            # Vitest suite (real OpenSSL PKI, CRL/OCSP, PDF/A, openssl cms -verify)
+npm test            # Vitest suite (real OpenSSL PKI, Ed25519, CRL/OCSP, PDF/A, openssl cms -verify)
 npm run build       # Dual ESM + CJS + DTS build in dist/
 npm run demo        # Generate a sample multi-signed PAdES B-LTA PDF in demo-output/
 npm run demo:ui     # Launch local interactive visual signature placer at http://127.0.0.1:3456
