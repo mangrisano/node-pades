@@ -1,7 +1,7 @@
-import { createHash } from 'node:crypto';
 import { OID } from '../asn1/oids.js';
 import { parseCertificate, type ParsedCertificate } from '../asn1/x509.js';
 import {
+    computeCmsDigest,
     isPublicKeyStrongEnough,
     parseCmsSignedData,
     verifyCmsCrypto,
@@ -30,6 +30,9 @@ import {
     type RevocationCheckResult,
 } from '../revocation/verify.js';
 import type {
+    EidasQualificationLevel,
+    EtsiSubIndication,
+    EtsiValidationStatus,
     PadesLevel,
     SignatureVerificationDetail,
     TimestampVerificationDetail,
@@ -94,8 +97,9 @@ export function verifyPdf(pdf: Buffer, options: VerifyPdfOptions = {}): Verifica
         }
     }
 
+    // Pre-compute revision coverage and accumulated FieldMDP locks in chronological order
     const accumulatedFieldMdpLocks: Array<{ action: 'All' | 'Include' | 'Exclude'; fields?: string[] }> = [];
-    const details: SignatureVerificationDetail[] = extracted.map((sig, idx) => {
+    const perSigPre = extracted.map((sig, idx) => {
         const nextSig = idx + 1 < extracted.length ? extracted[idx + 1] : undefined;
         const signedRevDoc = revisionDocs[idx];
         const nextRevDoc = idx + 1 < extracted.length ? revisionDocs[idx + 1] : ctx.doc;
@@ -103,11 +107,9 @@ export function verifyPdf(pdf: Buffer, options: VerifyPdfOptions = {}): Verifica
         const warnings: string[] = [];
         const isDocTimestamp = sig.type === 'DocTimeStamp' || sig.subFilter === 'ETSI.RFC3161';
 
-        // Enforce DocMDP P=1 across ALL subsequent signatures (even if a DocTimeStamp sits in between)
         if (idx > 0 && activeDocMdp === 1 && !isDocTimestamp) {
             errors.push('Signature added after an earlier DocMDP P=1 certification (no changes permitted)');
         }
-
         if (sig.fieldMdp) {
             accumulatedFieldMdpLocks.push(sig.fieldMdp);
         }
@@ -122,17 +124,78 @@ export function verifyPdf(pdf: Buffer, options: VerifyPdfOptions = {}): Verifica
             [...accumulatedFieldMdpLocks],
             errors,
         );
-
-        return isDocTimestamp
-            ? verifyDocTimestampSignature(ctx, sig, coverage, errors, warnings)
-            : verifyCmsPadesSignature(ctx, sig, coverage, errors, warnings);
+        return { sig, isDocTimestamp, coverage, errors, warnings };
     });
+
+    // Pass 1 (newest -> oldest): validate all DocTimeStamps first so ONLY fully verified & trusted
+    // DocTimeStamps provide POE (Proof of Existence) to earlier revisions (ETSI EN 319 102-1 §5.6)
+    const details = new Array<SignatureVerificationDetail>(extracted.length);
+    const trustedDocTsPoes: Array<{ brEnd: number; genTime: Date }> = [];
+
+    const findEarliestTrustedPoeAfter = (sigBrEnd: number): Date | undefined => {
+        let earliest: Date | undefined;
+        for (const poe of trustedDocTsPoes) {
+            if (poe.brEnd > sigBrEnd) {
+                if (!earliest || poe.genTime.getTime() < earliest.getTime()) {
+                    earliest = poe.genTime;
+                }
+            }
+        }
+        return earliest;
+    };
+
+    for (let idx = extracted.length - 1; idx >= 0; idx--) {
+        const item = perSigPre[idx]!;
+        if (!item.isDocTimestamp) continue;
+        const sigBrEnd = item.sig.byteRange[2] + item.sig.byteRange[3];
+        const subsequentDocTsPoe = findEarliestTrustedPoeAfter(sigBrEnd);
+        const detail = verifyDocTimestampSignature(
+            ctx,
+            item.sig,
+            item.coverage,
+            subsequentDocTsPoe,
+            item.errors,
+            item.warnings,
+        );
+        details[idx] = detail;
+
+        const tsaTrustSatisfied = ctx.trustAnchors.length > 0 ? detail.chainTrusted === true : Boolean(ctx.options.allowUntrusted);
+        if (detail.valid && tsaTrustSatisfied && detail.timestamp?.genTime) {
+            trustedDocTsPoes.push({ brEnd: sigBrEnd, genTime: detail.timestamp.genTime });
+        }
+    }
+
+    // Pass 2: validate all CMS PAdES signatures using only trusted DocTimeStamp POEs
+    for (let idx = 0; idx < extracted.length; idx++) {
+        const item = perSigPre[idx]!;
+        if (item.isDocTimestamp) continue;
+        const sigBrEnd = item.sig.byteRange[2] + item.sig.byteRange[3];
+        const subsequentDocTsPoe = findEarliestTrustedPoeAfter(sigBrEnd);
+        details[idx] = verifyCmsPadesSignature(
+            ctx,
+            item.sig,
+            item.coverage,
+            subsequentDocTsPoe,
+            item.errors,
+            item.warnings,
+        );
+    }
 
     const hasDss = Boolean(ctx.dss.dssRef);
     const overallLevel = classifyPadesLevels(details, hasDss);
 
+    const overallStatus: EtsiValidationStatus =
+        details.length === 0
+            ? 'TOTAL_FAILED'
+            : details.every((d) => d.status === 'TOTAL_PASSED')
+                ? 'TOTAL_PASSED'
+                : details.some((d) => d.status === 'TOTAL_FAILED')
+                    ? 'TOTAL_FAILED'
+                    : 'INDETERMINATE';
+
     return {
         valid: details.length > 0 && details.every((d) => d.valid),
+        status: overallStatus,
         signatures: details,
         hasDss,
         dssCounts: {
@@ -289,6 +352,7 @@ function verifyDocTimestampSignature(
     ctx: VerificationContext,
     sig: ExtractedPdfSignature,
     coverage: ByteRangeCheckResult,
+    subsequentDocTsPoe: Date | undefined,
     errors: string[],
     warnings: string[],
 ): SignatureVerificationDetail {
@@ -328,7 +392,9 @@ function verifyDocTimestampSignature(
     let signerCertInfo: SignatureVerificationDetail['signerCertificate'];
     let chainTrusted: boolean | undefined;
     if (tsRes.tsaCert) {
-        const refDate = ctx.options.validationDate ?? tsRes.tstInfo?.genTime ?? ctx.now;
+        // Verify both that tstInfo.genTime falls within the TSA cert validity window AND that the TSA cert
+        // is valid at validationDate / subsequent DocTimeStamp POE / now (ETSI EN 319 102-1 §5.5.4)
+        const refDate = ctx.options.validationDate ?? subsequentDocTsPoe ?? ctx.now;
         signerCertInfo = buildCertInfo(tsRes.tsaCert, refDate);
         checkCertificateTimeWindow(
             signerCertInfo,
@@ -337,6 +403,13 @@ function verifyDocTimestampSignature(
             errors,
             warnings,
         );
+        if (tsRes.tstInfo?.genTime) {
+            const genTimeInfo = buildCertInfo(tsRes.tsaCert, tsRes.tstInfo.genTime);
+            if (genTimeInfo.expiredAtValidationTime || genTimeInfo.notYetValidAtValidationTime) {
+                const target = ctx.options.allowExpiredCertificates ? warnings : errors;
+                target.push('TSA certificate was not valid at timestamp genTime');
+            }
+        }
         if (tsRes.tsaCert.hasUnknownCriticalExtension) {
             errors.push('TSA certificate contains an unrecognized critical X.509 extension');
         }
@@ -377,11 +450,26 @@ function verifyDocTimestampSignature(
         }
     }
 
+    const isValid =
+        errors.length === 0 && coverage.byteRangeGapValid && coverage.coversWholeDocument && tsRes.valid;
+    const etsi = deriveEtsiStatus({
+        valid: isValid,
+        integrityValid: coverage.byteRangeGapValid && tsRes.valid,
+        cryptoValid: tsRes.valid,
+        coversWholeDocument: coverage.coversWholeDocument,
+        chainTrusted,
+        signerCertInfo,
+        errors,
+    });
+
     return {
         fieldName: sig.fieldName,
         subFilter: sig.subFilter,
         isDocTimestamp: true,
-        valid: errors.length === 0 && coverage.byteRangeGapValid && coverage.coversWholeDocument && tsRes.valid,
+        valid: isValid,
+        status: etsi.status,
+        subIndication: etsi.subIndication,
+        bestSignatureTime: tsRes.tstInfo?.genTime,
         integrityValid: coverage.byteRangeGapValid && tsRes.valid,
         cryptoValid: tsRes.valid,
         coversWholeDocument: coverage.coversWholeDocument,
@@ -399,6 +487,7 @@ function verifyCmsPadesSignature(
     ctx: VerificationContext,
     sig: ExtractedPdfSignature,
     coverage: ByteRangeCheckResult,
+    subsequentDocTsPoe: Date | undefined,
     errors: string[],
     warnings: string[],
 ): SignatureVerificationDetail {
@@ -409,9 +498,14 @@ function verifyCmsPadesSignature(
     let chainTrusted: boolean | undefined;
     let revocationCheck: RevocationCheckResult | undefined;
     let timestampDetail: TimestampVerificationDetail | undefined;
+    let signaturePolicyOid: string | undefined;
+    let commitmentTypeOid: string | undefined;
+    let bestSignatureTime: Date | undefined;
 
     try {
         const cms = parseCmsSignedData(sig.contentsDer);
+        signaturePolicyOid = cms.signerInfo.signaturePolicyOid;
+        commitmentTypeOid = cms.signerInfo.commitmentTypeOid;
 
         if (cms.encapContentTypeOid !== OID.DATA) {
             errors.push(`Unexpected CMS eContentType "${cms.encapContentTypeOid}" (expected id-data ${OID.DATA})`);
@@ -439,6 +533,11 @@ function verifyCmsPadesSignature(
                     'PDF signature dictionary contains /Cert entry (SHALL NOT be present for ETSI.CAdES.detached)',
                 );
             }
+            if (commitmentTypeOid && sig.reason !== undefined) {
+                errors.push(
+                    'PDF /Reason SHALL NOT be present when CMS commitment-type-indication attribute is used (ETSI EN 319 142-1 Table 1)',
+                );
+            }
         }
 
         // 1. Verify ByteRange digest against CMS messageDigest
@@ -446,9 +545,10 @@ function verifyCmsPadesSignature(
             if (!ctx.options.allowWeakAlgorithms && cms.signerInfo.digestAlgorithm === 'sha1') {
                 errors.push('Weak SHA-1 digest algorithm is rejected by default');
             } else {
-                const actualDigest = createHash(cms.signerInfo.digestAlgorithm)
-                    .update(coverage.signedBytes)
-                    .digest();
+                const actualDigest = computeCmsDigest(
+                    cms.signerInfo.digestAlgorithm,
+                    coverage.signedBytes,
+                );
                 integrityValid = actualDigest.equals(cms.signerInfo.messageDigest);
                 if (!integrityValid) {
                     errors.push('Document digest mismatch (PDF was modified after signing)');
@@ -485,6 +585,7 @@ function verifyCmsPadesSignature(
                 ctx,
                 cms.signerInfo.signatureTimestampTokenDer,
                 cms.signerInfo.signatureValue,
+                subsequentDocTsPoe,
                 errors,
                 warnings,
             );
@@ -494,10 +595,19 @@ function verifyCmsPadesSignature(
 
         // 5. Signer certificate validity, RFC 5280 KeyUsage, trust chain & DSS revocation
         if (cms.signerCertificate) {
-            // Only use embedded timestamp genTime as refDate when TSA trust was actually established
-            const trustedTsTime =
+            // Compute Best-Signature-Time (POE): earliest of trusted embedded timestamp or subsequent DocTimeStamp
+            const trustedEmbeddedTime =
                 timestampDetail?.valid && embeddedTsTrusted ? timestampDetail.genTime : undefined;
-            const refDate = ctx.options.validationDate ?? trustedTsTime ?? ctx.now;
+            if (trustedEmbeddedTime && subsequentDocTsPoe) {
+                bestSignatureTime =
+                    trustedEmbeddedTime.getTime() <= subsequentDocTsPoe.getTime()
+                        ? trustedEmbeddedTime
+                        : subsequentDocTsPoe;
+            } else {
+                bestSignatureTime = trustedEmbeddedTime ?? subsequentDocTsPoe;
+            }
+
+            const refDate = ctx.options.validationDate ?? bestSignatureTime ?? ctx.now;
             signerCertInfo = buildCertInfo(cms.signerCertificate, refDate);
             checkCertificateTimeWindow(
                 signerCertInfo,
@@ -566,12 +676,25 @@ function verifyCmsPadesSignature(
         coverage.coversWholeDocument &&
         integrityValid &&
         cryptoValid;
+    const etsi = deriveEtsiStatus({
+        valid: sigValid,
+        integrityValid,
+        cryptoValid,
+        coversWholeDocument: coverage.coversWholeDocument,
+        chainTrusted,
+        signerCertInfo,
+        revocationStatus: revocationCheck?.status,
+        errors,
+    });
 
     return {
         fieldName: sig.fieldName,
         subFilter: sig.subFilter,
         isDocTimestamp: false,
         valid: sigValid,
+        status: etsi.status,
+        subIndication: etsi.subIndication,
+        bestSignatureTime,
         integrityValid,
         cryptoValid,
         coversWholeDocument: coverage.coversWholeDocument,
@@ -582,6 +705,8 @@ function verifyCmsPadesSignature(
         revocationSource: revocationCheck?.source,
         docMdpPermission: sig.docMdpPermission,
         fieldMdp: sig.fieldMdp,
+        signaturePolicyOid,
+        commitmentTypeOid,
         reason: sig.reason,
         location: sig.location,
         contactInfo: sig.contactInfo,
@@ -598,6 +723,7 @@ function verifyEmbeddedSignatureTimestamp(
     ctx: VerificationContext,
     tokenDer: Buffer,
     signatureValue: Buffer,
+    subsequentDocTsPoe: Date | undefined,
     errors: string[],
     warnings: string[],
 ): { detail: TimestampVerificationDetail; trusted: boolean } {
@@ -621,8 +747,8 @@ function verifyEmbeddedSignatureTimestamp(
         }
     }
     if (tsValid && tsRes.tsaCert) {
-        const tsRefDate = ctx.options.validationDate ?? tsRes.tstInfo?.genTime ?? ctx.now;
-        // M2: validate TSA leaf certificate time window at genTime
+        // ETSI EN 319 102-1 §5.5.4: verify both genTime inside TSA cert window AND validity at validationDate/POE/now
+        const tsRefDate = ctx.options.validationDate ?? subsequentDocTsPoe ?? ctx.now;
         const tsaInfo = buildCertInfo(tsRes.tsaCert, tsRefDate);
         const tsaWindowOk = checkCertificateTimeWindow(
             tsaInfo,
@@ -631,7 +757,16 @@ function verifyEmbeddedSignatureTimestamp(
             errors,
             warnings,
         );
-        if (!tsaWindowOk) {
+        let genTimeWindowOk = true;
+        if (tsRes.tstInfo?.genTime) {
+            const genInfo = buildCertInfo(tsRes.tsaCert, tsRes.tstInfo.genTime);
+            if (genInfo.expiredAtValidationTime || genInfo.notYetValidAtValidationTime) {
+                genTimeWindowOk = Boolean(ctx.options.allowExpiredCertificates);
+                const target = ctx.options.allowExpiredCertificates ? warnings : errors;
+                target.push('Signature timestamp TSA certificate was not valid at timestamp genTime');
+            }
+        }
+        if (!tsaWindowOk || !genTimeWindowOk) {
             tsValid = false;
             tsError = 'Signature timestamp TSA certificate was not valid at timestamp time';
         }
@@ -721,9 +856,14 @@ function verifyRevocationAcrossChain(
         }
         if (rev?.status === 'revoked') {
             const label = cIdx === 0 ? 'Signer certificate' : `Chain certificate (${targetCert.subject})`;
+            const isCompromiseReason =
+                rev.revocationReason === 'keyCompromise' ||
+                rev.revocationReason === 'cACompromise' ||
+                rev.revocationReason === 'aACompromise';
             const revokedAfterSigning =
                 rev.revocationTime !== undefined && rev.revocationTime.getTime() > refDate.getTime();
-            if (revokedAfterSigning) {
+            // ETSI EN 319 102-1 §5.2.6.1: key/CA compromise invalidates even if revoked after signing
+            if (revokedAfterSigning && !isCompromiseReason) {
                 warnings.push(
                     `${label} was revoked AFTER validation time (${rev.revocationTime!.toISOString()} > ${refDate.toISOString()}) via ${rev.source.toUpperCase()}`,
                 );
@@ -731,6 +871,7 @@ function verifyRevocationAcrossChain(
                 errors.push(
                     `${label} is REVOKED (via ${rev.source.toUpperCase()}` +
                         (rev.revocationTime ? ` at ${rev.revocationTime.toISOString()}` : '') +
+                        (rev.revocationReason ? `, reason=${rev.revocationReason}` : '') +
                         ')',
                 );
             }
@@ -802,6 +943,81 @@ function collectNonRootChain(
     return chain;
 }
 
+function classifyEidasQualification(cert: ParsedCertificate): EidasQualificationLevel {
+    const qc = cert.qcStatements;
+    if (!qc || !qc.isQualified) return 'AdES';
+    if (qc.isQscd) {
+        if (qc.qcTypes.includes('eseal') && !qc.qcTypes.includes('esign')) {
+            return 'QSeal';
+        }
+        if (qc.qcTypes.length === 0 || qc.qcTypes.includes('esign')) {
+            return 'QES';
+        }
+        // QWAC (web-only) is not a QES/QSeal signing certificate
+        return 'AdES-QC';
+    }
+    return 'AdES-QC';
+}
+
+function deriveEtsiStatus(input: {
+    valid: boolean;
+    integrityValid: boolean;
+    cryptoValid: boolean;
+    coversWholeDocument: boolean;
+    chainTrusted?: boolean;
+    signerCertInfo?: SignatureVerificationDetail['signerCertificate'];
+    revocationStatus?: 'good' | 'revoked' | 'unknown';
+    errors: string[];
+}): { status: EtsiValidationStatus; subIndication?: EtsiSubIndication } {
+    if (input.valid) {
+        return { status: 'TOTAL_PASSED' };
+    }
+    // 1. Format / structural / post-signature modification failures (checked BEFORE integrity/crypto fallback)
+    if (
+        !input.coversWholeDocument ||
+        input.errors.some(
+            (e) =>
+                e.includes('CMS parsing error') ||
+                e.includes('ByteRange') ||
+                e.includes('SHALL NOT') ||
+                e.includes('forbidden') ||
+                e.includes('DocMDP') ||
+                e.includes('FieldMDP') ||
+                e.includes('modified in a later revision') ||
+                e.includes('Unsigned incremental update'),
+        )
+    ) {
+        return { status: 'TOTAL_FAILED', subIndication: 'FORMAT_FAILURE' };
+    }
+    // 2. Cryptographic algorithm constraints (weak hash/key)
+    if (input.errors.some((e) => e.includes('Weak SHA-1') || e.includes('weak SHA-1'))) {
+        return { status: 'INDETERMINATE', subIndication: 'CRYPTO_CONSTRAINTS_FAILURE' };
+    }
+    // 3. Digest / cryptographic signature verification failures
+    if (!input.integrityValid) {
+        return { status: 'TOTAL_FAILED', subIndication: 'HASH_FAILURE' };
+    }
+    if (!input.cryptoValid) {
+        return { status: 'TOTAL_FAILED', subIndication: 'SIG_CRYPTO_FAILURE' };
+    }
+    // 4. Revocation
+    if (input.errors.some((e) => e.includes('is REVOKED'))) {
+        return { status: 'TOTAL_FAILED', subIndication: 'REVOKED' };
+    }
+    // 5. Trust chain
+    if (input.chainTrusted === false || input.errors.some((e) => e.includes('No trustedCertificates'))) {
+        return { status: 'INDETERMINATE', subIndication: 'NO_CERTIFICATE_CHAIN_FOUND' };
+    }
+    // 6. Validity window
+    if (
+        input.signerCertInfo?.expiredAtValidationTime ||
+        input.signerCertInfo?.notYetValidAtValidationTime
+    ) {
+        return { status: 'INDETERMINATE', subIndication: 'OUT_OF_BOUNDS_NO_POE' };
+    }
+    return { status: 'INDETERMINATE', subIndication: 'GENERIC' };
+}
+
 function buildCertInfo(
     cert: ParsedCertificate,
     refDate: Date,
@@ -815,6 +1031,8 @@ function buildCertInfo(
         fingerprint256: cert.fingerprint256,
         expiredAtValidationTime: refDate.getTime() > cert.validTo.getTime(),
         notYetValidAtValidationTime: refDate.getTime() < cert.validFrom.getTime(),
+        qcStatements: cert.qcStatements,
+        eidasQualification: classifyEidasQualification(cert),
     };
 }
 

@@ -9,11 +9,17 @@ import {
     encodeOid,
     encodeSequence,
     encodeSet,
+    encodeTlv,
 } from '../asn1/der.js';
 import { OID, hashByteLength, hashNameToOid, type HashAlgorithmName } from '../asn1/oids.js';
 import { buildEssCertIdV2, parseCertificate, type ParsedCertificate } from '../asn1/x509.js';
 import { PadesError } from '../errors.js';
-import type { SignatureAlgorithm, Signer } from '../pades/types.js';
+import type {
+    CommitmentType,
+    SignatureAlgorithm,
+    SignaturePolicyOptions,
+    Signer,
+} from '../pades/types.js';
 import { parseCmsSignedData, verifyCmsCrypto } from './parser.js';
 
 export interface BuildPadesCmsOptions {
@@ -46,12 +52,16 @@ export interface BuildPadesCmsResult {
     embeddedCertsDer: Buffer[];
 }
 
-function inferSignatureAlgorithm(cert: ParsedCertificate): SignatureAlgorithm {
+export function inferSignatureAlgorithm(cert: ParsedCertificate): SignatureAlgorithm {
     const keyType = cert.x509.publicKey.asymmetricKeyType;
     if (keyType === 'ec') return 'ecdsa';
     if (keyType === 'rsa-pss') return 'rsa-pss';
     if (keyType === 'rsa') return 'rsa-pkcs1v15';
-    throw new Error(`Unsupported signer certificate public key type: ${String(keyType)}`);
+    if (keyType === 'ed25519') return 'ed25519';
+    if (keyType === 'ed448') return 'ed448';
+    throw new PadesError(`Unsupported signer certificate public key type: ${String(keyType)}`, {
+        code: 'UNSUPPORTED_ALGORITHM',
+    });
 }
 
 function encodeSignatureAlgorithmIdentifier(
@@ -59,6 +69,14 @@ function encodeSignatureAlgorithmIdentifier(
     hashAlg: HashAlgorithmName,
     pssSaltLength?: number,
 ): { der: Buffer; oid: string; paramsDer?: Buffer } {
+    if (sigAlg === 'ed25519') {
+        // RFC 8419 §3.1: Ed25519 AlgorithmIdentifier MUST omit parameters
+        return { der: encodeAlgorithmIdentifier(OID.ED25519, null), oid: OID.ED25519 };
+    }
+    if (sigAlg === 'ed448') {
+        // RFC 8419 §3.1: Ed448 AlgorithmIdentifier MUST omit parameters
+        return { der: encodeAlgorithmIdentifier(OID.ED448, null), oid: OID.ED448 };
+    }
     if (sigAlg === 'rsa-pkcs1v15') {
         const oid =
             hashAlg === 'sha256'
@@ -102,6 +120,47 @@ function encodeSignatureAlgorithmIdentifier(
 
 function encodeAttribute(oid: string, values: Buffer[]): Buffer {
     return encodeSequence([encodeOid(oid), encodeSet(values)]);
+}
+
+const COMMITMENT_TYPE_OIDS: Record<string, string> = {
+    proofOfOrigin: OID.COMMITMENT_PROOF_OF_ORIGIN,
+    proofOfReceipt: OID.COMMITMENT_PROOF_OF_RECEIPT,
+    proofOfDelivery: OID.COMMITMENT_PROOF_OF_DELIVERY,
+    proofOfSender: OID.COMMITMENT_PROOF_OF_SENDER,
+    proofOfApproval: OID.COMMITMENT_PROOF_OF_APPROVAL,
+    proofOfCreation: OID.COMMITMENT_PROOF_OF_CREATION,
+};
+
+function resolveCommitmentTypeOid(commitment: CommitmentType): string {
+    return COMMITMENT_TYPE_OIDS[commitment] ?? commitment;
+}
+
+/**
+ * Encodes RFC 5126 / ETSI EN 319 122-1 SignaturePolicyId (PAdES-EPES).
+ */
+function encodeSignaturePolicyAttribute(policy: SignaturePolicyOptions): Buffer {
+    const policyHashAlg = policy.hashAlgorithm ?? 'sha256';
+    const sigPolicyHash = encodeSequence([
+        encodeAlgorithmIdentifier(hashNameToOid(policyHashAlg), null),
+        encodeOctetString(policy.hashValue),
+    ]);
+    const fields: Buffer[] = [encodeOid(policy.oid), sigPolicyHash];
+    if (policy.qualifierUri) {
+        const spUriQualifier = encodeSequence([
+            encodeOid(OID.SIGNATURE_POLICY_SPURI),
+            encodeTlv(TAG.IA5_STRING, Buffer.from(policy.qualifierUri, 'ascii')),
+        ]);
+        fields.push(encodeSequence([spUriQualifier]));
+    }
+    return encodeAttribute(OID.SIGNATURE_POLICY_ID, [encodeSequence(fields)]);
+}
+
+/**
+ * Encodes RFC 5126 / ETSI EN 319 122-1 CommitmentTypeIndication.
+ */
+function encodeCommitmentTypeAttribute(commitment: CommitmentType): Buffer {
+    const oid = resolveCommitmentTypeOid(commitment);
+    return encodeAttribute(OID.COMMITMENT_TYPE_INDICATION, [encodeSequence([encodeOid(oid)])]);
 }
 
 /**
@@ -164,6 +223,10 @@ export interface PreparePadesCmsOptions {
     signatureAlgorithm?: SignatureAlgorithm;
     /** Optional RSA-PSS salt length in bytes */
     pssSaltLength?: number;
+    /** Optional ETSI EN 319 142-1 signature-policy-identifier (PAdES-EPES) */
+    signaturePolicy?: SignaturePolicyOptions;
+    /** Optional ETSI EN 319 142-1 commitment-type-indication */
+    commitmentType?: CommitmentType;
 }
 
 export interface PreparedPadesCms {
@@ -201,6 +264,18 @@ export interface AssemblePadesCmsOptions {
 export function preparePadesSignedAttrs(options: PreparePadesCmsOptions): PreparedPadesCms {
     const { documentDigest, hashAlgorithm, signerCert, pssSaltLength } = options;
     const signatureAlgorithm = options.signatureAlgorithm ?? inferSignatureAlgorithm(signerCert);
+    if (signatureAlgorithm === 'ed25519' && hashAlgorithm !== 'sha512') {
+        throw new PadesError(
+            `Ed25519 requires hashAlgorithm="sha512" per RFC 8419 §3.1 (got "${hashAlgorithm}")`,
+            { code: 'UNSUPPORTED_ALGORITHM' },
+        );
+    }
+    if (signatureAlgorithm === 'ed448') {
+        throw new PadesError(
+            'Ed448 signing requires SHAKE256 (RFC 8419 §3.2), which is not yet supported for PDF signing; use Ed25519, ECDSA, or RSA',
+            { code: 'UNSUPPORTED_ALGORITHM' },
+        );
+    }
     // RFC 5754 §2: SHA-2 digest AlgorithmIdentifiers in CMS MUST omit parameters (absent, not NULL)
     const digestAlgId = encodeAlgorithmIdentifier(hashNameToOid(hashAlgorithm), null);
     // RFC 8017 §9.2 (EMSA-PKCS1-v1_5): DigestInfo MUST include explicit ASN.1 NULL parameter for PKCS#11 / HSM
@@ -218,6 +293,12 @@ export function preparePadesSignedAttrs(options: PreparePadesCmsOptions): Prepar
     const attrSigningCertV2 = encodeAttribute(OID.SIGNING_CERTIFICATE_V2, [signingCertificateV2]);
 
     const signedAttrsList = [attrContentType, attrMessageDigest, attrSigningCertV2];
+    if (options.signaturePolicy) {
+        signedAttrsList.push(encodeSignaturePolicyAttribute(options.signaturePolicy));
+    }
+    if (options.commitmentType) {
+        signedAttrsList.push(encodeCommitmentTypeAttribute(options.commitmentType));
+    }
     const signedAttrsSetDer = encodeSet(signedAttrsList, true);
     const sortedAttrsContent = Buffer.concat(
         [...signedAttrsList].sort((a, b) => Buffer.compare(a, b)),

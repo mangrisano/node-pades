@@ -4,6 +4,7 @@ export const OID = {
     SHA256: '2.16.840.1.101.3.4.2.1',
     SHA384: '2.16.840.1.101.3.4.2.2',
     SHA512: '2.16.840.1.101.3.4.2.3',
+    SHAKE256: '2.16.840.1.101.3.4.2.12',
 
     // Public key & signature algorithms
     RSA_ENCRYPTION: '1.2.840.113549.1.1.1',
@@ -21,6 +22,8 @@ export const OID = {
     ECDSA_WITH_SHA256: '1.2.840.10045.4.3.2',
     ECDSA_WITH_SHA384: '1.2.840.10045.4.3.3',
     ECDSA_WITH_SHA512: '1.2.840.10045.4.3.4',
+    ED25519: '1.3.101.112',
+    ED448: '1.3.101.113',
 
     // CMS ContentTypes
     DATA: '1.2.840.113549.1.7.1',
@@ -34,6 +37,15 @@ export const OID = {
     SIGNING_CERTIFICATE: '1.2.840.113549.1.9.16.2.12',
     SIGNING_CERTIFICATE_V2: '1.2.840.113549.1.9.16.2.47',
     SIGNATURE_TIMESTAMP_TOKEN: '1.2.840.113549.1.9.16.2.14',
+    SIGNATURE_POLICY_ID: '1.2.840.113549.1.9.16.2.15',
+    SIGNATURE_POLICY_SPURI: '1.2.840.113549.1.9.16.5.1',
+    COMMITMENT_TYPE_INDICATION: '1.2.840.113549.1.9.16.2.16',
+    COMMITMENT_PROOF_OF_ORIGIN: '1.2.840.113549.1.9.16.6.1',
+    COMMITMENT_PROOF_OF_RECEIPT: '1.2.840.113549.1.9.16.6.2',
+    COMMITMENT_PROOF_OF_DELIVERY: '1.2.840.113549.1.9.16.6.3',
+    COMMITMENT_PROOF_OF_SENDER: '1.2.840.113549.1.9.16.6.4',
+    COMMITMENT_PROOF_OF_APPROVAL: '1.2.840.113549.1.9.16.6.5',
+    COMMITMENT_PROOF_OF_CREATION: '1.2.840.113549.1.9.16.6.6',
     CONTENT_HINTS: '1.2.840.113549.1.9.16.2.4',
     CONTENT_IDENTIFIER: '1.2.840.113549.1.9.16.2.7',
     CONTENT_REFERENCE: '1.2.840.113549.1.9.16.2.10',
@@ -47,8 +59,18 @@ export const OID = {
     AUTHORITY_KEY_IDENTIFIER: '2.5.29.35',
     EXTENDED_KEY_USAGE: '2.5.29.37',
     AUTHORITY_INFO_ACCESS: '1.3.6.1.5.5.7.1.1',
+    QC_STATEMENTS: '1.3.6.1.5.5.7.1.3',
+    CRL_REASON: '2.5.29.21',
     AD_OCSP: '1.3.6.1.5.5.7.48.1',
     AD_CA_ISSUERS: '1.3.6.1.5.5.7.48.2',
+
+    // ETSI EN 319 412-5 eIDAS QCStatements
+    ETSI_QCS_COMPLIANCE: '0.4.0.1862.1.1',
+    ETSI_QCS_SSCD: '0.4.0.1862.1.4',
+    ETSI_QCS_TYPE: '0.4.0.1862.1.6',
+    ETSI_QCT_ESIGN: '0.4.0.1862.1.6.1',
+    ETSI_QCT_ESEAL: '0.4.0.1862.1.6.2',
+    ETSI_QCT_WEB: '0.4.0.1862.1.6.3',
 
     // Extended Key Usage purposes
     EKU_TIME_STAMPING: '1.3.6.1.5.5.7.3.8',
@@ -61,8 +83,9 @@ export const OID = {
 } as const;
 
 export type HashAlgorithmName = 'sha256' | 'sha384' | 'sha512';
+export type CmsHashAlgorithmName = HashAlgorithmName | 'sha1' | 'shake256';
 
-export function hashNameToOid(hash: HashAlgorithmName | 'sha1'): string {
+export function hashNameToOid(hash: CmsHashAlgorithmName): string {
     switch (hash) {
         case 'sha1':
             return OID.SHA1;
@@ -72,10 +95,12 @@ export function hashNameToOid(hash: HashAlgorithmName | 'sha1'): string {
             return OID.SHA384;
         case 'sha512':
             return OID.SHA512;
+        case 'shake256':
+            return OID.SHAKE256;
     }
 }
 
-export function oidToHashName(oid: string): HashAlgorithmName | 'sha1' | undefined {
+export function oidToHashName(oid: string): CmsHashAlgorithmName | undefined {
     switch (oid) {
         case OID.SHA1:
             return 'sha1';
@@ -85,12 +110,14 @@ export function oidToHashName(oid: string): HashAlgorithmName | 'sha1' | undefin
             return 'sha384';
         case OID.SHA512:
             return 'sha512';
+        case OID.SHAKE256:
+            return 'shake256';
         default:
             return undefined;
     }
 }
 
-export function hashByteLength(hash: HashAlgorithmName | 'sha1'): number {
+export function hashByteLength(hash: CmsHashAlgorithmName): number {
     switch (hash) {
         case 'sha1':
             return 20;
@@ -99,6 +126,7 @@ export function hashByteLength(hash: HashAlgorithmName | 'sha1'): number {
         case 'sha384':
             return 48;
         case 'sha512':
+        case 'shake256':
             return 64;
     }
 }

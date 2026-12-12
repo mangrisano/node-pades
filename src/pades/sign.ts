@@ -43,7 +43,12 @@ const DEFAULT_DOC_TIMESTAMP_LENGTH = 12288;
  * and returns the prepared PDF, JSON-serializable `state`, and `toBeSigned` hashes without calling any remote signer.
  */
 export function prepareSignature(pdf: Buffer, options: PrepareSignatureOptions): PrepareSignatureResult {
-    const hashAlgorithm = options.hashAlgorithm ?? 'sha256';
+    const signerCert = parseCertificate(options.certificate);
+    // RFC 8419 §3.1: Ed25519 uses SHA-512 for SignedAttributes digest by default
+    const isEd25519 =
+        options.signatureAlgorithm === 'ed25519' ||
+        (!options.signatureAlgorithm && signerCert.x509.publicKey.asymmetricKeyType === 'ed25519');
+    const hashAlgorithm = options.hashAlgorithm ?? (isEd25519 ? 'sha512' : 'sha256');
     const signatureLength = options.signatureLength ?? DEFAULT_SIGNATURE_LENGTH;
     const signerIdentifier = options.signerIdentifier ?? 'issuerAndSerialNumber';
 
@@ -57,7 +62,6 @@ export function prepareSignature(pdf: Buffer, options: PrepareSignatureOptions):
         ? options.fieldName!
         : resolveUniqueFieldName(options.fieldName, existingNames, 'Signature');
 
-    const signerCert = parseCertificate(options.certificate);
     const minEstimatedCmsSize = signerCert.rawDer.length + (options.reserveTsaSpace ? 2048 : 512);
     if (signatureLength < minEstimatedCmsSize) {
         throw new PadesError(
@@ -68,10 +72,12 @@ export function prepareSignature(pdf: Buffer, options: PrepareSignatureOptions):
     }
 
     const signingDate = options.signingDate ?? new Date();
+    // ETSI EN 319 142-1 Table 1: /Reason SHALL NOT be present when commitment-type-indication is used
+    const effectiveReason = options.commitmentType ? undefined : options.reason;
     const defaultVisibleLines = buildDefaultVisibleTextLines(
         options.name ?? extractCommonName(signerCert.subject),
         signingDate,
-        options.reason,
+        effectiveReason,
         options.location,
     );
 
@@ -80,7 +86,7 @@ export function prepareSignature(pdf: Buffer, options: PrepareSignatureOptions):
         subFilter: 'ETSI.CAdES.detached',
         fieldName,
         signatureLength,
-        reason: options.reason,
+        reason: effectiveReason,
         location: options.location,
         contactInfo: options.contactInfo,
         name: options.name,
@@ -101,6 +107,8 @@ export function prepareSignature(pdf: Buffer, options: PrepareSignatureOptions):
         signerCert,
         signatureAlgorithm: options.signatureAlgorithm,
         pssSaltLength: options.pssSaltLength,
+        signaturePolicy: options.signaturePolicy,
+        commitmentType: options.commitmentType,
     });
 
     const preparedPdfSha256 = createHash('sha256').update(prepared.buffer).digest('hex');
@@ -116,6 +124,15 @@ export function prepareSignature(pdf: Buffer, options: PrepareSignatureOptions):
         signatureAlgorithm: cmsPrep.signatureAlgorithm,
         signerIdentifier,
         pssSaltLength: cmsPrep.pssSaltLength,
+        signaturePolicy: options.signaturePolicy
+            ? {
+                  oid: options.signaturePolicy.oid,
+                  hashAlgorithm: options.signaturePolicy.hashAlgorithm ?? 'sha256',
+                  hashValueBase64: options.signaturePolicy.hashValue.toString('base64'),
+                  qualifierUri: options.signaturePolicy.qualifierUri,
+              }
+            : undefined,
+        commitmentType: options.commitmentType,
         signerCertDerBase64: signerCert.rawDer.toString('base64'),
         signedAttrsSetDerBase64: cmsPrep.signedAttrsSetDer.toString('base64'),
         signedAttrsImplicit0Base64: cmsPrep.signedAttrsImplicit0.toString('base64'),
@@ -209,6 +226,15 @@ export async function finalizeSignature(
         signerCert,
         signatureAlgorithm: state.signatureAlgorithm,
         pssSaltLength: state.pssSaltLength,
+        signaturePolicy: state.signaturePolicy
+            ? {
+                  oid: state.signaturePolicy.oid,
+                  hashAlgorithm: state.signaturePolicy.hashAlgorithm,
+                  hashValue: Buffer.from(state.signaturePolicy.hashValueBase64, 'base64'),
+                  qualifierUri: state.signaturePolicy.qualifierUri,
+              }
+            : undefined,
+        commitmentType: state.commitmentType,
     });
     const signedAttrsImplicit0 = Buffer.from(state.signedAttrsImplicit0Base64, 'base64');
     const signedAttrsSetDer = Buffer.from(state.signedAttrsSetDerBase64, 'base64');
@@ -345,6 +371,8 @@ export async function signPdf(pdf: Buffer, options: SignPdfOptions): Promise<Buf
         visible: options.visible,
         docMdpPermission: options.docMdpPermission,
         fieldMdp: options.fieldMdp,
+        signaturePolicy: options.signaturePolicy,
+        commitmentType: options.commitmentType,
         pdfA: options.pdfA,
         signatureLength: options.signatureLength,
         reserveTsaSpace: needsTsa,

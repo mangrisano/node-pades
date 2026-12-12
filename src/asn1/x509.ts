@@ -21,6 +21,15 @@ export interface ParsedKeyUsage {
     cRLSign: boolean;
 }
 
+export interface ParsedQcStatements {
+    /** id-etsi-qcs-QcCompliance (0.4.0.1862.1.1): EU qualified certificate under eIDAS */
+    isQualified: boolean;
+    /** id-etsi-qcs-QcSSCD (0.4.0.1862.1.4): private key resides in a QSCD */
+    isQscd: boolean;
+    /** id-etsi-qcs-QcType (0.4.0.1862.1.6): 'esign' | 'eseal' | 'web' */
+    qcTypes: Array<'esign' | 'eseal' | 'web'>;
+}
+
 export interface ParsedCertificate {
     rawDer: Buffer;
     x509: X509Certificate;
@@ -61,6 +70,8 @@ export interface ParsedCertificate {
     hasUnknownCriticalExtension: boolean;
     /** True if the certificate contains id-pkix-ocsp-nocheck (RFC 6960 §4.2.2.2.1) */
     hasOcspNoCheck: boolean;
+    /** Parsed ETSI EN 319 412-5 eIDAS QCStatements extension, if present */
+    qcStatements?: ParsedQcStatements;
     /** OCSP responder URLs from AIA extension */
     ocspUrls: string[];
     /** CA Issuers URLs from AIA extension */
@@ -130,6 +141,7 @@ export function parseCertificate(input: Buffer | string): ParsedCertificate {
     let extendedKeyUsageCritical = false;
     let hasUnknownCriticalExtension = false;
     let hasOcspNoCheck = false;
+    let qcStatements: ParsedQcStatements | undefined;
 
     const RECOGNIZED_EXTENSIONS = new Set<string>([
         OID.AUTHORITY_INFO_ACCESS,
@@ -139,6 +151,7 @@ export function parseCertificate(input: Buffer | string): ParsedCertificate {
         OID.BASIC_CONSTRAINTS,
         OID.KEY_USAGE,
         OID.EXTENDED_KEY_USAGE,
+        OID.QC_STATEMENTS,
         '2.5.29.17', // SubjectAltName
         '2.5.29.32', // CertificatePolicies
         OID.OCSP_NO_CHECK,
@@ -184,6 +197,8 @@ export function parseCertificate(input: Buffer | string): ParsedCertificate {
                     parseExtendedKeyUsage(valueNode.content, extendedKeyUsage);
                 } else if (extOid === OID.OCSP_NO_CHECK) {
                     hasOcspNoCheck = true;
+                } else if (extOid === OID.QC_STATEMENTS) {
+                    qcStatements = parseQcStatements(valueNode.content);
                 } else if (isCritical && !RECOGNIZED_EXTENSIONS.has(extOid)) {
                     hasUnknownCriticalExtension = true;
                 }
@@ -217,11 +232,43 @@ export function parseCertificate(input: Buffer | string): ParsedCertificate {
         extendedKeyUsageCritical,
         hasUnknownCriticalExtension,
         hasOcspNoCheck,
+        qcStatements,
         ocspUrls,
         caIssuersUrls,
         crlUrls,
         fingerprint256,
     };
+}
+
+function parseQcStatements(content: Buffer): ParsedQcStatements | undefined {
+    try {
+        const seq = decodeDer(content);
+        if (seq.tag !== TAG.SEQUENCE) return undefined;
+        let isQualified = false;
+        let isQscd = false;
+        const qcTypes: Array<'esign' | 'eseal' | 'web'> = [];
+
+        for (const stmt of seq.children) {
+            if (stmt.tag !== TAG.SEQUENCE || stmt.children.length < 1) continue;
+            const oid = decodeOid(stmt.children[0]!);
+            if (oid === OID.ETSI_QCS_COMPLIANCE) {
+                isQualified = true;
+            } else if (oid === OID.ETSI_QCS_SSCD) {
+                isQscd = true;
+            } else if (oid === OID.ETSI_QCS_TYPE && stmt.children[1]?.tag === TAG.SEQUENCE) {
+                for (const typeNode of stmt.children[1]!.children) {
+                    if (typeNode.tag !== TAG.OID) continue;
+                    const typeOid = decodeOid(typeNode);
+                    if (typeOid === OID.ETSI_QCT_ESIGN && !qcTypes.includes('esign')) qcTypes.push('esign');
+                    else if (typeOid === OID.ETSI_QCT_ESEAL && !qcTypes.includes('eseal')) qcTypes.push('eseal');
+                    else if (typeOid === OID.ETSI_QCT_WEB && !qcTypes.includes('web')) qcTypes.push('web');
+                }
+            }
+        }
+        return { isQualified, isQscd, qcTypes };
+    } catch {
+        return undefined;
+    }
 }
 
 function parseBasicConstraints(content: Buffer): { isCa: boolean; pathLenConstraint?: number } {
