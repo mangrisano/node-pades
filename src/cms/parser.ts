@@ -50,6 +50,12 @@ export interface ParsedCmsSignedData {
         signaturePolicyOid?: string;
         /** Commitment type OID (id-aa-ets-commitmentType), if present */
         commitmentTypeOid?: string;
+        /** Claimed signer roles from signer-attributes-v2, if present */
+        claimedRoles?: string[];
+        /** Content timestamp token DER (id-aa-ets-contentTimestamp), if present */
+        contentTimestampTokenDer?: Buffer;
+        /** True if unsignedAttrs contains id-aa-ets-sigPolicyStore */
+        hasSignaturePolicyStore?: boolean;
         essCertIdV2Hashes: Array<{ hashAlg?: CmsHashAlgorithmName; certHash: Buffer }>;
         essCertIdV1Hashes: Buffer[];
         signatureTimestampTokenDer?: Buffer;
@@ -142,6 +148,8 @@ export function parseCmsSignedData(cmsDer: Buffer): ParsedCmsSignedData {
     let signingTime: Date | undefined;
     let signaturePolicyOid: string | undefined;
     let commitmentTypeOid: string | undefined;
+    let claimedRoles: string[] | undefined;
+    let contentTimestampTokenDer: Buffer | undefined;
     const forbiddenPadesAttrOids: string[] = [];
     const FORBIDDEN_PADES_ATTR_OIDS = new Set<string>([
         OID.CONTENT_HINTS,
@@ -225,6 +233,42 @@ export function parseCmsSignedData(cmsDer: Buffer): ParsedCmsSignedData {
                 if (firstVal.tag === TAG.SEQUENCE && firstVal.children[0]?.tag === TAG.OID) {
                     commitmentTypeOid = decodeOid(firstVal.children[0]!);
                 }
+            } else if (attrOid === OID.CONTENT_TIMESTAMP) {
+                contentTimestampTokenDer = firstVal.bytes;
+            } else if (attrOid === OID.SIGNER_ATTRIBUTES_V2) {
+                // SignerAttributesV2 ::= SEQUENCE { claimedAttributes [0] EXPLICIT SEQUENCE OF Attribute, ... }
+                // Supports both DirectoryString (e.g. id-at-title 2.5.4.12) and RFC 5755 RoleSyntax (id-at-role 2.5.4.72)
+                if (firstVal.tag === TAG.SEQUENCE) {
+                    const roles: string[] = [];
+                    for (const item of firstVal.children) {
+                        if (item.tagClass === 2 && item.tagNumber === 0 && item.children[0]?.tag === TAG.SEQUENCE) {
+                            for (const cAttr of item.children[0]!.children) {
+                                if (cAttr.children.length < 2 || cAttr.children[1]?.tag !== TAG.SET) continue;
+                                const cOid = decodeOid(cAttr.children[0]!);
+                                for (const val of cAttr.children[1]!.children) {
+                                    if (
+                                        val.tag === TAG.UTF8_STRING ||
+                                        val.tag === TAG.PRINTABLE_STRING ||
+                                        val.tag === TAG.IA5_STRING
+                                    ) {
+                                        roles.push(val.content.toString('utf8'));
+                                    } else if (cOid === OID.CLAIMED_ROLE_ATTR && val.tag === TAG.SEQUENCE) {
+                                        // RoleSyntax ::= SEQUENCE { roleAuthority [0] OPTIONAL, roleName [1] GeneralName }
+                                        for (const rf of val.children) {
+                                            if (rf.tagClass === 2 && rf.tagNumber === 1) {
+                                                const gn = rf.children[0] ?? rf;
+                                                if (gn.content.length > 0) {
+                                                    roles.push(gn.content.toString('utf8'));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (roles.length > 0) claimedRoles = roles;
+                }
             }
         }
     }
@@ -235,6 +279,7 @@ export function parseCmsSignedData(cmsDer: Buffer): ParsedCmsSignedData {
     const signatureValue = decodeOctetString(si.children[siIdx++]!);
 
     let signatureTimestampTokenDer: Buffer | undefined;
+    let hasSignaturePolicyStore = false;
     if (si.children[siIdx]?.tagClass === 2 && si.children[siIdx]?.tagNumber === 1) {
         const unsignedAttrsNode = si.children[siIdx++]!;
         for (const attr of unsignedAttrsNode.children) {
@@ -243,6 +288,8 @@ export function parseCmsSignedData(cmsDer: Buffer): ParsedCmsSignedData {
             const valSet = attr.children[1]!;
             if (attrOid === OID.SIGNATURE_TIMESTAMP_TOKEN && valSet.children[0]) {
                 signatureTimestampTokenDer = valSet.children[0]!.bytes;
+            } else if (attrOid === OID.SIGNATURE_POLICY_STORE && valSet.children[0]) {
+                hasSignaturePolicyStore = true;
             }
         }
     }
@@ -282,6 +329,9 @@ export function parseCmsSignedData(cmsDer: Buffer): ParsedCmsSignedData {
             forbiddenPadesAttrOids,
             signaturePolicyOid,
             commitmentTypeOid,
+            claimedRoles,
+            contentTimestampTokenDer,
+            hasSignaturePolicyStore: hasSignaturePolicyStore || undefined,
             essCertIdV2Hashes,
             essCertIdV1Hashes,
             signatureTimestampTokenDer,
@@ -319,6 +369,12 @@ function isSignatureAlgorithmConsistent(
             return keyType === 'rsa' && digestAlg === 'sha384';
         case OID.SHA512_WITH_RSA:
             return keyType === 'rsa' && digestAlg === 'sha512';
+        case OID.RSASSA_PKCS1V15_WITH_SHA3_256:
+            return keyType === 'rsa' && digestAlg === 'sha3-256';
+        case OID.RSASSA_PKCS1V15_WITH_SHA3_384:
+            return keyType === 'rsa' && digestAlg === 'sha3-384';
+        case OID.RSASSA_PKCS1V15_WITH_SHA3_512:
+            return keyType === 'rsa' && digestAlg === 'sha3-512';
         case OID.RSASSA_PSS:
             return (keyType === 'rsa' || keyType === 'rsa-pss') && digestAlg !== 'shake256';
         case OID.EC_PUBLIC_KEY:
@@ -329,6 +385,12 @@ function isSignatureAlgorithmConsistent(
             return keyType === 'ec' && digestAlg === 'sha384';
         case OID.ECDSA_WITH_SHA512:
             return keyType === 'ec' && digestAlg === 'sha512';
+        case OID.ECDSA_WITH_SHA3_256:
+            return keyType === 'ec' && digestAlg === 'sha3-256';
+        case OID.ECDSA_WITH_SHA3_384:
+            return keyType === 'ec' && digestAlg === 'sha3-384';
+        case OID.ECDSA_WITH_SHA3_512:
+            return keyType === 'ec' && digestAlg === 'sha3-512';
         case OID.ED25519:
             // RFC 8419 §3.1: Ed25519 MUST use SHA-512
             return keyType === 'ed25519' && digestAlg === 'sha512';

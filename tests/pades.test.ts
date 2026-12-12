@@ -1478,6 +1478,162 @@ describe('node-pades', () => {
             (err: unknown) => err instanceof PadesError && err.code === 'CONFIGURATION_ERROR',
         );
     });
+
+    it('supports full PAdES conformance: signerAttributes, signaturePolicyStore, contentTimestamp, SHA-3, Ed448 (SHAKE256), and adbe.pkcs7.detached', async () => {
+        const { createHash, sign: cryptoSign } = await import('node:crypto');
+        const rsaSigner = createAsyncTestSigner({
+            certPem: pki.rsaSignerCertPem,
+            keyPem: pki.rsaSignerKeyPem,
+            chainPems: [pki.rootCertPem],
+        });
+
+        // 1. Table 1 optional attributes: signerAttributes (claimedRoles) + signaturePolicyStore + real contentTimestamp
+        const policyDoc = Buffer.from('Sample ETSI signature policy document');
+        const fullAttrsPdf = await signPdf(classicPdf, {
+            signer: rsaSigner,
+            level: 'B-T',
+            tsa,
+            includeContentTimestamp: true,
+            signaturePolicy: {
+                oid: '2.16.380.1.1.2',
+                hashAlgorithm: 'sha256',
+                hashValue: createHash('sha256').update(policyDoc).digest(),
+            },
+            signaturePolicyStore: {
+                oid: '2.16.380.1.1.2',
+                document: policyDoc,
+            },
+            signerAttributes: {
+                claimedRoles: ['Chief Legal Officer', 'Authorized Signatory'],
+            },
+        });
+        const fullAttrsRes = verifyPdf(fullAttrsPdf, { trustedCertificates: [pki.rootCertPem] });
+        expect(fullAttrsRes.valid).toBe(true);
+        expect(fullAttrsRes.status).toBe('TOTAL_PASSED');
+        expect(fullAttrsRes.signatures[0]!.claimedRoles).toEqual([
+            'Chief Legal Officer',
+            'Authorized Signatory',
+        ]);
+        expect(fullAttrsRes.signatures[0]!.hasContentTimestamp).toBe(true);
+        expect(fullAttrsRes.signatures[0]!.hasSignaturePolicyStore).toBe(true);
+
+        // Negative test: unrelated contentTimestamp token MUST fail verification
+        const badContentTsToken = await tsa.getTimestampToken(
+            createHash('sha256').update('wrong-content').digest(),
+            'sha256',
+        );
+        const badContentTsPdf = await signPdf(classicPdf, {
+            signer: rsaSigner,
+            level: 'B-B',
+            contentTimestampTokenDer: badContentTsToken,
+        });
+        const badContentTsRes = verifyPdf(badContentTsPdf, { trustedCertificates: [pki.rootCertPem] });
+        expect(badContentTsRes.valid).toBe(false);
+        expect(badContentTsRes.signatures[0]!.errors.some((e) => e.includes('Content timestamp invalid'))).toBe(true);
+
+        // 2. SHA-3 (sha3-256) with ECDSA (ETSI TS 119 312)
+        const ecSha3Signer = createAsyncTestSigner({
+            certPem: pki.ecSignerCertPem,
+            keyPem: pki.ecSignerKeyPem,
+            chainPems: [pki.rootCertPem],
+            signatureAlgorithm: 'ecdsa',
+        });
+        const sha3Pdf = await signPdf(classicPdf, {
+            signer: ecSha3Signer,
+            level: 'B-B',
+            hashAlgorithm: 'sha3-256',
+        });
+        const sha3Res = verifyPdf(sha3Pdf, { trustedCertificates: [pki.rootCertPem] });
+        expect(sha3Res.valid).toBe(true);
+        expect(sha3Res.status).toBe('TOTAL_PASSED');
+
+        // 3. Ed448 end-to-end signing & verification with SHAKE256 (RFC 8419 §3.2)
+        const ed448KeyPath = join(pki.dir, 'ed448.key');
+        const ed448CsrPath = join(pki.dir, 'ed448.csr');
+        const ed448CrtPath = join(pki.dir, 'ed448.crt');
+        execFileSync('openssl', ['genpkey', '-algorithm', 'ED448', '-out', ed448KeyPath], { stdio: 'pipe' });
+        execFileSync('openssl', ['req', '-new', '-key', ed448KeyPath, '-subj', '/CN=Marco Ed448', '-out', ed448CsrPath], {
+            stdio: 'pipe',
+        });
+        execFileSync(
+            'openssl',
+            [
+                'x509',
+                '-req',
+                '-in',
+                ed448CsrPath,
+                '-CA',
+                join(pki.dir, 'root.crt'),
+                '-CAkey',
+                join(pki.dir, 'root.key'),
+                '-CAcreateserial',
+                '-days',
+                '365',
+                '-extfile',
+                join(pki.dir, 'ca.cnf'),
+                '-extensions',
+                'v3_signer',
+                '-out',
+                ed448CrtPath,
+            ],
+            { stdio: 'pipe' },
+        );
+        const ed448Signer = {
+            getCertificate: () => readFileSync(ed448CrtPath, 'utf8'),
+            getCertificateChain: () => [pki.rootCertPem],
+            sign: async ({ signedAttrsDer }: { signedAttrsDer: Buffer }) =>
+                cryptoSign(null, signedAttrsDer, readFileSync(ed448KeyPath, 'utf8')),
+        };
+        const ed448Pdf = await signPdf(classicPdf, { signer: ed448Signer, level: 'B-B' });
+        const ed448Res = verifyPdf(ed448Pdf, { trustedCertificates: [pki.rootCertPem] });
+        expect(ed448Res.valid).toBe(true);
+        expect(ed448Res.status).toBe('TOTAL_PASSED');
+        expect(ed448Res.signatures[0]!.signerCertificate?.subject).toContain('Marco Ed448');
+
+        // 4. EN 319 142-2 adbe.pkcs7.detached profile
+        const pkcs7Pdf = await signPdf(classicPdf, {
+            signer: rsaSigner,
+            level: 'B-B',
+            subFilter: 'adbe.pkcs7.detached',
+        });
+        const pkcs7Res = verifyPdf(pkcs7Pdf, { trustedCertificates: [pki.rootCertPem] });
+        expect(pkcs7Res.valid).toBe(true);
+        expect(pkcs7Res.signatures[0]!.subFilter).toBe('adbe.pkcs7.detached');
+
+        // 5. EN 319 102-1 revocation freshness: expired CRL nextUpdate under requireRevocationData -> REVOCATION_OUT_OF_BOUNDS_NO_POE
+        const bltPdf = await signPdf(classicPdf, {
+            signer: rsaSigner,
+            level: 'B-LT',
+            tsa,
+            revocationProvider,
+        });
+        const afterCrlExpiry = new Date(Date.now() + 60 * 24 * 60 * 60 * 1000); // +60 days (CRL valid 30 days)
+        const staleRes = verifyPdf(bltPdf, {
+            trustedCertificates: [pki.rootCertPem],
+            validationDate: afterCrlExpiry,
+            requireRevocationData: true,
+        });
+        expect(staleRes.status).toBe('INDETERMINATE');
+        expect(staleRes.signatures[0]!.subIndication).toBe('REVOCATION_OUT_OF_BOUNDS_NO_POE');
+
+        // 6. Revoked embedded TSA certificate MUST map to INDETERMINATE / REVOKED_CA_NO_POE (flags preserved)
+        const goodSignerOcsp = createSignedOcspResponse(pki, pki.rsaSignerCertPem, 'good');
+        const revokedTsaOcsp = createSignedOcspResponse(pki, pki.tsaCertPem, 'revoked');
+        const revokedTsaPdf = await signPdf(classicPdf, {
+            signer: rsaSigner,
+            level: 'B-LT',
+            tsa,
+            revocationProvider: {
+                async collectValidationData(certs) {
+                    return { certs: [...certs, pki.rootCertDer], ocsps: [goodSignerOcsp, revokedTsaOcsp], crls: [] };
+                },
+            },
+        });
+        const revokedTsaRes = verifyPdf(revokedTsaPdf, { trustedCertificates: [pki.rootCertPem] });
+        expect(revokedTsaRes.valid).toBe(false);
+        expect(revokedTsaRes.signatures[0]!.status).toBe('INDETERMINATE');
+        expect(revokedTsaRes.signatures[0]!.subIndication).toBe('REVOKED_CA_NO_POE');
+    });
 });
 
 /** Builds a valid 2x2 RGBA 8-bit PNG in memory for visible signature image testing. */

@@ -12,7 +12,7 @@ import {
     encodeSequence,
     type DerNode,
 } from './der.js';
-import { OID, hashNameToOid, type HashAlgorithmName } from './oids.js';
+import { OID, hashNameToOid, type CmsHashAlgorithmName } from './oids.js';
 
 export interface ParsedKeyUsage {
     digitalSignature: boolean;
@@ -369,9 +369,12 @@ function parseCdpExtension(content: Buffer, crlUrls: string[]): void {
  */
 export function buildEssCertIdV2(
     cert: ParsedCertificate,
-    hashAlgorithm: HashAlgorithmName = 'sha256',
+    hashAlgorithm: CmsHashAlgorithmName = 'sha256',
 ): Buffer {
-    const certHash = createHash(hashAlgorithm).update(cert.rawDer).digest();
+    const certHash =
+        hashAlgorithm === 'shake256'
+            ? createHash('shake256', { outputLength: 64 }).update(cert.rawDer).digest()
+            : createHash(hashAlgorithm).update(cert.rawDer).digest();
     const items: Buffer[] = [];
     if (hashAlgorithm !== 'sha256') {
         // RFC 5754 §2: SHA-2 AlgorithmIdentifiers MUST omit parameters (absent, not NULL)

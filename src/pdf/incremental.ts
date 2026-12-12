@@ -32,8 +32,8 @@ const BYTERANGE_PLACEHOLDER = '[0 0000000000 0000000000 0000000000]';
 export interface PrepareSignatureOptions {
     /** /Type value: 'Sig' for PAdES signature, 'DocTimeStamp' for B-LTA document timestamp */
     type: 'Sig' | 'DocTimeStamp';
-    /** /SubFilter value: 'ETSI.CAdES.detached' or 'ETSI.RFC3161' */
-    subFilter: 'ETSI.CAdES.detached' | 'ETSI.RFC3161';
+    /** /SubFilter value: 'ETSI.CAdES.detached', 'adbe.pkcs7.detached', or 'ETSI.RFC3161' */
+    subFilter: 'ETSI.CAdES.detached' | 'adbe.pkcs7.detached' | 'ETSI.RFC3161';
     /** Unique signature field name (/T) */
     fieldName: string;
     /** Reserved byte length for the CMS/Timestamp DER (hex length = 2 * signatureLength) */

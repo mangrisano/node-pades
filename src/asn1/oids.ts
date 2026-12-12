@@ -4,6 +4,9 @@ export const OID = {
     SHA256: '2.16.840.1.101.3.4.2.1',
     SHA384: '2.16.840.1.101.3.4.2.2',
     SHA512: '2.16.840.1.101.3.4.2.3',
+    SHA3_256: '2.16.840.1.101.3.4.2.8',
+    SHA3_384: '2.16.840.1.101.3.4.2.9',
+    SHA3_512: '2.16.840.1.101.3.4.2.10',
     SHAKE256: '2.16.840.1.101.3.4.2.12',
 
     // Public key & signature algorithms
@@ -16,12 +19,18 @@ export const OID = {
     SHA256_WITH_RSA: '1.2.840.113549.1.1.11',
     SHA384_WITH_RSA: '1.2.840.113549.1.1.12',
     SHA512_WITH_RSA: '1.2.840.113549.1.1.13',
+    RSASSA_PKCS1V15_WITH_SHA3_256: '2.16.840.1.101.3.4.3.14',
+    RSASSA_PKCS1V15_WITH_SHA3_384: '2.16.840.1.101.3.4.3.15',
+    RSASSA_PKCS1V15_WITH_SHA3_512: '2.16.840.1.101.3.4.3.16',
     RSASSA_PSS: '1.2.840.113549.1.1.10',
     MGF1: '1.2.840.113549.1.1.8',
     EC_PUBLIC_KEY: '1.2.840.10045.2.1',
     ECDSA_WITH_SHA256: '1.2.840.10045.4.3.2',
     ECDSA_WITH_SHA384: '1.2.840.10045.4.3.3',
     ECDSA_WITH_SHA512: '1.2.840.10045.4.3.4',
+    ECDSA_WITH_SHA3_256: '2.16.840.1.101.3.4.3.10',
+    ECDSA_WITH_SHA3_384: '2.16.840.1.101.3.4.3.11',
+    ECDSA_WITH_SHA3_512: '2.16.840.1.101.3.4.3.12',
     ED25519: '1.3.101.112',
     ED448: '1.3.101.113',
 
@@ -40,6 +49,11 @@ export const OID = {
     SIGNATURE_POLICY_ID: '1.2.840.113549.1.9.16.2.15',
     SIGNATURE_POLICY_SPURI: '1.2.840.113549.1.9.16.5.1',
     COMMITMENT_TYPE_INDICATION: '1.2.840.113549.1.9.16.2.16',
+    CONTENT_TIMESTAMP: '1.2.840.113549.1.9.16.2.20',
+    SIGNER_ATTRIBUTES_V2: '0.4.0.19122.1.1',
+    SIGNATURE_POLICY_STORE: '0.4.0.19122.1.3',
+    TITLE_ATTR: '2.5.4.12',
+    CLAIMED_ROLE_ATTR: '2.5.4.72',
     COMMITMENT_PROOF_OF_ORIGIN: '1.2.840.113549.1.9.16.6.1',
     COMMITMENT_PROOF_OF_RECEIPT: '1.2.840.113549.1.9.16.6.2',
     COMMITMENT_PROOF_OF_DELIVERY: '1.2.840.113549.1.9.16.6.3',
@@ -82,7 +96,7 @@ export const OID = {
     OCSP_NO_CHECK: '1.3.6.1.5.5.7.48.1.5',
 } as const;
 
-export type HashAlgorithmName = 'sha256' | 'sha384' | 'sha512';
+export type HashAlgorithmName = 'sha256' | 'sha384' | 'sha512' | 'sha3-256' | 'sha3-384' | 'sha3-512';
 export type CmsHashAlgorithmName = HashAlgorithmName | 'sha1' | 'shake256';
 
 export function hashNameToOid(hash: CmsHashAlgorithmName): string {
@@ -95,6 +109,12 @@ export function hashNameToOid(hash: CmsHashAlgorithmName): string {
             return OID.SHA384;
         case 'sha512':
             return OID.SHA512;
+        case 'sha3-256':
+            return OID.SHA3_256;
+        case 'sha3-384':
+            return OID.SHA3_384;
+        case 'sha3-512':
+            return OID.SHA3_512;
         case 'shake256':
             return OID.SHAKE256;
     }
@@ -110,6 +130,12 @@ export function oidToHashName(oid: string): CmsHashAlgorithmName | undefined {
             return 'sha384';
         case OID.SHA512:
             return 'sha512';
+        case OID.SHA3_256:
+            return 'sha3-256';
+        case OID.SHA3_384:
+            return 'sha3-384';
+        case OID.SHA3_512:
+            return 'sha3-512';
         case OID.SHAKE256:
             return 'shake256';
         default:
@@ -122,10 +148,13 @@ export function hashByteLength(hash: CmsHashAlgorithmName): number {
         case 'sha1':
             return 20;
         case 'sha256':
+        case 'sha3-256':
             return 32;
         case 'sha384':
+        case 'sha3-384':
             return 48;
         case 'sha512':
+        case 'sha3-512':
         case 'shake256':
             return 64;
     }
