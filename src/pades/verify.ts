@@ -266,6 +266,20 @@ function verifyDocTimestampSignature(
     errors: string[],
     warnings: string[],
 ): SignatureVerificationDetail {
+    // ETSI EN 319 142-1 §5.4.3 / ISO 32000-2 §12.8.5: DocTimeStamp MUST NOT contain /M, /Reason, /Location, /ContactInfo, /Name, /Reference
+    if (
+        sig.signingDate !== undefined ||
+        sig.reason !== undefined ||
+        sig.location !== undefined ||
+        sig.contactInfo !== undefined ||
+        sig.name !== undefined ||
+        sig.hasReferenceEntry
+    ) {
+        errors.push(
+            'DocTimeStamp dictionary contains forbidden signature entries (/M, /Reason, /Location, /ContactInfo, /Name, or /Reference)',
+        );
+    }
+
     const tsRes = coverage.byteRangeGapValid
         ? verifyTimestampToken(sig.contentsDer, coverage.signedBytes, {
               allowWeakAlgorithms: ctx.options.allowWeakAlgorithms,
@@ -377,10 +391,28 @@ function verifyCmsPadesSignature(
             errors.push(`Unexpected CMS eContentType "${cms.encapContentTypeOid}" (expected id-data ${OID.DATA})`);
         }
 
-        if (cms.signerInfo.signingTime && sig.subFilter === 'ETSI.CAdES.detached') {
-            warnings.push(
-                'CMS signing-time attribute is present (discouraged/forbidden by ETSI EN 319 142-1 §6.3)',
-            );
+        // ETSI EN 319 142-1 Table 1 strict PAdES-B checks for ETSI.CAdES.detached
+        if (sig.subFilter === 'ETSI.CAdES.detached') {
+            if (cms.signerInfo.signingTime) {
+                errors.push(
+                    'CMS signing-time attribute is present (SHALL NOT be used in PAdES per ETSI EN 319 142-1 §6.3)',
+                );
+            }
+            if (cms.hasCrls) {
+                errors.push(
+                    'CMS SignedData contains crls field (SHALL NOT be used in PAdES per ETSI EN 319 142-1 §6.3; embed CRLs in /DSS)',
+                );
+            }
+            if (cms.signerInfo.forbiddenPadesAttrOids.length > 0) {
+                errors.push(
+                    `CMS contains forbidden PAdES attributes: ${cms.signerInfo.forbiddenPadesAttrOids.join(', ')}`,
+                );
+            }
+            if (sig.hasCertEntry) {
+                errors.push(
+                    'PDF signature dictionary contains /Cert entry (SHALL NOT be present for ETSI.CAdES.detached)',
+                );
+            }
         }
 
         // 1. Verify ByteRange digest against CMS messageDigest
@@ -830,6 +862,12 @@ function verifyCertChain(
     // Memoize failed (fingerprint, intermediatesBelow) pairs to prevent factorial DoS on cross-signed CA meshes (N2)
     const failedStates = new Set<string>();
 
+    const WEAK_CERT_SIG_OIDS = new Set<string>([OID.MD5_WITH_RSA, OID.SHA1_WITH_RSA]);
+    const isCertSigAlgStrong = (cert: ParsedCertificate): boolean => {
+        if (allowWeakAlgorithms) return true;
+        return !WEAK_CERT_SIG_OIDS.has(cert.signatureAlgorithmOid);
+    };
+
     const isTimeValid = (cert: ParsedCertificate): boolean => {
         if (!refDate || allowExpired) return true;
         const t = refDate.getTime();
@@ -850,9 +888,14 @@ function verifyCertChain(
             return false;
         }
         if (!allowWeakAlgorithms && !isPublicKeyStrongEnough(ca)) return false;
+        if (!isAnchor && !isCertSigAlgStrong(ca)) return false;
         if (!isAnchor && !isTimeValid(ca)) return false;
         return true;
     };
+
+    if (!isCertSigAlgStrong(leaf)) {
+        return undefined;
+    }
 
     const dfs = (
         current: ParsedCertificate,

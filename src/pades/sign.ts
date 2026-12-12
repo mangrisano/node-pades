@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { parseCertificate } from '../asn1/x509.js';
+import { parseCertificate, type ParsedCertificate } from '../asn1/x509.js';
 import { assemblePadesCms, preparePadesSignedAttrs } from '../cms/builder.js';
 import { parseCmsSignedData, verifyTimestampToken } from '../cms/parser.js';
 import { PadesError } from '../errors.js';
@@ -16,10 +16,12 @@ import {
     parsePdfDocument,
 } from '../pdf/parser.js';
 import { HttpRevocationProvider } from '../revocation/client.js';
+import { verifyCrlForCertificate, verifyOcspForCertificate } from '../revocation/verify.js';
 import { resolveTsaClient } from '../tsp/client.js';
 import type {
     AddDocTimestampOptions,
     AddLtvOptions,
+    ExtendLtaOptions,
     FinalizeSignatureOptions,
     PadesLevel,
     PreparedSignatureState,
@@ -258,6 +260,7 @@ export async function finalizeSignature(
                 revocationProvider: options.revocationProvider,
                 extraValidationData: options.extraValidationData,
                 strictLtv: options.strictLtv ?? true,
+                rejectRevoked: options.rejectRevoked,
             });
         } catch (err) {
             if (err instanceof PadesError) {
@@ -349,6 +352,7 @@ export async function signPdf(pdf: Buffer, options: SignPdfOptions): Promise<Buf
         revocationProvider: options.revocationProvider,
         extraValidationData: options.extraValidationData,
         strictLtv: options.strictLtv,
+        rejectRevoked: options.rejectRevoked,
         docTimestampLength: options.docTimestampLength,
     });
 }
@@ -413,6 +417,67 @@ export async function addLtv(pdf: Buffer, options: AddLtvOptions = {}): Promise<
         for (const o of sigOcsps) addUnique(allOcspsMap, o);
         for (const r of sigCrls) addUnique(allCrlsMap, r);
 
+        // Per-certificate LTV completeness & revocation status checks (ETSI EN 319 142-1 §5.4.2)
+        if (options.strictLtv || options.rejectRevoked) {
+            const parsedSigCerts = sigCerts
+                .map((der) => {
+                    try {
+                        return parseCertificate(der);
+                    } catch {
+                        return undefined;
+                    }
+                })
+                .filter((c): c is ParsedCertificate => c !== undefined);
+
+            const missingRevocation: string[] = [];
+            for (const cert of parsedSigCerts) {
+                if (cert.subjectDer.equals(cert.issuerDer) || cert.hasOcspNoCheck) continue;
+                const issuer = parsedSigCerts.find(
+                    (cand) =>
+                        cand.fingerprint256 !== cert.fingerprint256 &&
+                        cert.x509.checkIssued(cand.x509) &&
+                        cert.x509.verify(cand.x509.publicKey),
+                );
+                if (!issuer) {
+                    missingRevocation.push(`${cert.subject} (missing issuer)`);
+                    continue;
+                }
+                let statusFound: 'good' | 'revoked' | undefined;
+                for (const ocspDer of sigOcsps) {
+                    const r = verifyOcspForCertificate(ocspDer, cert, issuer);
+                    if (r?.signatureValid && r.status !== 'unknown') {
+                        statusFound = r.status;
+                        if (r.status === 'revoked') break;
+                    }
+                }
+                if (statusFound !== 'revoked') {
+                    for (const crlDer of sigCrls) {
+                        const r = verifyCrlForCertificate(crlDer, cert, issuer);
+                        if (r?.signatureValid && r.status !== 'unknown') {
+                            statusFound = r.status;
+                            if (r.status === 'revoked') break;
+                        }
+                    }
+                }
+                if (!statusFound) {
+                    missingRevocation.push(cert.subject);
+                } else if (statusFound === 'revoked' && options.rejectRevoked) {
+                    throw new PadesError(
+                        `Certificate "${cert.subject}" is REVOKED according to collected validation data`,
+                        { code: 'SIGNER_REVOKED' },
+                    );
+                }
+            }
+            if (options.strictLtv && missingRevocation.length > 0) {
+                throw new PadesError(
+                    `Incomplete PAdES B-LT/B-LTA validation data for signature "${sig.fieldName}": ` +
+                        `missing verified OCSP/CRL for [${missingRevocation.join(', ')}]. ` +
+                        'Provide a reachable revocationProvider, extraValidationData, or pass strictLtv: false.',
+                    { code: 'LTV_INCOMPLETE', retryable: true },
+                );
+            }
+        }
+
         // VRI key = uppercase SHA-1 of the signature's /Contents byte string (ETSI EN 319 142-1 §5.4.2.2)
         // Use full /Contents bytes for CAdES signatures (matching iText/Acrobat), trimmed DER for RFC 3161 DocTimeStamps
         const isDocTs = sig.type === 'DocTimeStamp' || sig.subFilter === 'ETSI.RFC3161';
@@ -441,11 +506,44 @@ export async function addLtv(pdf: Buffer, options: AddLtvOptions = {}): Promise<
         throw new PadesError(
             'Could not collect any OCSP or CRL revocation data for PAdES B-LT/B-LTA validation data (/DSS). ' +
                 'Provide a reachable revocationProvider, extraValidationData, or pass strictLtv: false.',
-            { code: 'REVOCATION_HTTP_ERROR', retryable: true },
+            { code: 'LTV_INCOMPLETE', retryable: true },
         );
     }
 
     return appendDssIncrementalUpdate(pdf, bundle, vriEntries);
+}
+
+/**
+ * Performs a compliant PAdES B-LTA archival renewal (ETSI EN 319 142-1 §5.4.3):
+ * 1. Embeds fresh `/DSS` + `/VRI` validation data for all existing signatures AND prior `DocTimeStamp`s.
+ * 2. Appends a new RFC 3161 `DocTimeStamp` covering the entire updated document.
+ */
+export async function extendLta(pdf: Buffer, options: ExtendLtaOptions): Promise<Buffer> {
+    const withLtv = await addLtv(pdf, {
+        revocationProvider: options.revocationProvider,
+        extraValidationData: options.extraValidationData,
+        strictLtv: options.strictLtv ?? true,
+    });
+    try {
+        return await addDocTimestamp(withLtv, {
+            tsa: options.tsa,
+            hashAlgorithm: options.hashAlgorithm,
+            signatureLength: options.signatureLength,
+        });
+    } catch (err) {
+        if (err instanceof PadesError) {
+            throw new PadesError(err.message, {
+                code: err.code,
+                retryable: err.retryable,
+                cause: err,
+                partialPdf: withLtv,
+            });
+        }
+        throw new PadesError(
+            `Failed to append archival DocTimeStamp during extendLta: ${err instanceof Error ? err.message : String(err)}`,
+            { code: 'TSA_HTTP_ERROR', retryable: true, cause: err, partialPdf: withLtv },
+        );
+    }
 }
 
 /**

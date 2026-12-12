@@ -35,6 +35,8 @@ export interface ParsedCertificate {
     subjectDer: Buffer;
     /** Raw DER of TBS.serialNumber INTEGER (including tag & length) */
     serialNumberDer: Buffer;
+    /** Certificate signatureAlgorithm OID (RFC 5280 §4.1.1.2) */
+    signatureAlgorithmOid: string;
     /** Raw DER of SubjectPublicKeyInfo */
     spkiDer: Buffer;
     /** Raw subjectPublicKey BIT STRING bytes (without unused-bits prefix) */
@@ -57,6 +59,8 @@ export interface ParsedCertificate {
     extendedKeyUsageCritical: boolean;
     /** True if the certificate contains any critical extension not recognized/enforced by this library (RFC 5280 §4.2) */
     hasUnknownCriticalExtension: boolean;
+    /** True if the certificate contains id-pkix-ocsp-nocheck (RFC 6960 §4.2.2.2.1) */
+    hasOcspNoCheck: boolean;
     /** OCSP responder URLs from AIA extension */
     ocspUrls: string[];
     /** CA Issuers URLs from AIA extension */
@@ -102,7 +106,9 @@ export function parseCertificate(input: Buffer | string): ParsedCertificate {
     }
 
     const serialNode = tbs.children[idx++]!;
-    /* signatureAlg */ idx++;
+    const sigAlgNode = tbs.children[idx++]!;
+    const signatureAlgorithmOid =
+        sigAlgNode?.children[0]?.tag === TAG.OID ? decodeOid(sigAlgNode.children[0]!) : '';
     const issuerNode = tbs.children[idx++]!;
     /* validity */ idx++;
     const subjectNode = tbs.children[idx++]!;
@@ -123,6 +129,7 @@ export function parseCertificate(input: Buffer | string): ParsedCertificate {
     const extendedKeyUsage: string[] = [];
     let extendedKeyUsageCritical = false;
     let hasUnknownCriticalExtension = false;
+    let hasOcspNoCheck = false;
 
     const RECOGNIZED_EXTENSIONS = new Set<string>([
         OID.AUTHORITY_INFO_ACCESS,
@@ -134,7 +141,7 @@ export function parseCertificate(input: Buffer | string): ParsedCertificate {
         OID.EXTENDED_KEY_USAGE,
         '2.5.29.17', // SubjectAltName
         '2.5.29.32', // CertificatePolicies
-        '1.3.6.1.5.5.7.48.1.5', // id-pkix-ocsp-nocheck
+        OID.OCSP_NO_CHECK,
     ]);
 
     // Look for [3] EXPLICIT extensions
@@ -175,6 +182,8 @@ export function parseCertificate(input: Buffer | string): ParsedCertificate {
                 } else if (extOid === OID.EXTENDED_KEY_USAGE) {
                     extendedKeyUsageCritical = isCritical;
                     parseExtendedKeyUsage(valueNode.content, extendedKeyUsage);
+                } else if (extOid === OID.OCSP_NO_CHECK) {
+                    hasOcspNoCheck = true;
                 } else if (isCritical && !RECOGNIZED_EXTENSIONS.has(extOid)) {
                     hasUnknownCriticalExtension = true;
                 }
@@ -195,6 +204,7 @@ export function parseCertificate(input: Buffer | string): ParsedCertificate {
         issuerDer: issuerNode.bytes,
         subjectDer: subjectNode.bytes,
         serialNumberDer: serialNode.bytes,
+        signatureAlgorithmOid,
         spkiDer: spkiNode.bytes,
         subjectPublicKeyBytes,
         subjectKeyIdentifier,
@@ -206,6 +216,7 @@ export function parseCertificate(input: Buffer | string): ParsedCertificate {
         extendedKeyUsage,
         extendedKeyUsageCritical,
         hasUnknownCriticalExtension,
+        hasOcspNoCheck,
         ocspUrls,
         caIssuersUrls,
         crlUrls,
@@ -316,7 +327,8 @@ export function buildEssCertIdV2(
     const certHash = createHash(hashAlgorithm).update(cert.rawDer).digest();
     const items: Buffer[] = [];
     if (hashAlgorithm !== 'sha256') {
-        items.push(encodeAlgorithmIdentifier(hashNameToOid(hashAlgorithm)));
+        // RFC 5754 §2: SHA-2 AlgorithmIdentifiers MUST omit parameters (absent, not NULL)
+        items.push(encodeAlgorithmIdentifier(hashNameToOid(hashAlgorithm), null));
     }
     items.push(encodeOctetString(certHash));
     // IssuerSerial ::= SEQUENCE { issuer GeneralNames, serialNumber CertificateSerialNumber }

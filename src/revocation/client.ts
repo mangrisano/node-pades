@@ -119,19 +119,27 @@ export class HttpRevocationProvider implements RevocationProvider {
         // 0. Follow AIA caIssuers URLs (RFC 5280 §4.2.2.1) to complete missing intermediate certs
         await this.fetchMissingCaIssuers(certMap, budget);
 
-        const parsedCerts = [...certMap.values()];
         const ocsps: Buffer[] = [];
         const crls: Buffer[] = [];
         const fetchedCrlUrls = new Set<string>();
+        const processedCerts = new Set<string>();
 
-        for (const cert of parsedCerts) {
+        // Queue allows adding delegated OCSP responder certs that lack id-pkix-ocsp-nocheck (ETSI EN 319 142-1 B-LT)
+        const queue: ParsedCertificate[] = [...certMap.values()];
+
+        while (queue.length > 0) {
+            const cert = queue.shift()!;
+            if (processedCerts.has(cert.fingerprint256)) continue;
+            processedCerts.add(cert.fingerprint256);
+
             // Skip self-signed root certificates
             if (cert.subjectDer.equals(cert.issuerDer)) {
                 continue;
             }
 
+            const allKnownCerts = [...certMap.values()];
             // Find issuer in the chain
-            const issuer = parsedCerts.find(
+            const issuer = allKnownCerts.find(
                 (candidate) =>
                     candidate.fingerprint256 !== cert.fingerprint256 &&
                     candidate.subjectDer.equals(cert.issuerDer),
@@ -163,6 +171,18 @@ export class HttpRevocationProvider implements RevocationProvider {
                             if (verified?.signatureValid && verified.status !== 'unknown') {
                                 ocsps.push(respDer);
                                 gotOcsp = true;
+                                // Embed delegated responder cert in /DSS /Certs and fetch its revocation unless ocsp-nocheck is set
+                                if (verified.responderCert) {
+                                    if (!certMap.has(verified.responderCert.fingerprint256)) {
+                                        certMap.set(verified.responderCert.fingerprint256, verified.responderCert);
+                                    }
+                                    if (
+                                        !verified.responderCert.hasOcspNoCheck &&
+                                        !processedCerts.has(verified.responderCert.fingerprint256)
+                                    ) {
+                                        queue.push(verified.responderCert);
+                                    }
+                                }
                                 break;
                             }
                         }

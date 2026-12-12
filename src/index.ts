@@ -5,6 +5,7 @@ export {
     finalizeSignature,
     addLtv,
     addDocTimestamp,
+    extendLta,
 } from './pades/sign.js';
 export { verifyPdf } from './pades/verify.js';
 export { PadesError, type PadesErrorCode, type PadesErrorOptions } from './errors.js';
@@ -31,6 +32,7 @@ export { parseCmsSignedData, verifyTimestampToken, type ParsedCmsSignedData, typ
 export type {
     AddDocTimestampOptions,
     AddLtvOptions,
+    ExtendLtaOptions,
     FinalizeSignatureOptions,
     HashAlgorithmName,
     HttpTsaOptions,

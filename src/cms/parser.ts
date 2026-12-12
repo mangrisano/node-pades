@@ -28,6 +28,8 @@ export interface ParsedCmsSignedData {
     encapContentTypeOid: string;
     encapContent?: Buffer;
     certificates: ParsedCertificate[];
+    /** True if SignedData contains a [1] crls field (forbidden by ETSI EN 319 142-1 for PAdES-B) */
+    hasCrls: boolean;
     signerInfo: {
         version: number;
         issuerDer?: Buffer;
@@ -42,6 +44,8 @@ export interface ParsedCmsSignedData {
         messageDigest?: Buffer;
         contentTypeAttrOid?: string;
         signingTime?: Date;
+        /** Any attribute OIDs forbidden by ETSI EN 319 142-1 Table 1 (e.g. content-hints/reference/identifier, signer-location) */
+        forbiddenPadesAttrOids: string[];
         essCertIdV2Hashes: Array<{ hashAlg?: HashAlgorithmName | 'sha1'; certHash: Buffer }>;
         essCertIdV1Hashes: Buffer[];
         signatureTimestampTokenDer?: Buffer;
@@ -92,7 +96,9 @@ export function parseCmsSignedData(cmsDer: Buffer): ParsedCmsSignedData {
         }
     }
     // Optional [1] crls
+    let hasCrls = false;
     if (signedData.children[idx]?.tagClass === 2 && signedData.children[idx]?.tagNumber === 1) {
+        hasCrls = signedData.children[idx]!.children.length > 0;
         idx++;
     }
 
@@ -130,6 +136,13 @@ export function parseCmsSignedData(cmsDer: Buffer): ParsedCmsSignedData {
     let messageDigest: Buffer | undefined;
     let contentTypeAttrOid: string | undefined;
     let signingTime: Date | undefined;
+    const forbiddenPadesAttrOids: string[] = [];
+    const FORBIDDEN_PADES_ATTR_OIDS = new Set<string>([
+        OID.CONTENT_HINTS,
+        OID.CONTENT_IDENTIFIER,
+        OID.CONTENT_REFERENCE,
+        OID.SIGNER_LOCATION,
+    ]);
     const essCertIdV2Hashes: Array<{ hashAlg?: HashAlgorithmName | 'sha1'; certHash: Buffer }> = [];
     const essCertIdV1Hashes: Buffer[] = [];
 
@@ -150,6 +163,9 @@ export function parseCmsSignedData(cmsDer: Buffer): ParsedCmsSignedData {
             const firstVal = valSet.children[0];
             if (!firstVal) continue;
 
+            if (FORBIDDEN_PADES_ATTR_OIDS.has(attrOid)) {
+                forbiddenPadesAttrOids.push(attrOid);
+            }
             if (attrOid === OID.MESSAGE_DIGEST) {
                 if (valSet.children.length !== 1) {
                     throw new Error('CMS message-digest attribute must have exactly 1 value (RFC 5652 §11.2)');
@@ -234,6 +250,7 @@ export function parseCmsSignedData(cmsDer: Buffer): ParsedCmsSignedData {
         encapContentTypeOid,
         encapContent,
         certificates,
+        hasCrls,
         signerInfo: {
             version,
             issuerDer,
@@ -248,6 +265,7 @@ export function parseCmsSignedData(cmsDer: Buffer): ParsedCmsSignedData {
             messageDigest,
             contentTypeAttrOid,
             signingTime,
+            forbiddenPadesAttrOids,
             essCertIdV2Hashes,
             essCertIdV1Hashes,
             signatureTimestampTokenDer,
@@ -591,11 +609,19 @@ export function verifyTimestampToken(
             }
         }
 
-        // 5. Check ESSCertIDv2 / ESSCertID binding on TSA certificate when present (RFC 3161 / RFC 5816)
-        if (
-            (cms.signerInfo.essCertIdV2Hashes.length > 0 || cms.signerInfo.essCertIdV1Hashes.length > 0) &&
-            !verifyEssCertId(cms, { allowWeakAlgorithms: options?.allowWeakAlgorithms })
-        ) {
+        // 5. RFC 3161 §2.4.1 / RFC 5816: TSA TimeStampToken MUST carry signing-certificate (v1) or signing-certificate-v2
+        const hasEssAttr =
+            cms.signerInfo.essCertIdV2Hashes.length > 0 || cms.signerInfo.essCertIdV1Hashes.length > 0;
+        if (!hasEssAttr) {
+            return {
+                valid: false,
+                tstInfo,
+                tsaCert: cms.signerCertificate,
+                error: 'Timestamp token is missing required signing-certificate / signing-certificate-v2 attribute (RFC 3161 §2.4.1)',
+            };
+        }
+        // RFC 5816 allows ESSCertID v1 (SHA-1 cert identifier) on TSA tokens
+        if (!verifyEssCertId(cms, { allowWeakAlgorithms: true })) {
             return {
                 valid: false,
                 tstInfo,

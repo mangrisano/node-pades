@@ -225,10 +225,16 @@ export interface SignPdfOptions {
      */
     pdfA?: boolean;
     /**
-     * When true (default for B-LT / B-LTA), throws `PadesError` (`REVOCATION_HTTP_ERROR`) if
-     * no revocation data (OCSP or CRL) could be collected for `/DSS`, preventing silent downgrade to B-T.
+     * When true (default for B-LT / B-LTA), throws `PadesError` (`LTV_INCOMPLETE`) if
+     * any non-root certificate in the signer or signature-timestamp TSA chain lacks verified
+     * OCSP or CRL revocation data in `/DSS`.
      */
     strictLtv?: boolean;
+    /**
+     * When true, throws `PadesError` (`SIGNER_REVOKED`, carrying `partialPdf`) if collected
+     * B-LT/B-LTA revocation data proves the signer or TSA certificate is already revoked.
+     */
+    rejectRevoked?: boolean;
 }
 
 export interface AddLtvOptions {
@@ -236,7 +242,30 @@ export interface AddLtvOptions {
     revocationProvider?: RevocationProvider;
     /** Extra certs / OCSP / CRL data to include in /DSS */
     extraValidationData?: Partial<ValidationDataBundle>;
-    /** When true, throws `PadesError` (`REVOCATION_HTTP_ERROR`) if zero OCSP/CRL revocation data was collected. */
+    /**
+     * When true, throws `PadesError` (`LTV_INCOMPLETE`) if any non-root certificate in the
+     * signature or TSA chain lacks verified OCSP or CRL revocation data.
+     */
+    strictLtv?: boolean;
+    /**
+     * When true, throws `PadesError` (`SIGNER_REVOKED`) if collected revocation data shows
+     * any signer or TSA certificate is revoked.
+     */
+    rejectRevoked?: boolean;
+}
+
+export interface ExtendLtaOptions {
+    /** TSA client or HTTP TSA configuration for the new archive DocTimeStamp */
+    tsa: TsaClient | HttpTsaOptions;
+    /** Revocation provider for collecting fresh OCSP/CRL data for all existing signatures & DocTimeStamps */
+    revocationProvider?: RevocationProvider;
+    /** Extra pre-collected validation data to merge into /DSS */
+    extraValidationData?: Partial<ValidationDataBundle>;
+    /** Hash algorithm for the new archive DocTimeStamp (default: 'sha256') */
+    hashAlgorithm?: HashAlgorithmName;
+    /** Reserved byte size for the new DocTimeStamp placeholder (default: 12288) */
+    signatureLength?: number;
+    /** Enforce per-certificate LTV completeness before appending the archive DocTimeStamp (default: true) */
     strictLtv?: boolean;
 }
 
@@ -328,8 +357,10 @@ export interface FinalizeSignatureOptions {
     revocationProvider?: RevocationProvider;
     /** Extra pre-collected validation data to embed in /DSS */
     extraValidationData?: Partial<ValidationDataBundle>;
-    /** Fail with PadesError if zero OCSP/CRL revocation data is collected for B-LT/B-LTA (default: true) */
+    /** Fail with PadesError('LTV_INCOMPLETE') if any non-root signer/TSA cert lacks OCSP/CRL data (default: true) */
     strictLtv?: boolean;
+    /** Fail with PadesError('SIGNER_REVOKED') if collected revocation data proves signer/TSA cert is revoked */
+    rejectRevoked?: boolean;
     /** Reserved byte size for the B-LTA DocTimeStamp placeholder (default: 12288) */
     docTimestampLength?: number;
 }

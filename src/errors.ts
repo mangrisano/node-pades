@@ -12,6 +12,8 @@ export type PadesErrorCode =
     | 'INVALID_TIMESTAMP'
     | 'TSA_HTTP_ERROR'
     | 'REVOCATION_HTTP_ERROR'
+    | 'LTV_INCOMPLETE'
+    | 'SIGNER_REVOKED'
     | 'SSRF_BLOCKED'
     | 'RESPONSE_TOO_LARGE'
     | 'UNSUPPORTED_ALGORITHM'

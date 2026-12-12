@@ -26,7 +26,8 @@ export function buildTimeStampReq(
     hashAlgorithm: HashAlgorithmName,
     options?: { policyOid?: string; nonce?: Buffer; certReq?: boolean },
 ): Buffer {
-    const algId = encodeAlgorithmIdentifier(hashNameToOid(hashAlgorithm));
+    // RFC 5754 §2: SHA-2 AlgorithmIdentifiers MUST omit parameters (absent, not NULL)
+    const algId = encodeAlgorithmIdentifier(hashNameToOid(hashAlgorithm), null);
     const messageImprint = encodeSequence([algId, encodeOctetString(digest)]);
     const items: Buffer[] = [encodeInteger(1), messageImprint];
 
