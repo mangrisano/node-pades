@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { PadesError } from '../errors.js';
-import type { ValidationDataBundle, VisibleSignatureOptions } from '../pades/types.js';
+import type { FieldMdpOptions, ValidationDataBundle, VisibleSignatureOptions } from '../pades/types.js';
 import {
     buildEmptyAppearance,
     buildVisibleSignatureAppearance,
@@ -12,6 +12,7 @@ import {
     extractDictEntry,
     extractDssInfo,
     extractExistingSignatures,
+    findEmptySignatureField,
     formatPdfDate,
     getObjectBody,
     getPageDimensions,
@@ -24,6 +25,7 @@ import {
     type ParsedPdfDocument,
     type PdfRef,
 } from './parser.js';
+import { detectPdfAInfo } from './pdfa.js';
 
 const BYTERANGE_PLACEHOLDER = '[0 0000000000 0000000000 0000000000]';
 
@@ -45,6 +47,8 @@ export interface PrepareSignatureOptions {
     defaultVisibleTextLines?: string[];
     /** Optional ISO 32000-1 /DocMDP certification permission level (1, 2, or 3) */
     docMdpPermission?: 1 | 2 | 3;
+    /** Optional ISO 32000-1 /FieldMDP + /Lock field-locking policy */
+    fieldMdp?: FieldMdpOptions;
     /** Enables strict PDF/A-safe signing mode (ISO 19005-1/2/3) */
     pdfA?: boolean;
 }
@@ -109,6 +113,10 @@ export function prepareIncrementalSignature(
     }
     const targetPageRef = pages[pageIndex]!;
 
+    // Check whether `options.fieldName` targets a pre-existing EMPTY /FT /Sig field (ISO 32000-1 §12.7.4.5)
+    const existingEmptyField =
+        options.type === 'Sig' ? findEmptySignatureField(doc, options.fieldName) : undefined;
+
     const newObjects: PdfIndirectObject[] = [];
 
     // Resolve visible signature coordinates into PDF bottom-left points (accounting for page /Rotate)
@@ -166,13 +174,20 @@ export function prepareIncrementalSignature(
             Number(pdfW.toFixed(2)),
             Number(pdfH.toFixed(2)),
         ];
+    } else if (existingEmptyField?.rect) {
+        const [llx, lly, urx, ury] = existingEmptyField.rect;
+        const w = Math.abs(urx - llx);
+        const h = Math.abs(ury - lly);
+        if (w > 0 && h > 0) {
+            appearanceBoxSize = [Number(w.toFixed(2)), Number(h.toFixed(2))];
+            resolvedVisibleRect = [llx, lly, w, h];
+        }
     }
 
-    // Auto-detect PDF/A XMP marker (`pdfaid:part`) when options.pdfA is not explicitly specified
-    const detectedPdfA =
-        options.pdfA !== undefined
-            ? options.pdfA
-            : originalPdf.includes(Buffer.from('pdfaid:part', 'ascii'));
+    // Auto-detect PDF/A XMP metadata (UTF-8 & UTF-16) when options.pdfA is not explicitly specified
+    const pdfAInfo = detectPdfAInfo(doc);
+    const detectedPdfA = options.pdfA !== undefined ? options.pdfA : pdfAInfo.isPdfA;
+    const isPdfA1 = pdfAInfo.isPdfA && pdfAInfo.part === 1;
 
     // 1. Appearance stream (/AP /N) — visible appearance or empty Form XObject (ISO 19005 PDF/A compliance)
     let appearanceObjNum: number;
@@ -202,6 +217,7 @@ export function prepareIncrementalSignature(
         `/ByteRange ${BYTERANGE_PLACEHOLDER}`,
         `/Contents <${hexZeros}>`,
     ];
+    let lockDictStr: string | undefined;
     if (options.type === 'Sig') {
         if (options.signingDate) {
             sigEntries.push(`/M ${formatPdfDate(options.signingDate)}`);
@@ -218,12 +234,35 @@ export function prepareIncrementalSignature(
         if (options.name) {
             sigEntries.push(`/Name ${encodePdfTextString(options.name)}`);
         }
+
+        const sigRefs: string[] = [];
         if (options.docMdpPermission !== undefined) {
-            sigEntries.push(
-                `/Reference [<< /Type /SigRef /TransformMethod /DocMDP ` +
+            sigRefs.push(
+                `<< /Type /SigRef /TransformMethod /DocMDP ` +
                     `/TransformParams << /Type /TransformParams /P ${options.docMdpPermission} /V /1.2 >> ` +
-                    `/Data ${doc.rootRef.objNum} ${doc.rootRef.genNum} R >>]`,
+                    `/Data ${doc.rootRef.objNum} ${doc.rootRef.genNum} R >>`,
             );
+        }
+        if (options.fieldMdp) {
+            const { action, fields } = options.fieldMdp;
+            if ((action === 'Include' || action === 'Exclude') && (!fields || fields.length === 0)) {
+                throw new PadesError(
+                    `fieldMdp.action="${action}" requires a non-empty fieldMdp.fields array`,
+                    { code: 'CONFIGURATION_ERROR' },
+                );
+            }
+            const fieldsEntry =
+                fields && fields.length > 0
+                    ? ` /Fields [${fields.map((f) => encodePdfTextString(f)).join(' ')}]`
+                    : '';
+            sigRefs.push(
+                `<< /Type /SigRef /TransformMethod /FieldMDP ` +
+                    `/TransformParams << /Type /TransformParams /Action /${action}${fieldsEntry} /V /1.2 >> >>`,
+            );
+            lockDictStr = `<< /Type /SigFieldLock /Action /${action}${fieldsEntry} >>`;
+        }
+        if (sigRefs.length > 0) {
+            sigEntries.push(`/Reference [${sigRefs.join(' ')}]`);
         }
     }
     newObjects.push({
@@ -231,134 +270,182 @@ export function prepareIncrementalSignature(
         content: Buffer.from(`<<\n${sigEntries.join('\n')}\n>>`, 'latin1'),
     });
 
-    // 3. Signature Field + Widget Annotation (merged field/widget per ISO 32000-1 §12.7.4.5)
-    const widgetObjNum = allocateObjNum();
-    let rectStr = '[0 0 0 0]';
-    if (resolvedVisibleRect) {
-        const [x, y, w, h] = resolvedVisibleRect;
-        rectStr = `[${x} ${y} ${Number((x + w).toFixed(2))} ${Number((y + h).toFixed(2))}]`;
-    }
-    const widgetEntries: string[] = [
-        '/Type /Annot',
-        '/Subtype /Widget',
-        '/FT /Sig',
-        `/T ${encodePdfTextString(options.fieldName)}`,
-        `/V ${sigObjNum} 0 R`,
-        `/Rect ${rectStr}`,
-        '/F 132', // Print (4) + Locked (128)
-        `/P ${targetPageRef.objNum} ${targetPageRef.genNum} R`,
-    ];
-    if (appearanceObjNum !== undefined) {
-        widgetEntries.push(`/AP << /N ${appearanceObjNum} 0 R >>`);
-    }
-    newObjects.push({
-        objNum: widgetObjNum,
-        content: Buffer.from(`<<\n${widgetEntries.join('\n')}\n>>`, 'latin1'),
-    });
-
-    // 4. Update target Page /Annots to include the new widget
-    const pageBody = getObjectBody(doc, targetPageRef.objNum);
-    if (!pageBody) {
-        throw new Error(`Could not resolve target page object ${targetPageRef.objNum}`);
-    }
-    const existingAnnotsVal = extractDictEntry(pageBody, 'Annots');
-    let existingAnnotRefs: PdfRef[] = [];
-    if (existingAnnotsVal) {
-        const ref = parseRef(existingAnnotsVal);
-        const resolved = ref ? getObjectBody(doc, ref.objNum) : existingAnnotsVal;
-        if (resolved) {
-            existingAnnotRefs = parseRefArray(resolved);
+    // 3. Signature Field + Widget Annotation: either fill pre-existing empty /FT /Sig field OR create a new widget
+    if (existingEmptyField) {
+        let updatedFieldBody = setDictEntry(existingEmptyField.body, 'V', `${sigObjNum} 0 R`);
+        updatedFieldBody = setDictEntry(updatedFieldBody, 'AP', `<< /N ${appearanceObjNum} 0 R >>`);
+        if (lockDictStr) {
+            updatedFieldBody = setDictEntry(updatedFieldBody, 'Lock', lockDictStr);
         }
-    }
-    const updatedAnnotsArray =
-        '[' +
-        [...existingAnnotRefs.map((r) => `${r.objNum} ${r.genNum} R`), `${widgetObjNum} 0 R`].join(' ') +
-        ']';
-    const updatedPageBody = setDictEntry(pageBody, 'Annots', updatedAnnotsArray);
-    newObjects.push({
-        objNum: targetPageRef.objNum,
-        content: Buffer.from(updatedPageBody, 'latin1'),
-    });
+        newObjects.push({
+            objNum: existingEmptyField.objNum,
+            content: Buffer.from(updatedFieldBody, 'latin1'),
+        });
 
-    // 5. Update Catalog & AcroForm (preserving all existing fields for multi-signing)
-    const catalogBody = getObjectBody(doc, doc.rootRef.objNum);
-    if (!catalogBody) {
-        throw new Error(`Could not resolve Catalog object ${doc.rootRef.objNum}`);
-    }
-    const existingAcroVal = extractDictEntry(catalogBody, 'AcroForm');
-    let updatedCatalogBody = catalogBody;
-
-    if (existingAcroVal) {
-        const acroRef = parseRef(existingAcroVal);
-        const acroBody = acroRef ? getObjectBody(doc, acroRef.objNum) : existingAcroVal;
-        let catalogModified = false;
-        if (acroBody) {
-            const fieldsVal = extractDictEntry(acroBody, 'Fields');
-            let existingFieldRefs: PdfRef[] = [];
-            if (fieldsVal) {
-                const fRef = parseRef(fieldsVal);
-                const fResolved = fRef ? getObjectBody(doc, fRef.objNum) : fieldsVal;
-                if (fResolved) {
-                    existingFieldRefs = parseRefArray(fResolved);
+        // Update Catalog only if /Perms or /Extensions needs updating (no AcroForm /Fields or Page /Annots change!)
+        const catalogBody = getObjectBody(doc, doc.rootRef.objNum);
+        if (catalogBody) {
+            let updatedCatalogBody = catalogBody;
+            let catalogModified = false;
+            if (!isPdfA1) {
+                const withExt = mergeEsicExtension(doc, updatedCatalogBody, 2);
+                if (withExt !== updatedCatalogBody) {
+                    updatedCatalogBody = withExt;
+                    catalogModified = true;
                 }
             }
-            const newFieldsArr =
-                '[' +
-                [...existingFieldRefs.map((r) => `${r.objNum} ${r.genNum} R`), `${widgetObjNum} 0 R`].join(' ') +
-                ']';
-            let updatedAcro = setDictEntry(acroBody, 'Fields', newFieldsArr);
-            updatedAcro = setDictEntry(updatedAcro, 'SigFlags', '3');
-
-            if (acroRef) {
-                newObjects.push({
-                    objNum: acroRef.objNum,
-                    content: Buffer.from(updatedAcro, 'latin1'),
-                });
-            } else {
-                updatedCatalogBody = setDictEntry(updatedCatalogBody, 'AcroForm', updatedAcro);
+            if (options.docMdpPermission !== undefined) {
+                const existingPerms = resolveValue(doc, extractDictEntry(updatedCatalogBody, 'Perms'));
+                const mergedPerms =
+                    existingPerms && existingPerms.trim().startsWith('<<')
+                        ? setDictEntry(existingPerms, 'DocMDP', `${sigObjNum} 0 R`)
+                        : `<< /DocMDP ${sigObjNum} 0 R >>`;
+                updatedCatalogBody = setDictEntry(updatedCatalogBody, 'Perms', mergedPerms);
                 catalogModified = true;
             }
+            if (catalogModified) {
+                newObjects.push({
+                    objNum: doc.rootRef.objNum,
+                    content: Buffer.from(updatedCatalogBody, 'latin1'),
+                });
+            }
         }
-        const extLevel = options.type === 'DocTimeStamp' ? 5 : 2;
-        const withExt = mergeEsicExtension(doc, updatedCatalogBody, extLevel);
-        if (withExt !== updatedCatalogBody) {
-            updatedCatalogBody = withExt;
-            catalogModified = true;
+    } else {
+        const widgetObjNum = allocateObjNum();
+        let rectStr = '[0 0 0 0]';
+        if (resolvedVisibleRect) {
+            const [x, y, w, h] = resolvedVisibleRect;
+            rectStr = `[${x} ${y} ${Number((x + w).toFixed(2))} ${Number((y + h).toFixed(2))}]`;
         }
-        if (options.docMdpPermission !== undefined) {
-            const existingPerms = resolveValue(doc, extractDictEntry(updatedCatalogBody, 'Perms'));
-            const mergedPerms = existingPerms && existingPerms.trim().startsWith('<<')
-                ? setDictEntry(existingPerms, 'DocMDP', `${sigObjNum} 0 R`)
-                : `<< /DocMDP ${sigObjNum} 0 R >>`;
-            updatedCatalogBody = setDictEntry(updatedCatalogBody, 'Perms', mergedPerms);
-            catalogModified = true;
+        const widgetEntries: string[] = [
+            '/Type /Annot',
+            '/Subtype /Widget',
+            '/FT /Sig',
+            `/T ${encodePdfTextString(options.fieldName)}`,
+            `/V ${sigObjNum} 0 R`,
+            `/Rect ${rectStr}`,
+            '/F 132', // Print (4) + Locked (128)
+            `/P ${targetPageRef.objNum} ${targetPageRef.genNum} R`,
+            `/AP << /N ${appearanceObjNum} 0 R >>`,
+        ];
+        if (lockDictStr) {
+            widgetEntries.push(`/Lock ${lockDictStr}`);
         }
-        if (catalogModified) {
+        newObjects.push({
+            objNum: widgetObjNum,
+            content: Buffer.from(`<<\n${widgetEntries.join('\n')}\n>>`, 'latin1'),
+        });
+
+        // 4. Update target Page /Annots to include the new widget
+        const pageBody = getObjectBody(doc, targetPageRef.objNum);
+        if (!pageBody) {
+            throw new Error(`Could not resolve target page object ${targetPageRef.objNum}`);
+        }
+        const existingAnnotsVal = extractDictEntry(pageBody, 'Annots');
+        let existingAnnotRefs: PdfRef[] = [];
+        if (existingAnnotsVal) {
+            const ref = parseRef(existingAnnotsVal);
+            const resolved = ref ? getObjectBody(doc, ref.objNum) : existingAnnotsVal;
+            if (resolved) {
+                existingAnnotRefs = parseRefArray(resolved);
+            }
+        }
+        const updatedAnnotsArray =
+            '[' +
+            [...existingAnnotRefs.map((r) => `${r.objNum} ${r.genNum} R`), `${widgetObjNum} 0 R`].join(' ') +
+            ']';
+        const updatedPageBody = setDictEntry(pageBody, 'Annots', updatedAnnotsArray);
+        newObjects.push({
+            objNum: targetPageRef.objNum,
+            content: Buffer.from(updatedPageBody, 'latin1'),
+        });
+
+        // 5. Update Catalog & AcroForm (preserving all existing fields for multi-signing)
+        const catalogBody = getObjectBody(doc, doc.rootRef.objNum);
+        if (!catalogBody) {
+            throw new Error(`Could not resolve Catalog object ${doc.rootRef.objNum}`);
+        }
+        const existingAcroVal = extractDictEntry(catalogBody, 'AcroForm');
+        let updatedCatalogBody = catalogBody;
+
+        if (existingAcroVal) {
+            const acroRef = parseRef(existingAcroVal);
+            const acroBody = acroRef ? getObjectBody(doc, acroRef.objNum) : existingAcroVal;
+            let catalogModified = false;
+            if (acroBody) {
+                const fieldsVal = extractDictEntry(acroBody, 'Fields');
+                let existingFieldRefs: PdfRef[] = [];
+                if (fieldsVal) {
+                    const fRef = parseRef(fieldsVal);
+                    const fResolved = fRef ? getObjectBody(doc, fRef.objNum) : fieldsVal;
+                    if (fResolved) {
+                        existingFieldRefs = parseRefArray(fResolved);
+                    }
+                }
+                const newFieldsArr =
+                    '[' +
+                    [...existingFieldRefs.map((r) => `${r.objNum} ${r.genNum} R`), `${widgetObjNum} 0 R`].join(' ') +
+                    ']';
+                let updatedAcro = setDictEntry(acroBody, 'Fields', newFieldsArr);
+                updatedAcro = setDictEntry(updatedAcro, 'SigFlags', '3');
+
+                if (acroRef) {
+                    newObjects.push({
+                        objNum: acroRef.objNum,
+                        content: Buffer.from(updatedAcro, 'latin1'),
+                    });
+                } else {
+                    updatedCatalogBody = setDictEntry(updatedCatalogBody, 'AcroForm', updatedAcro);
+                    catalogModified = true;
+                }
+            }
+            if (!isPdfA1) {
+                const extLevel = options.type === 'DocTimeStamp' ? 5 : 2;
+                const withExt = mergeEsicExtension(doc, updatedCatalogBody, extLevel);
+                if (withExt !== updatedCatalogBody) {
+                    updatedCatalogBody = withExt;
+                    catalogModified = true;
+                }
+            }
+            if (options.docMdpPermission !== undefined) {
+                const existingPerms = resolveValue(doc, extractDictEntry(updatedCatalogBody, 'Perms'));
+                const mergedPerms =
+                    existingPerms && existingPerms.trim().startsWith('<<')
+                        ? setDictEntry(existingPerms, 'DocMDP', `${sigObjNum} 0 R`)
+                        : `<< /DocMDP ${sigObjNum} 0 R >>`;
+                updatedCatalogBody = setDictEntry(updatedCatalogBody, 'Perms', mergedPerms);
+                catalogModified = true;
+            }
+            if (catalogModified) {
+                newObjects.push({
+                    objNum: doc.rootRef.objNum,
+                    content: Buffer.from(updatedCatalogBody, 'latin1'),
+                });
+            }
+        } else {
+            const acroObjNum = allocateObjNum();
+            newObjects.push({
+                objNum: acroObjNum,
+                content: Buffer.from(`<<\n/Fields [${widgetObjNum} 0 R]\n/SigFlags 3\n>>`, 'latin1'),
+            });
+            updatedCatalogBody = setDictEntry(updatedCatalogBody, 'AcroForm', `${acroObjNum} 0 R`);
+            if (!isPdfA1) {
+                const extLevel = options.type === 'DocTimeStamp' ? 5 : 2;
+                updatedCatalogBody = mergeEsicExtension(doc, updatedCatalogBody, extLevel);
+            }
+            if (options.docMdpPermission !== undefined) {
+                const existingPerms = resolveValue(doc, extractDictEntry(updatedCatalogBody, 'Perms'));
+                const mergedPerms =
+                    existingPerms && existingPerms.trim().startsWith('<<')
+                        ? setDictEntry(existingPerms, 'DocMDP', `${sigObjNum} 0 R`)
+                        : `<< /DocMDP ${sigObjNum} 0 R >>`;
+                updatedCatalogBody = setDictEntry(updatedCatalogBody, 'Perms', mergedPerms);
+            }
             newObjects.push({
                 objNum: doc.rootRef.objNum,
                 content: Buffer.from(updatedCatalogBody, 'latin1'),
             });
         }
-    } else {
-        const acroObjNum = allocateObjNum();
-        newObjects.push({
-            objNum: acroObjNum,
-            content: Buffer.from(`<<\n/Fields [${widgetObjNum} 0 R]\n/SigFlags 3\n>>`, 'latin1'),
-        });
-        updatedCatalogBody = setDictEntry(updatedCatalogBody, 'AcroForm', `${acroObjNum} 0 R`);
-        const extLevel = options.type === 'DocTimeStamp' ? 5 : 2;
-        updatedCatalogBody = mergeEsicExtension(doc, updatedCatalogBody, extLevel);
-        if (options.docMdpPermission !== undefined) {
-            const existingPerms = resolveValue(doc, extractDictEntry(updatedCatalogBody, 'Perms'));
-            const mergedPerms = existingPerms && existingPerms.trim().startsWith('<<')
-                ? setDictEntry(existingPerms, 'DocMDP', `${sigObjNum} 0 R`)
-                : `<< /DocMDP ${sigObjNum} 0 R >>`;
-            updatedCatalogBody = setDictEntry(updatedCatalogBody, 'Perms', mergedPerms);
-        }
-        newObjects.push({
-            objNum: doc.rootRef.objNum,
-            content: Buffer.from(updatedCatalogBody, 'latin1'),
-        });
     }
 
     // 6. Append incremental update with matching xref style (classic table vs xref stream)

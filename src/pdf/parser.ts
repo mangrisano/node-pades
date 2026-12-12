@@ -86,10 +86,21 @@ export interface ExtractedPdfSignature {
     signingDate?: string;
     /** Extracted DocMDP /P permission level (1, 2, or 3) if this is a certification signature */
     docMdpPermission?: 1 | 2 | 3;
+    /** Extracted FieldMDP locking policy if present in /Reference */
+    fieldMdp?: { action: 'All' | 'Include' | 'Exclude'; fields?: string[] };
     /** True if the PDF signature dictionary contains a /Cert entry (forbidden for ETSI.CAdES.detached) */
     hasCertEntry?: boolean;
     /** True if the PDF signature dictionary contains a /Reference entry (forbidden for DocTimeStamp) */
     hasReferenceEntry?: boolean;
+}
+
+export interface EmptySignatureField {
+    fieldName: string;
+    objNum: number;
+    genNum: number;
+    body: string;
+    rect?: [number, number, number, number];
+    pageRef?: PdfRef;
 }
 
 export interface ExtractedDssInfo {
@@ -771,6 +782,115 @@ export function collectAllFieldNames(doc: ParsedPdfDocument): Set<string> {
     return names;
 }
 
+/**
+ * Finds a pre-existing EMPTY signature field (`/FT /Sig` with no `/V`) by fully-qualified `/T` name.
+ * Allows signing directly into template signature fields per ISO 32000-1 §12.7.4.5.
+ */
+export function findEmptySignatureField(
+    doc: ParsedPdfDocument,
+    targetFieldName: string,
+): EmptySignatureField | undefined {
+    const catalogBody = getObjectBody(doc, doc.rootRef.objNum);
+    if (!catalogBody) return undefined;
+
+    const acroFormRaw = resolveValue(doc, extractDictEntry(catalogBody, 'AcroForm'));
+    if (!acroFormRaw) return undefined;
+
+    const fieldsRaw = resolveValue(doc, extractDictEntry(acroFormRaw, 'Fields'));
+    if (!fieldsRaw) return undefined;
+
+    const visited = new Set<number>();
+    const visit = (fieldRef: PdfRef, parentName = ''): EmptySignatureField | undefined => {
+        if (visited.has(fieldRef.objNum)) return undefined;
+        visited.add(fieldRef.objNum);
+        const body = getObjectBody(doc, fieldRef.objNum);
+        if (!body) return undefined;
+
+        const tRaw = extractDictEntry(body, 'T');
+        const localName = tRaw ? decodePdfString(tRaw) : '';
+        const fullName = parentName && localName ? `${parentName}.${localName}` : localName || parentName;
+
+        const ft = decodePdfName(extractDictEntry(body, 'FT')?.trim() ?? '');
+        const hasV = Boolean(extractDictEntry(body, 'V'));
+        if (fullName === targetFieldName && ft === '/Sig' && !hasV) {
+            const rectRaw = resolveValue(doc, extractDictEntry(body, 'Rect'));
+            const rectNums = rectRaw ? parseNumberArray(rectRaw) : [];
+            const rect =
+                rectNums.length === 4
+                    ? (rectNums as [number, number, number, number])
+                    : undefined;
+            const pRaw = extractDictEntry(body, 'P');
+            const pageRef = pRaw ? parseRef(pRaw) : undefined;
+            return {
+                fieldName: fullName,
+                objNum: fieldRef.objNum,
+                genNum: fieldRef.genNum,
+                body,
+                rect,
+                pageRef,
+            };
+        }
+
+        const kidsVal = resolveValue(doc, extractDictEntry(body, 'Kids'));
+        if (kidsVal) {
+            for (const kidRef of parseRefArray(kidsVal)) {
+                const found = visit(kidRef, fullName);
+                if (found) return found;
+            }
+        }
+        return undefined;
+    };
+
+    for (const fieldRef of parseRefArray(fieldsRaw)) {
+        const found = visit(fieldRef);
+        if (found) return found;
+    }
+    return undefined;
+}
+
+function extractFieldMdp(
+    doc: ParsedPdfDocument,
+    sigBody: string,
+): { action: 'All' | 'Include' | 'Exclude'; fields?: string[] } | undefined {
+    const refArrRaw = resolveValue(doc, extractDictEntry(sigBody, 'Reference'));
+    if (!refArrRaw) return undefined;
+
+    const sigRefDicts: string[] = [];
+    for (const r of parseRefArray(refArrRaw)) {
+        const resolved = getObjectBody(doc, r.objNum);
+        if (resolved) sigRefDicts.push(resolved);
+    }
+    let scanPos = 0;
+    while (scanPos < refArrRaw.length) {
+        const dictIdx = refArrRaw.indexOf('<<', scanPos);
+        if (dictIdx === -1) break;
+        const dict = readBalancedDict(refArrRaw, dictIdx);
+        sigRefDicts.push(dict);
+        scanPos = dictIdx + dict.length;
+    }
+
+    for (const sigRef of sigRefDicts) {
+        const method = decodePdfName(extractDictEntry(sigRef, 'TransformMethod')?.trim() ?? '');
+        if (method !== '/FieldMDP') continue;
+        const tpRaw = resolveValue(doc, extractDictEntry(sigRef, 'TransformParams'));
+        if (!tpRaw) continue;
+        const actionRaw = decodePdfName(extractDictEntry(tpRaw, 'Action')?.trim() ?? '').replace(/^\//, '');
+        if (actionRaw !== 'All' && actionRaw !== 'Include' && actionRaw !== 'Exclude') continue;
+        const fieldsRaw = resolveValue(doc, extractDictEntry(tpRaw, 'Fields'));
+        let fields: string[] | undefined;
+        if (fieldsRaw) {
+            fields = [];
+            const strRegex = /(\((?:\\.|[^\\)])*\)|<[0-9A-Fa-f\s]+>)/g;
+            let m: RegExpExecArray | null;
+            while ((m = strRegex.exec(fieldsRaw)) !== null) {
+                fields.push(decodePdfString(m[1]!));
+            }
+        }
+        return { action: actionRaw, fields };
+    }
+    return undefined;
+}
+
 function extractDocMdpPermission(doc: ParsedPdfDocument, sigBody: string): 1 | 2 | 3 | undefined {
     const refArrRaw = resolveValue(doc, extractDictEntry(sigBody, 'Reference'));
     if (!refArrRaw) return undefined;
@@ -895,6 +1015,7 @@ export function extractExistingSignatures(doc: ParsedPdfDocument): ExtractedPdfS
                         }
 
                         const docMdpPermission = extractDocMdpPermission(doc, sigBody);
+                        const fieldMdp = extractFieldMdp(doc, sigBody);
 
                         signatures.push({
                             fieldName: fullName || `Signature_${sigObjNum}`,
@@ -911,6 +1032,7 @@ export function extractExistingSignatures(doc: ParsedPdfDocument): ExtractedPdfS
                             name: optDecodePdfString(extractDictEntry(sigBody, 'Name')),
                             signingDate: optDecodePdfString(extractDictEntry(sigBody, 'M')),
                             docMdpPermission,
+                            fieldMdp,
                             hasCertEntry: Boolean(extractDictEntry(sigBody, 'Cert')),
                             hasReferenceEntry: Boolean(extractDictEntry(sigBody, 'Reference')),
                         });

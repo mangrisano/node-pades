@@ -161,6 +161,14 @@ export interface VisibleSignatureOptions {
     flattenAlpha?: boolean;
 }
 
+/** ISO 32000-1 §12.8.2.3 /FieldMDP and §12.7.4.5 /Lock field-locking policy */
+export interface FieldMdpOptions {
+    /** Which fields are locked by this signature */
+    action: 'All' | 'Include' | 'Exclude';
+    /** Fully-qualified field names (required when action is 'Include' or 'Exclude') */
+    fields?: string[];
+}
+
 export interface SignPdfOptions {
     /** Custom asynchronous signer */
     signer: Signer;
@@ -211,6 +219,8 @@ export interface SignPdfOptions {
      * - 3: Same as 2, plus annotation creation, deletion, and modification
      */
     docMdpPermission?: 1 | 2 | 3;
+    /** Optional ISO 32000-1 /FieldMDP + /Lock field-locking policy */
+    fieldMdp?: FieldMdpOptions;
     /**
      * CMS SignerIdentifier format (RFC 5652 §5.3).
      * Defaults to 'issuerAndSerialNumber' (SignerInfo v1).
@@ -327,6 +337,8 @@ export interface PrepareSignatureOptions {
     visible?: VisibleSignatureOptions;
     /** Optional ISO 32000-1 /DocMDP certification permission level (1, 2, or 3) */
     docMdpPermission?: 1 | 2 | 3;
+    /** Optional ISO 32000-1 /FieldMDP + /Lock field-locking policy */
+    fieldMdp?: FieldMdpOptions;
     /** Enables strict PDF/A-safe signing mode (auto-detected from XMP if omitted) */
     pdfA?: boolean;
     /** Reserved byte size for the CMS /Contents placeholder (default: 16384) */
@@ -431,6 +443,8 @@ export interface SignatureVerificationDetail {
     revocationSource?: 'ocsp' | 'crl';
     /** DocMDP certification permission level (1, 2, or 3) if this is a certification signature */
     docMdpPermission?: 1 | 2 | 3;
+    /** FieldMDP locking policy if this signature locks form fields */
+    fieldMdp?: FieldMdpOptions;
     /** Signature metadata from PDF dictionary */
     reason?: string;
     location?: string;

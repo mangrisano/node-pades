@@ -217,7 +217,9 @@ function validateByteRangeAndCoverage(
                     errors.push('Subsequent signature added after DocMDP P=1 certification (no changes permitted)');
                 } else {
                     const revMode = nextIsDocTs ? 'doc-timestamp' : 'signature';
-                    const check = validateIncrementalRevision(signedRevDoc, nextRevDoc, brEnd, revMode);
+                    const check = validateIncrementalRevision(signedRevDoc, nextRevDoc, brEnd, revMode, {
+                        docMdpPermission: sig.docMdpPermission,
+                    });
                     if (!check.valid) {
                         postSignatureModificationDetected = true;
                         errors.push(
@@ -555,6 +557,7 @@ function verifyCmsPadesSignature(
         revocationStatus: revocationCheck?.status,
         revocationSource: revocationCheck?.source,
         docMdpPermission: sig.docMdpPermission,
+        fieldMdp: sig.fieldMdp,
         reason: sig.reason,
         location: sig.location,
         contactInfo: sig.contactInfo,

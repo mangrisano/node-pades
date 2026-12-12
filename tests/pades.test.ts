@@ -21,6 +21,7 @@ import { decodeDer, decodeIntegerBigInt, decodeOid, decodeTime, encodeOid, encod
 import { normalizeEcdsaSignatureToDer } from '../src/cms/builder.js';
 import { fetchBytesWithPolicy } from '../src/http/client.js';
 import { extractDictEntry, hasDuplicateDictKeys, parseRef, parseRefArray } from '../src/pdf/dict.js';
+import { parsePdfAFromXmp } from '../src/pdf/pdfa.js';
 import { extractSignedBytes } from '../src/pdf/incremental.js';
 import {
     decodePdfString,
@@ -1162,6 +1163,89 @@ describe('node-pades', () => {
         const digestAlgorithms = signedData.children[1]!;
         const digestAlgId = digestAlgorithms.children[0]!;
         expect(digestAlgId.children).toHaveLength(1);
+    });
+
+    it('supports Milestone 2: signing pre-existing empty /Sig fields, /FieldMDP + /Lock, UTF-16 XMP PDF/A, /CalRGB, and Unicode Type0 CIDFont', async () => {
+        const signer = createAsyncTestSigner({
+            certPem: pki.rsaSignerCertPem,
+            keyPem: pki.rsaSignerKeyPem,
+            chainPems: [pki.rootCertPem],
+        });
+
+        // 1. Pre-existing empty /FT /Sig field in a template PDF signed in-place (preserving its object & /Rect)
+        const docWithEmptySig = parsePdfDocument(classicPdf);
+        const fieldObjNum = docWithEmptySig.size;
+        const acroObjNum = fieldObjNum + 1;
+        const fieldOff = classicPdf.length + 1;
+        const fieldBody = `\n${fieldObjNum} 0 obj\n<< /Type /Annot /Subtype /Widget /FT /Sig /T (TemplateSig1) /Rect [50 50 250 110] /F 4 /P 3 0 R >>\nendobj\n`;
+        const acroOff = classicPdf.length + fieldBody.length;
+        const acroBody = `${acroObjNum} 0 obj\n<< /Fields [${fieldObjNum} 0 R] /SigFlags 1 >>\nendobj\n`;
+        const pageOff = acroOff + acroBody.length;
+        const pageBody = `3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> /Annots [${fieldObjNum} 0 R] >>\nendobj\n`;
+        const catOff = pageOff + pageBody.length;
+        const catBody = `1 0 obj\n<< /Type /Catalog /Pages 2 0 R /AcroForm ${acroObjNum} 0 R >>\nendobj\n`;
+        const xrefOff = catOff + catBody.length;
+        const templateXref =
+            `xref\n` +
+            `1 1\n${String(catOff).padStart(10, '0')} 00000 n \n` +
+            `3 1\n${String(pageOff).padStart(10, '0')} 00000 n \n` +
+            `${fieldObjNum} 2\n` +
+            `${String(fieldOff).padStart(10, '0')} 00000 n \n` +
+            `${String(acroOff).padStart(10, '0')} 00000 n \n` +
+            `trailer\n<< /Size ${acroObjNum + 1} /Root 1 0 R /Prev ${docWithEmptySig.lastStartXref} >>\n` +
+            `startxref\n${xrefOff}\n%%EOF\n`;
+        const templatePdf = Buffer.concat([
+            classicPdf,
+            Buffer.from(fieldBody + acroBody + pageBody + catBody + templateXref, 'latin1'),
+        ]);
+
+        const signedTemplate = await signPdf(templatePdf, {
+            signer,
+            level: 'B-B',
+            fieldName: 'TemplateSig1',
+            fieldMdp: { action: 'Include', fields: ['Amount', 'Date'] },
+        });
+        const tplRes = verifyPdf(signedTemplate, { trustedCertificates: [pki.rootCertPem] });
+        expect(tplRes.valid).toBe(true);
+        expect(tplRes.signatures).toHaveLength(1);
+        expect(tplRes.signatures[0]!.fieldName).toBe('TemplateSig1');
+        expect(tplRes.signatures[0]!.fieldMdp).toEqual({ action: 'Include', fields: ['Amount', 'Date'] });
+        expect(signedTemplate.subarray(templatePdf.length).toString('latin1')).toContain('/Type /SigFieldLock');
+
+        // 2. XMP UTF-8 and UTF-16BE PDF/A detection
+        const xmpUtf8 = Buffer.from('<x:xmpmeta><pdfaid:part>2</pdfaid:part><pdfaid:conformance>B</pdfaid:conformance></x:xmpmeta>', 'utf8');
+        expect(parsePdfAFromXmp(xmpUtf8)).toEqual({ isPdfA: true, part: 2, conformance: 'B' });
+
+        const xmpStr = '<x:xmpmeta pdfaid:part="1" pdfaid:conformance="B"/>';
+        const xmpUtf16Be = Buffer.alloc(2 + xmpStr.length * 2);
+        xmpUtf16Be[0] = 0xfe;
+        xmpUtf16Be[1] = 0xff;
+        for (let i = 0; i < xmpStr.length; i++) xmpUtf16Be.writeUInt16BE(xmpStr.charCodeAt(i), 2 + i * 2);
+        expect(parsePdfAFromXmp(xmpUtf16Be)).toEqual({ isPdfA: true, part: 1, conformance: 'B' });
+
+        // 3. PDF/A visible signature uses device-independent /CalRGB (never raw /DeviceRGB rg/RG)
+        //    and switches to Unicode Type0 / CIDFontType2 + /ToUnicode when text contains non-WinAnsi chars
+        const systemTtf = '/System/Library/Fonts/Supplemental/Arial.ttf';
+        if (existsSync(systemTtf)) {
+            const fontData = readFileSync(systemTtf);
+            const unicodePdfA = await signPdf(classicPdf, {
+                signer,
+                level: 'B-B',
+                pdfA: true,
+                visible: {
+                    rect: [50, 50, 240, 65],
+                    fontData,
+                    textLines: ['Podpisano: Łódź', 'Москва / București'],
+                },
+            });
+            expect(verifyPdf(unicodePdfA, { trustedCertificates: [pki.rootCertPem] }).valid).toBe(true);
+            const tail = unicodePdfA.subarray(classicPdf.length).toString('latin1');
+            expect(tail).toContain('/CalRGB');
+            expect(tail).toContain('/Subtype /Type0');
+            expect(tail).toContain('/Subtype /CIDFontType2');
+            expect(tail).toContain('/Encoding /Identity-H');
+            expect(tail).toContain('/ToUnicode');
+        }
     });
 });
 
