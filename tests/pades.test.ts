@@ -1228,6 +1228,56 @@ describe('node-pades', () => {
         });
         expect(verifyPdf(pkcs11Signed, { trustedCertificates: [pki.rootCertPem] }).valid).toBe(true);
 
+        // 1c. Nested form field (inv.Amount) locked by /FieldMDP under DocMDP P=2 MUST fail when modified
+        const baseDoc = parsePdfDocument(classicPdf);
+        const parentObjNum = baseDoc.size;
+        const childObjNum = parentObjNum + 1;
+        const formAcroNum = parentObjNum + 2;
+        const parentOff = classicPdf.length + 1;
+        const parentObj = `\n${parentObjNum} 0 obj\n<< /T (inv) /Kids [${childObjNum} 0 R] >>\nendobj\n`;
+        const childOff = classicPdf.length + parentObj.length;
+        const childObj = `${childObjNum} 0 obj\n<< /Type /Annot /Subtype /Widget /FT /Tx /T (Amount) /V (100) /Parent ${parentObjNum} 0 R /Rect [10 10 90 30] /P 3 0 R >>\nendobj\n`;
+        const formAcroOff = childOff + childObj.length;
+        const formAcroObj = `${formAcroNum} 0 obj\n<< /Fields [${parentObjNum} 0 R] >>\nendobj\n`;
+        const formPageOff = formAcroOff + formAcroObj.length;
+        const formPageObj = `3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> /Annots [${childObjNum} 0 R] >>\nendobj\n`;
+        const formCatOff = formPageOff + formPageObj.length;
+        const formCatObj = `1 0 obj\n<< /Type /Catalog /Pages 2 0 R /AcroForm ${formAcroNum} 0 R >>\nendobj\n`;
+        const formXrefOff = formCatOff + formCatObj.length;
+        const formXref =
+            `xref\n` +
+            `1 1\n${String(formCatOff).padStart(10, '0')} 00000 n \n` +
+            `3 1\n${String(formPageOff).padStart(10, '0')} 00000 n \n` +
+            `${parentObjNum} 3\n` +
+            `${String(parentOff).padStart(10, '0')} 00000 n \n` +
+            `${String(childOff).padStart(10, '0')} 00000 n \n` +
+            `${String(formAcroOff).padStart(10, '0')} 00000 n \n` +
+            `trailer\n<< /Size ${formAcroNum + 1} /Root 1 0 R /Prev ${baseDoc.lastStartXref} >>\n` +
+            `startxref\n${formXrefOff}\n%%EOF\n`;
+        const nestedFormPdf = Buffer.concat([
+            classicPdf,
+            Buffer.from(parentObj + childObj + formAcroObj + formPageObj + formCatObj + formXref, 'latin1'),
+        ]);
+        const lockedSig1 = await signPdf(nestedFormPdf, {
+            signer,
+            level: 'B-B',
+            docMdpPermission: 2,
+            fieldMdp: { action: 'Include', fields: ['inv.Amount'] },
+        });
+        const lockedDoc1 = parsePdfDocument(lockedSig1);
+        const modChildOff = lockedSig1.length + 1;
+        const modChildObj = `\n${childObjNum} 0 obj\n<< /Type /Annot /Subtype /Widget /FT /Tx /T (Amount) /V (999999) /Parent ${parentObjNum} 0 R /Rect [10 10 90 30] /P 3 0 R >>\nendobj\n`;
+        const modXrefOff = lockedSig1.length + modChildObj.length;
+        const modXref =
+            `xref\n${childObjNum} 1\n${String(modChildOff).padStart(10, '0')} 00000 n \n` +
+            `trailer\n<< /Size ${lockedDoc1.size} /Root 1 0 R /Prev ${lockedDoc1.lastStartXref} >>\n` +
+            `startxref\n${modXrefOff}\n%%EOF\n`;
+        const tamperedNested = Buffer.concat([lockedSig1, Buffer.from(modChildObj + modXref, 'latin1')]);
+        const counterSignedNested = await signPdf(tamperedNested, { signer, level: 'B-B' });
+        const nestedRes = verifyPdf(counterSignedNested, { trustedCertificates: [pki.rootCertPem] });
+        expect(nestedRes.valid).toBe(false);
+        expect(nestedRes.signatures[0]!.errors.some((e) => e.includes('locked by /FieldMDP'))).toBe(true);
+
         // 2. XMP UTF-8 and UTF-16BE PDF/A detection
         const xmpUtf8 = Buffer.from('<x:xmpmeta><pdfaid:part>2</pdfaid:part><pdfaid:conformance>B</pdfaid:conformance></x:xmpmeta>', 'utf8');
         expect(parsePdfAFromXmp(xmpUtf8)).toEqual({ isPdfA: true, part: 2, conformance: 'B' });
