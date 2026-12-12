@@ -1,10 +1,13 @@
-import type { HashAlgorithmName } from '../asn1/oids.js';
+import type { CmsHashAlgorithmName, HashAlgorithmName } from '../asn1/oids.js';
 import type { ParsedQcStatements } from '../asn1/x509.js';
 
-export type { HashAlgorithmName, ParsedQcStatements };
+export type { CmsHashAlgorithmName, HashAlgorithmName, ParsedQcStatements };
 
 /** PAdES conformance levels according to ETSI EN 319 142-1 */
 export type PadesLevel = 'B-B' | 'B-T' | 'B-LT' | 'B-LTA';
+
+/** Supported PDF signature SubFilter values (ETSI EN 319 142-1 & EN 319 142-2) */
+export type PdfSignatureSubFilter = 'ETSI.CAdES.detached' | 'adbe.pkcs7.detached';
 
 export type SignatureAlgorithm = 'rsa-pkcs1v15' | 'rsa-pss' | 'ecdsa' | 'ed25519' | 'ed448';
 
@@ -19,6 +22,7 @@ export type EtsiSubIndication =
     | 'REVOKED'
     | 'REVOKED_NO_POE'
     | 'REVOKED_CA_NO_POE'
+    | 'REVOCATION_OUT_OF_BOUNDS_NO_POE'
     | 'OUT_OF_BOUNDS_NO_POE'
     | 'OUT_OF_BOUNDS_NOT_REVOKED'
     | 'CRYPTO_CONSTRAINTS_FAILURE'
@@ -43,6 +47,20 @@ export interface SignaturePolicyOptions {
     qualifierUri?: string;
 }
 
+/** ETSI EN 319 122-1 §5.2.9 signature-policy-store unsigned attribute */
+export interface SignaturePolicyStoreOptions {
+    /** Policy document OID (matches signaturePolicy.oid) */
+    oid: string;
+    /** Raw bytes of the signature policy document to embed inside the unsigned attribute */
+    document: Buffer;
+}
+
+/** ETSI EN 319 122-1 §5.2.6.1 signer-attributes-v2 (claimed roles) */
+export interface SignerAttributesOptions {
+    /** Claimed signer roles (e.g. ['CEO', 'Legal Representative']) encoded under OID 2.5.4.72 */
+    claimedRoles?: string[];
+}
+
 /** ETSI EN 319 122-1 / RFC 5126 commitment-type-indication presets or custom OID */
 export type CommitmentType =
     | 'proofOfOrigin'
@@ -61,7 +79,7 @@ export interface SignInput {
     /** DER-encoded DigestInfo (SEQUENCE { digestAlgorithm, digest }) for raw PKCS#11 CKM_RSA_PKCS / CSC rsaEncryption */
     digestInfoDer: Buffer;
     /** Hash algorithm used */
-    hashAlgorithm: HashAlgorithmName;
+    hashAlgorithm: CmsHashAlgorithmName;
     /** Signature algorithm used */
     signatureAlgorithm: SignatureAlgorithm;
     /** CMS signatureAlgorithm OID (e.g. for CSC v2 `signAlgo`) */
@@ -220,8 +238,10 @@ export interface SignPdfOptions {
     signer: Signer;
     /** Target PAdES level (default: 'B-B') */
     level?: PadesLevel;
-    /** Digest algorithm (default: 'sha256') */
+    /** Digest algorithm (default: 'sha256', or 'sha512' for Ed25519, 'shake256' for Ed448) */
     hashAlgorithm?: HashAlgorithmName;
+    /** PDF signature SubFilter (default: 'ETSI.CAdES.detached'; use 'adbe.pkcs7.detached' for EN 319 142-2 basic profile) */
+    subFilter?: PdfSignatureSubFilter;
     /** PDF signature field name (auto-generated unique name if omitted) */
     fieldName?: string;
     /** Reason for signing (/Reason in signature dictionary) */
@@ -274,6 +294,17 @@ export interface SignPdfOptions {
      * Per ETSI EN 319 142-1 Table 1, when present the PDF `/Reason` entry is automatically omitted.
      */
     commitmentType?: CommitmentType;
+    /** Optional ETSI EN 319 122-1 signer-attributes-v2 (claimed roles) */
+    signerAttributes?: SignerAttributesOptions;
+    /** Optional ETSI EN 319 122-1 signature-policy-store unsigned attribute */
+    signaturePolicyStore?: SignaturePolicyStoreOptions;
+    /**
+     * When true, requests an RFC 3161 content-time-stamp (`id-aa-ets-contentTimestamp`) over the
+     * prepared PDF ByteRange bytes using `options.tsa` before calling `signer.sign()`.
+     */
+    includeContentTimestamp?: boolean;
+    /** Optional pre-computed RFC 3161 content-time-stamp token DER over the PDF ByteRange bytes */
+    contentTimestampTokenDer?: Buffer;
     /**
      * CMS SignerIdentifier format (RFC 5652 §5.3).
      * Defaults to 'issuerAndSerialNumber' (SignerInfo v1).
@@ -355,7 +386,7 @@ export interface PreparedSignatureState {
     readonly contentsHexStart: number;
     readonly contentsHexLength: number;
     readonly signatureLength: number;
-    readonly hashAlgorithm: HashAlgorithmName;
+    readonly hashAlgorithm: CmsHashAlgorithmName;
     readonly signatureAlgorithm: SignatureAlgorithm;
     readonly signerIdentifier: 'issuerAndSerialNumber' | 'subjectKeyIdentifier';
     readonly pssSaltLength?: number;
@@ -368,6 +399,10 @@ export interface PreparedSignatureState {
     };
     /** Optional commitmentType for deterministic re-binding in finalizeSignature */
     readonly commitmentType?: CommitmentType;
+    /** Optional signerAttributes (claimedRoles) for deterministic re-binding in finalizeSignature */
+    readonly signerAttributes?: SignerAttributesOptions;
+    /** Optional base64-encoded content-time-stamp token DER for deterministic re-binding */
+    readonly contentTimestampTokenDerBase64?: string;
     /** Base64-encoded signer leaf certificate DER */
     readonly signerCertDerBase64: string;
     /** Base64-encoded DER of CMS SignedAttributes SET (tag 0x31) */
@@ -381,8 +416,10 @@ export interface PreparedSignatureState {
 export interface PrepareSignatureOptions {
     /** Signer's X.509 leaf certificate (DER Buffer or PEM string) */
     certificate: Buffer | string;
-    /** Digest algorithm (default: 'sha256') */
+    /** Digest algorithm (default: 'sha256', or 'sha512' for Ed25519, 'shake256' for Ed448) */
     hashAlgorithm?: HashAlgorithmName;
+    /** PDF signature SubFilter (default: 'ETSI.CAdES.detached') */
+    subFilter?: PdfSignatureSubFilter;
     /** Signature algorithm (inferred from certificate public key if omitted) */
     signatureAlgorithm?: SignatureAlgorithm;
     /** Optional RSA-PSS salt length in bytes (defaults to hash byte length) */
@@ -405,6 +442,10 @@ export interface PrepareSignatureOptions {
     signaturePolicy?: SignaturePolicyOptions;
     /** Optional ETSI EN 319 142-1 commitment-type-indication attribute (suppresses `/Reason` per Table 1) */
     commitmentType?: CommitmentType;
+    /** Optional ETSI EN 319 122-1 signer-attributes-v2 (claimed roles) */
+    signerAttributes?: SignerAttributesOptions;
+    /** Optional pre-computed RFC 3161 content-time-stamp token DER (id-aa-ets-contentTimestamp) */
+    contentTimestampTokenDer?: Buffer;
     /** Enables strict PDF/A-safe signing mode (auto-detected from XMP if omitted) */
     pdfA?: boolean;
     /** Reserved byte size for the CMS /Contents placeholder (default: 16384) */
@@ -439,6 +480,8 @@ export interface FinalizeSignatureOptions {
     strictLtv?: boolean;
     /** Fail with PadesError('SIGNER_REVOKED') if collected revocation data proves signer/TSA cert is revoked */
     rejectRevoked?: boolean;
+    /** Optional ETSI EN 319 122-1 signature-policy-store unsigned attribute */
+    signaturePolicyStore?: SignaturePolicyStoreOptions;
     /** Reserved byte size for the B-LTA DocTimeStamp placeholder (default: 12288) */
     docTimestampLength?: number;
 }
@@ -530,6 +573,12 @@ export interface SignatureVerificationDetail {
     signaturePolicyOid?: string;
     /** Commitment type OID, if present in CMS SignedAttributes */
     commitmentTypeOid?: string;
+    /** Claimed signer roles from signer-attributes-v2, if present */
+    claimedRoles?: string[];
+    /** True if CMS SignedAttributes contains id-aa-ets-contentTimestamp */
+    hasContentTimestamp?: boolean;
+    /** True if CMS UnsignedAttributes contains id-aa-ets-sigPolicyStore */
+    hasSignaturePolicyStore?: boolean;
     /** Signature metadata from PDF dictionary */
     reason?: string;
     location?: string;

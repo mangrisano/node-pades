@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import {
     TAG,
     decodeDer,
@@ -10,23 +9,26 @@ import {
     encodeSequence,
     encodeSet,
     encodeTlv,
+    encodeUtf8String,
 } from '../asn1/der.js';
-import { OID, hashByteLength, hashNameToOid, type HashAlgorithmName } from '../asn1/oids.js';
+import { OID, hashByteLength, hashNameToOid, type CmsHashAlgorithmName } from '../asn1/oids.js';
 import { buildEssCertIdV2, parseCertificate, type ParsedCertificate } from '../asn1/x509.js';
 import { PadesError } from '../errors.js';
 import type {
     CommitmentType,
     SignatureAlgorithm,
     SignaturePolicyOptions,
+    SignaturePolicyStoreOptions,
     Signer,
+    SignerAttributesOptions,
 } from '../pades/types.js';
-import { parseCmsSignedData, verifyCmsCrypto } from './parser.js';
+import { computeCmsDigest, parseCmsSignedData, verifyCmsCrypto } from './parser.js';
 
 export interface BuildPadesCmsOptions {
     /** Digest of the PDF ByteRange bytes */
     documentDigest: Buffer;
     /** Hash algorithm used to compute documentDigest */
-    hashAlgorithm: HashAlgorithmName;
+    hashAlgorithm: CmsHashAlgorithmName;
     /** Custom asynchronous signer */
     signer: Signer;
     /** Optional pre-parsed signer certificate (avoids calling signer.getCertificate() twice) */
@@ -66,7 +68,7 @@ export function inferSignatureAlgorithm(cert: ParsedCertificate): SignatureAlgor
 
 function encodeSignatureAlgorithmIdentifier(
     sigAlg: SignatureAlgorithm,
-    hashAlg: HashAlgorithmName,
+    hashAlg: CmsHashAlgorithmName,
     pssSaltLength?: number,
 ): { der: Buffer; oid: string; paramsDer?: Buffer } {
     if (sigAlg === 'ed25519') {
@@ -74,28 +76,72 @@ function encodeSignatureAlgorithmIdentifier(
         return { der: encodeAlgorithmIdentifier(OID.ED25519, null), oid: OID.ED25519 };
     }
     if (sigAlg === 'ed448') {
-        // RFC 8419 §3.1: Ed448 AlgorithmIdentifier MUST omit parameters
+        // RFC 8419 §3.2: Ed448 AlgorithmIdentifier MUST omit parameters
         return { der: encodeAlgorithmIdentifier(OID.ED448, null), oid: OID.ED448 };
     }
     if (sigAlg === 'rsa-pkcs1v15') {
-        const oid =
-            hashAlg === 'sha256'
-                ? OID.SHA256_WITH_RSA
-                : hashAlg === 'sha384'
-                    ? OID.SHA384_WITH_RSA
-                    : OID.SHA512_WITH_RSA;
+        let oid: string;
+        switch (hashAlg) {
+            case 'sha256':
+                oid = OID.SHA256_WITH_RSA;
+                break;
+            case 'sha384':
+                oid = OID.SHA384_WITH_RSA;
+                break;
+            case 'sha512':
+                oid = OID.SHA512_WITH_RSA;
+                break;
+            case 'sha3-256':
+                oid = OID.RSASSA_PKCS1V15_WITH_SHA3_256;
+                break;
+            case 'sha3-384':
+                oid = OID.RSASSA_PKCS1V15_WITH_SHA3_384;
+                break;
+            case 'sha3-512':
+                oid = OID.RSASSA_PKCS1V15_WITH_SHA3_512;
+                break;
+            default:
+                throw new PadesError(`Unsupported hashAlgorithm "${hashAlg}" for rsa-pkcs1v15`, {
+                    code: 'UNSUPPORTED_ALGORITHM',
+                });
+        }
         return { der: encodeAlgorithmIdentifier(oid), oid };
     }
 
     if (sigAlg === 'ecdsa') {
-        const oid =
-            hashAlg === 'sha256'
-                ? OID.ECDSA_WITH_SHA256
-                : hashAlg === 'sha384'
-                    ? OID.ECDSA_WITH_SHA384
-                    : OID.ECDSA_WITH_SHA512;
-        // RFC 5754 / RFC 3279: ECDSA AlgorithmIdentifier parameters MUST be omitted
+        let oid: string;
+        switch (hashAlg) {
+            case 'sha256':
+                oid = OID.ECDSA_WITH_SHA256;
+                break;
+            case 'sha384':
+                oid = OID.ECDSA_WITH_SHA384;
+                break;
+            case 'sha512':
+                oid = OID.ECDSA_WITH_SHA512;
+                break;
+            case 'sha3-256':
+                oid = OID.ECDSA_WITH_SHA3_256;
+                break;
+            case 'sha3-384':
+                oid = OID.ECDSA_WITH_SHA3_384;
+                break;
+            case 'sha3-512':
+                oid = OID.ECDSA_WITH_SHA3_512;
+                break;
+            default:
+                throw new PadesError(`Unsupported hashAlgorithm "${hashAlg}" for ecdsa`, {
+                    code: 'UNSUPPORTED_ALGORITHM',
+                });
+        }
+        // RFC 5754 / RFC 3279 / NIST: ECDSA AlgorithmIdentifier parameters MUST be omitted
         return { der: encodeAlgorithmIdentifier(oid, null), oid };
+    }
+
+    if (hashAlg === 'shake256' || hashAlg === 'sha1') {
+        throw new PadesError(`Unsupported hashAlgorithm "${hashAlg}" for rsa-pss`, {
+            code: 'UNSUPPORTED_ALGORITHM',
+        });
     }
 
     // RSA-PSS (RFC 4055 / RFC 8017): omit [2] saltLength when equal to ASN.1 DEFAULT (20) per DER rules
@@ -180,6 +226,32 @@ function encodeCommitmentTypeAttribute(commitment: CommitmentType): Buffer {
 }
 
 /**
+ * Encodes ETSI EN 319 122-1 §5.2.6.1 SignerAttributesV2 (`0.4.0.19122.1.1`) with claimed roles.
+ * Uses X.520 `id-at-title` (`2.5.4.12`, DirectoryString/UTF8String syntax) for plain role strings.
+ */
+function encodeSignerAttributesV2(attrs: SignerAttributesOptions): Buffer | undefined {
+    const roles = attrs.claimedRoles?.filter((r) => r.length > 0) ?? [];
+    if (roles.length === 0) return undefined;
+    const claimedAttr = encodeAttribute(
+        OID.TITLE_ATTR,
+        roles.map((r) => encodeUtf8String(r)),
+    );
+    const claimedAttributesSeq = encodeSequence([claimedAttr]);
+    // SignerAttributesV2 ::= SEQUENCE { claimedAttributes [0] EXPLICIT ClaimedAttributes OPTIONAL, ... }
+    const signerAttrsV2 = encodeSequence([encodeContext(0, claimedAttributesSeq, true)]);
+    return encodeAttribute(OID.SIGNER_ATTRIBUTES_V2, [signerAttrsV2]);
+}
+
+/**
+ * Encodes ETSI EN 319 122-1 §5.2.9 SignaturePolicyStore (`0.4.0.19122.1.3`) unsigned attribute.
+ */
+function encodeSignaturePolicyStoreAttribute(store: SignaturePolicyStoreOptions): Buffer {
+    const spDocSpec = encodeOid(store.oid);
+    const spDocument = encodeOctetString(store.document);
+    return encodeAttribute(OID.SIGNATURE_POLICY_STORE, [encodeSequence([spDocSpec, spDocument])]);
+}
+
+/**
  * Normalizes IEEE P1363 raw ECDSA signatures (r || s, as returned by WebCrypto / Azure Key Vault / PKCS#11)
  * into ASN.1 DER SEQUENCE { r INTEGER, s INTEGER } required by CMS (RFC 5753).
  * Properly parses DER structure instead of checking only the first byte `0x30` (avoids 1-in-256 raw collisions).
@@ -232,7 +304,7 @@ export interface PreparePadesCmsOptions {
     /** Digest of the PDF ByteRange bytes */
     documentDigest: Buffer;
     /** Hash algorithm used to compute documentDigest */
-    hashAlgorithm: HashAlgorithmName;
+    hashAlgorithm: CmsHashAlgorithmName;
     /** Parsed signer leaf certificate */
     signerCert: ParsedCertificate;
     /** Signature algorithm (inferred from certificate public key if omitted) */
@@ -243,11 +315,15 @@ export interface PreparePadesCmsOptions {
     signaturePolicy?: SignaturePolicyOptions;
     /** Optional ETSI EN 319 142-1 commitment-type-indication */
     commitmentType?: CommitmentType;
+    /** Optional ETSI EN 319 122-1 signer-attributes-v2 (claimed roles) */
+    signerAttributes?: SignerAttributesOptions;
+    /** Optional pre-computed RFC 3161 content-time-stamp token DER */
+    contentTimestampTokenDer?: Buffer;
 }
 
 export interface PreparedPadesCms {
     signerCert: ParsedCertificate;
-    hashAlgorithm: HashAlgorithmName;
+    hashAlgorithm: CmsHashAlgorithmName;
     signatureAlgorithm: SignatureAlgorithm;
     signatureAlgorithmOid: string;
     signatureAlgorithmParamsDer?: Buffer;
@@ -262,13 +338,14 @@ export interface PreparedPadesCms {
 
 export interface AssemblePadesCmsOptions {
     signerCert: ParsedCertificate;
-    hashAlgorithm: HashAlgorithmName;
+    hashAlgorithm: CmsHashAlgorithmName;
     signatureAlgorithm: SignatureAlgorithm;
     pssSaltLength?: number;
     signedAttrsImplicit0: Buffer;
     signatureValue: Buffer;
     certificateChain?: Array<Buffer | string>;
     signerIdentifier?: 'issuerAndSerialNumber' | 'subjectKeyIdentifier';
+    signaturePolicyStore?: SignaturePolicyStoreOptions;
     getSignatureTimestamp?: (signatureValue: Buffer) => Promise<Buffer>;
 }
 
@@ -300,13 +377,13 @@ export function preparePadesSignedAttrs(options: PreparePadesCmsOptions): Prepar
             { code: 'UNSUPPORTED_ALGORITHM' },
         );
     }
-    if (signatureAlgorithm === 'ed448') {
+    if (signatureAlgorithm === 'ed448' && hashAlgorithm !== 'shake256') {
         throw new PadesError(
-            'Ed448 signing requires SHAKE256 (RFC 8419 §3.2), which is not yet supported for PDF signing; use Ed25519, ECDSA, or RSA',
+            `Ed448 requires hashAlgorithm="shake256" per RFC 8419 §3.2 (got "${hashAlgorithm}")`,
             { code: 'UNSUPPORTED_ALGORITHM' },
         );
     }
-    // RFC 5754 §2: SHA-2 digest AlgorithmIdentifiers in CMS MUST omit parameters (absent, not NULL)
+    // RFC 5754 §2: SHA-2 / SHA-3 / SHAKE digest AlgorithmIdentifiers in CMS MUST omit parameters (absent, not NULL)
     const digestAlgId = encodeAlgorithmIdentifier(hashNameToOid(hashAlgorithm), null);
     // RFC 8017 §9.2 (EMSA-PKCS1-v1_5): DigestInfo MUST include explicit ASN.1 NULL parameter for PKCS#11 / HSM
     const digestInfoAlgId = encodeAlgorithmIdentifier(hashNameToOid(hashAlgorithm));
@@ -329,12 +406,19 @@ export function preparePadesSignedAttrs(options: PreparePadesCmsOptions): Prepar
     if (options.commitmentType) {
         signedAttrsList.push(encodeCommitmentTypeAttribute(options.commitmentType));
     }
+    if (options.signerAttributes) {
+        const signerAttrsEncoded = encodeSignerAttributesV2(options.signerAttributes);
+        if (signerAttrsEncoded) signedAttrsList.push(signerAttrsEncoded);
+    }
+    if (options.contentTimestampTokenDer) {
+        signedAttrsList.push(encodeAttribute(OID.CONTENT_TIMESTAMP, [options.contentTimestampTokenDer]));
+    }
     const signedAttrsSetDer = encodeSet(signedAttrsList, true);
     const sortedAttrsContent = Buffer.concat(
         [...signedAttrsList].sort((a, b) => Buffer.compare(a, b)),
     );
     const signedAttrsImplicit0 = encodeContext(0, sortedAttrsContent, true);
-    const digest = createHash(hashAlgorithm).update(signedAttrsSetDer).digest();
+    const digest = computeCmsDigest(hashAlgorithm, signedAttrsSetDer);
     const digestInfoDer = encodeSequence([digestInfoAlgId, encodeOctetString(digest)]);
 
     return {
@@ -455,12 +539,20 @@ export async function assemblePadesCms(options: AssemblePadesCmsOptions): Promis
         );
     }
 
-    // Optional PAdES B-T unsigned attribute: id-aa-signatureTimeStampToken
-    let cmsDer = preTsaCmsDer;
+    // Optional unsigned attributes: id-aa-signatureTimeStampToken (B-T) and id-aa-ets-sigPolicyStore
+    const unsignedAttrsList: Buffer[] = [];
     if (getSignatureTimestamp) {
         const tstTokenDer = await getSignatureTimestamp(signatureValue);
-        const attrTimestamp = encodeAttribute(OID.SIGNATURE_TIMESTAMP_TOKEN, [tstTokenDer]);
-        const unsignedAttrsImplicit1 = encodeContext(1, attrTimestamp, true);
+        unsignedAttrsList.push(encodeAttribute(OID.SIGNATURE_TIMESTAMP_TOKEN, [tstTokenDer]));
+    }
+    if (options.signaturePolicyStore) {
+        unsignedAttrsList.push(encodeSignaturePolicyStoreAttribute(options.signaturePolicyStore));
+    }
+
+    let cmsDer = preTsaCmsDer;
+    if (unsignedAttrsList.length > 0) {
+        const sortedUnsigned = [...unsignedAttrsList].sort((a, b) => Buffer.compare(a, b));
+        const unsignedAttrsImplicit1 = encodeContext(1, Buffer.concat(sortedUnsigned), true);
         cmsDer = buildCmsDer(unsignedAttrsImplicit1);
     }
 

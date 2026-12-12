@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
+import type { CmsHashAlgorithmName, HashAlgorithmName } from '../asn1/oids.js';
 import { parseCertificate, type ParsedCertificate } from '../asn1/x509.js';
 import { assemblePadesCms, preparePadesSignedAttrs } from '../cms/builder.js';
-import { parseCmsSignedData, verifyTimestampToken } from '../cms/parser.js';
+import { computeCmsDigest, parseCmsSignedData, verifyTimestampToken } from '../cms/parser.js';
 import { PadesError } from '../errors.js';
 import {
     appendDssIncrementalUpdate,
@@ -44,11 +45,18 @@ const DEFAULT_DOC_TIMESTAMP_LENGTH = 12288;
  */
 export function prepareSignature(pdf: Buffer, options: PrepareSignatureOptions): PrepareSignatureResult {
     const signerCert = parseCertificate(options.certificate);
-    // RFC 8419 §3.1: Ed25519 uses SHA-512 for SignedAttributes digest by default
+    // RFC 8419: Ed25519 uses SHA-512; Ed448 uses SHAKE256 (64-byte)
+    const keyType = signerCert.x509.publicKey.asymmetricKeyType;
     const isEd25519 =
         options.signatureAlgorithm === 'ed25519' ||
-        (!options.signatureAlgorithm && signerCert.x509.publicKey.asymmetricKeyType === 'ed25519');
-    const hashAlgorithm = options.hashAlgorithm ?? (isEd25519 ? 'sha512' : 'sha256');
+        (!options.signatureAlgorithm && keyType === 'ed25519');
+    const isEd448 =
+        options.signatureAlgorithm === 'ed448' ||
+        (!options.signatureAlgorithm && keyType === 'ed448');
+    const hashAlgorithm: CmsHashAlgorithmName = isEd448
+        ? 'shake256'
+        : options.hashAlgorithm ?? (isEd25519 ? 'sha512' : 'sha256');
+    const subFilter = options.subFilter ?? 'ETSI.CAdES.detached';
     const signatureLength = options.signatureLength ?? DEFAULT_SIGNATURE_LENGTH;
     const signerIdentifier = options.signerIdentifier ?? 'issuerAndSerialNumber';
 
@@ -83,7 +91,7 @@ export function prepareSignature(pdf: Buffer, options: PrepareSignatureOptions):
 
     const prepared = prepareIncrementalSignature(pdf, {
         type: 'Sig',
-        subFilter: 'ETSI.CAdES.detached',
+        subFilter,
         fieldName,
         signatureLength,
         reason: effectiveReason,
@@ -99,7 +107,7 @@ export function prepareSignature(pdf: Buffer, options: PrepareSignatureOptions):
     });
 
     const signedBytes = extractSignedBytes(prepared.buffer, prepared.byteRange);
-    const documentDigest = createHash(hashAlgorithm).update(signedBytes).digest();
+    const documentDigest = computeCmsDigest(hashAlgorithm, signedBytes);
 
     const cmsPrep = preparePadesSignedAttrs({
         documentDigest,
@@ -109,6 +117,8 @@ export function prepareSignature(pdf: Buffer, options: PrepareSignatureOptions):
         pssSaltLength: options.pssSaltLength,
         signaturePolicy: options.signaturePolicy,
         commitmentType: options.commitmentType,
+        signerAttributes: options.signerAttributes,
+        contentTimestampTokenDer: options.contentTimestampTokenDer,
     });
 
     const preparedPdfSha256 = createHash('sha256').update(prepared.buffer).digest('hex');
@@ -133,6 +143,8 @@ export function prepareSignature(pdf: Buffer, options: PrepareSignatureOptions):
               }
             : undefined,
         commitmentType: options.commitmentType,
+        signerAttributes: options.signerAttributes,
+        contentTimestampTokenDerBase64: options.contentTimestampTokenDer?.toString('base64'),
         signerCertDerBase64: signerCert.rawDer.toString('base64'),
         signedAttrsSetDerBase64: cmsPrep.signedAttrsSetDer.toString('base64'),
         signedAttrsImplicit0Base64: cmsPrep.signedAttrsImplicit0.toString('base64'),
@@ -217,9 +229,10 @@ export async function finalizeSignature(
 
     const signerCert = parseCertificate(Buffer.from(state.signerCertDerBase64, 'base64'));
     // Re-bind SignedAttributes deterministically against preparedPdf ByteRange digest (prevents state tampering)
-    const recomputedDocDigest = createHash(state.hashAlgorithm)
-        .update(extractSignedBytes(preparedPdf, state.byteRange))
-        .digest();
+    const recomputedDocDigest = computeCmsDigest(
+        state.hashAlgorithm,
+        extractSignedBytes(preparedPdf, state.byteRange),
+    );
     const recomputedCms = preparePadesSignedAttrs({
         documentDigest: recomputedDocDigest,
         hashAlgorithm: state.hashAlgorithm,
@@ -235,6 +248,10 @@ export async function finalizeSignature(
               }
             : undefined,
         commitmentType: state.commitmentType,
+        signerAttributes: state.signerAttributes,
+        contentTimestampTokenDer: state.contentTimestampTokenDerBase64
+            ? Buffer.from(state.contentTimestampTokenDerBase64, 'base64')
+            : undefined,
     });
     const signedAttrsImplicit0 = Buffer.from(state.signedAttrsImplicit0Base64, 'base64');
     const signedAttrsSetDer = Buffer.from(state.signedAttrsSetDerBase64, 'base64');
@@ -250,6 +267,12 @@ export async function finalizeSignature(
         );
     }
 
+    // TSA RFC 3161 requests use a standard hash algorithm (fall back to sha512 if signing digest is shake256)
+    const tsaHashAlgorithm: HashAlgorithmName =
+        state.hashAlgorithm === 'shake256' || state.hashAlgorithm === 'sha1'
+            ? 'sha512'
+            : state.hashAlgorithm;
+
     const cmsResult = await assemblePadesCms({
         signerCert,
         hashAlgorithm: state.hashAlgorithm,
@@ -259,13 +282,14 @@ export async function finalizeSignature(
         signatureValue: options.signatureValue,
         certificateChain: options.certificateChain,
         signerIdentifier: state.signerIdentifier,
+        signaturePolicyStore: options.signaturePolicyStore,
         getSignatureTimestamp:
             needsTsa && tsaClient
                 ? async (signatureValue: Buffer) => {
-                      const sigDigest = createHash(state.hashAlgorithm).update(signatureValue).digest();
+                      const sigDigest = computeCmsDigest(tsaHashAlgorithm, signatureValue);
                       let tokenDer: Buffer;
                       try {
-                          tokenDer = await tsaClient.getTimestampToken(sigDigest, state.hashAlgorithm);
+                          tokenDer = await tsaClient.getTimestampToken(sigDigest, tsaHashAlgorithm);
                       } catch (err) {
                           if (err instanceof PadesError) throw err;
                           throw new PadesError(
@@ -275,7 +299,7 @@ export async function finalizeSignature(
                       }
                       const check = verifyTimestampToken(tokenDer, sigDigest, {
                           isPreHashed: true,
-                          expectedHashAlgorithm: state.hashAlgorithm,
+                          expectedHashAlgorithm: tsaHashAlgorithm,
                       });
                       if (!check.valid) {
                           throw new PadesError(
@@ -327,7 +351,7 @@ export async function finalizeSignature(
         try {
             signedPdf = await addDocTimestamp(signedPdf, {
                 tsa: tsaClient,
-                hashAlgorithm: state.hashAlgorithm,
+                hashAlgorithm: tsaHashAlgorithm,
                 signatureLength: options.docTimestampLength ?? DEFAULT_DOC_TIMESTAMP_LENGTH,
             });
         } catch (err) {
@@ -355,19 +379,21 @@ export async function finalizeSignature(
  */
 export async function signPdf(pdf: Buffer, options: SignPdfOptions): Promise<Buffer> {
     const level: PadesLevel = options.level ?? 'B-B';
-    const needsTsa = level === 'B-T' || level === 'B-LT' || level === 'B-LTA';
+    const needsTsa =
+        level === 'B-T' || level === 'B-LT' || level === 'B-LTA' || Boolean(options.includeContentTimestamp);
     const tsaClient = resolveTsaClient(options.tsa);
     if (needsTsa && !tsaClient) {
         throw new PadesError(
-            `PAdES level "${level}" requires options.tsa (TsaClient or HttpTsaOptions)`,
+            `PAdES level "${level}"${options.includeContentTimestamp ? ' / includeContentTimestamp' : ''} requires options.tsa (TsaClient or HttpTsaOptions)`,
             { code: 'CONFIGURATION_ERROR' },
         );
     }
 
     const certificate = await options.signer.getCertificate();
-    const prepared = prepareSignature(pdf, {
+    let prepared = prepareSignature(pdf, {
         certificate,
         hashAlgorithm: options.hashAlgorithm,
+        subFilter: options.subFilter,
         signatureAlgorithm: options.signer.signatureAlgorithm,
         pssSaltLength: options.signer.pssSaltLength,
         signerIdentifier: options.signerIdentifier,
@@ -382,10 +408,61 @@ export async function signPdf(pdf: Buffer, options: SignPdfOptions): Promise<Buf
         fieldMdp: options.fieldMdp,
         signaturePolicy: options.signaturePolicy,
         commitmentType: options.commitmentType,
+        signerAttributes: options.signerAttributes,
+        contentTimestampTokenDer: options.contentTimestampTokenDer,
         pdfA: options.pdfA,
         signatureLength: options.signatureLength,
         reserveTsaSpace: needsTsa,
     });
+
+    // If includeContentTimestamp is requested, obtain an RFC 3161 content-time-stamp over the EXACT
+    // prepared ByteRange bytes and rebuild SignedAttributes deterministically (ETSI EN 319 122-1 §5.2.8)
+    if (options.includeContentTimestamp && tsaClient && !options.contentTimestampTokenDer) {
+        const contentTsaHash: HashAlgorithmName =
+            prepared.state.hashAlgorithm === 'shake256' || prepared.state.hashAlgorithm === 'sha1'
+                ? 'sha512'
+                : prepared.state.hashAlgorithm;
+        const signedBytes = extractSignedBytes(prepared.preparedPdf, prepared.state.byteRange);
+        const contentDigest = computeCmsDigest(contentTsaHash, signedBytes);
+        const contentTsTokenDer = await tsaClient.getTimestampToken(contentDigest, contentTsaHash);
+        const tsCheck = verifyTimestampToken(contentTsTokenDer, contentDigest, {
+            isPreHashed: true,
+            expectedHashAlgorithm: contentTsaHash,
+        });
+        if (!tsCheck.valid) {
+            throw new PadesError(`TSA returned an invalid content-time-stamp token: ${tsCheck.error}`, {
+                code: 'INVALID_TIMESTAMP',
+            });
+        }
+        const signerCert = parseCertificate(certificate);
+        const documentDigest = Buffer.from(prepared.state.documentDigestBase64, 'base64');
+        const cmsPrep = preparePadesSignedAttrs({
+            documentDigest,
+            hashAlgorithm: prepared.state.hashAlgorithm,
+            signerCert,
+            signatureAlgorithm: prepared.state.signatureAlgorithm,
+            pssSaltLength: prepared.state.pssSaltLength,
+            signaturePolicy: options.signaturePolicy,
+            commitmentType: options.commitmentType,
+            signerAttributes: options.signerAttributes,
+            contentTimestampTokenDer: contentTsTokenDer,
+        });
+        prepared = {
+            preparedPdf: prepared.preparedPdf,
+            state: {
+                ...prepared.state,
+                contentTimestampTokenDerBase64: contentTsTokenDer.toString('base64'),
+                signedAttrsSetDerBase64: cmsPrep.signedAttrsSetDer.toString('base64'),
+                signedAttrsImplicit0Base64: cmsPrep.signedAttrsImplicit0.toString('base64'),
+            },
+            toBeSigned: {
+                ...prepared.toBeSigned,
+                signedAttrsDer: cmsPrep.signedAttrsSetDer,
+                digest: cmsPrep.digest,
+                digestInfoDer: cmsPrep.digestInfoDer,
+            },
+        };
+    }
 
     const signatureValue = await options.signer.sign(prepared.toBeSigned);
     const certificateChain = options.signer.getCertificateChain
@@ -401,6 +478,7 @@ export async function signPdf(pdf: Buffer, options: SignPdfOptions): Promise<Buf
         extraValidationData: options.extraValidationData,
         strictLtv: options.strictLtv,
         rejectRevoked: options.rejectRevoked,
+        signaturePolicyStore: options.signaturePolicyStore,
         docTimestampLength: options.docTimestampLength,
     });
 }
