@@ -449,7 +449,9 @@ export async function addLtv(pdf: Buffer, options: AddLtvOptions = {}): Promise<
                 })
                 .filter((c): c is ParsedCertificate => c !== undefined);
 
-            const targetCerts = deduplicateBuffers([...sigCertsDer])
+            // Walk issuer chains from all CMS/TSA certs through parsedSigCerts so AIA-fetched intermediates are also checked
+            const targetCertsMap = new Map<string, ParsedCertificate>();
+            const seedCerts = deduplicateBuffers([...sigCertsDer])
                 .map((der) => {
                     try {
                         return parseCertificate(der);
@@ -458,6 +460,22 @@ export async function addLtv(pdf: Buffer, options: AddLtvOptions = {}): Promise<
                     }
                 })
                 .filter((c): c is ParsedCertificate => c !== undefined);
+            for (const seed of seedCerts) {
+                let cur: ParsedCertificate | undefined = seed;
+                const seenWalk = new Set<string>();
+                while (cur && !seenWalk.has(cur.fingerprint256)) {
+                    seenWalk.add(cur.fingerprint256);
+                    targetCertsMap.set(cur.fingerprint256, cur);
+                    if (cur.subjectDer.equals(cur.issuerDer)) break;
+                    cur = parsedSigCerts.find(
+                        (cand) =>
+                            cand.fingerprint256 !== cur!.fingerprint256 &&
+                            cur!.x509.checkIssued(cand.x509) &&
+                            cur!.x509.verify(cand.x509.publicKey),
+                    );
+                }
+            }
+            const targetCerts = [...targetCertsMap.values()];
 
             const missingRevocation: string[] = [];
             for (const cert of targetCerts) {

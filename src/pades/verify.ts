@@ -81,12 +81,13 @@ export function verifyPdf(pdf: Buffer, options: VerifyPdfOptions = {}): Verifica
     });
 
     // Determine the single authoritative DocMDP certification level ONLY from Catalog /Perms /DocMDP
-    // bound to the first signature (ISO 32000-1 §12.8.2.2.1), and propagate it + accumulated FieldMDP locks
+    // in the certified revision (ISO 32000-1 §12.8.2.2.1), and propagate it + accumulated FieldMDP locks
     let activeDocMdp: 1 | 2 | 3 | undefined;
     if (extracted.length > 0) {
         const firstSig = extracted[0]!;
-        const catalogBody = getObjectBody(ctx.doc, ctx.doc.rootRef.objNum);
-        const permsBody = catalogBody ? resolveValue(ctx.doc, extractDictEntry(catalogBody, 'Perms')) : undefined;
+        const certDoc = revisionDocs[0] ?? ctx.doc;
+        const catalogBody = getObjectBody(certDoc, certDoc.rootRef.objNum);
+        const permsBody = catalogBody ? resolveValue(certDoc, extractDictEntry(catalogBody, 'Perms')) : undefined;
         const docMdpRef = permsBody ? parseRef(extractDictEntry(permsBody, 'DocMDP') ?? '') : undefined;
         if (docMdpRef && docMdpRef.objNum === firstSig.sigObjNum && firstSig.docMdpPermission) {
             activeDocMdp = firstSig.docMdpPermission;
@@ -234,7 +235,7 @@ function validateByteRangeAndCoverage(
                 errors.push('Could not parse intermediate PDF revisions to verify post-signature integrity');
             } else {
                 const nextIsDocTs = nextSig.type === 'DocTimeStamp' || nextSig.subFilter === 'ETSI.RFC3161';
-                if (sig.docMdpPermission === 1 && !nextIsDocTs) {
+                if (activeDocMdp === 1 && !nextIsDocTs) {
                     postSignatureModificationDetected = true;
                     errors.push('Subsequent signature added after DocMDP P=1 certification (no changes permitted)');
                 } else {
@@ -841,23 +842,28 @@ function checkCertificateRevocation(
     for (const ocspDer of ocsps) {
         const res = verifyOcspForCertificate(ocspDer, cert, issuer, { allowWeakAlgorithms });
         if (res && res.signatureValid && res.status !== 'unknown') {
-            // If signed by a delegated OCSP responder lacking id-pkix-ocsp-nocheck, verify the responder itself is not revoked
-            if (
-                res.responderCert &&
-                !res.responderCert.hasOcspNoCheck &&
-                !visitedResponders.has(res.responderCert.fingerprint256)
-            ) {
-                visitedResponders.add(res.responderCert.fingerprint256);
-                const responderRev = checkCertificateRevocation(
-                    res.responderCert,
-                    certPool,
-                    ocsps,
-                    crls,
-                    allowWeakAlgorithms,
-                    visitedResponders,
-                );
-                if (responderRev?.status === 'revoked') {
-                    continue; // Reject OCSP response signed by a revoked delegated responder
+            if (res.responderCert) {
+                const respFp = res.responderCert.fingerprint256;
+                // RFC 6960 §4.2.2.2.1: a delegated OCSP responder MUST NOT vouch for itself or form a cycle
+                if (respFp === cert.fingerprint256 || visitedResponders.has(respFp)) {
+                    continue;
+                }
+                // If delegated responder lacks id-pkix-ocsp-nocheck, recursively verify it with a per-branch visited set
+                if (!res.responderCert.hasOcspNoCheck) {
+                    const branchVisited = new Set(visitedResponders);
+                    branchVisited.add(cert.fingerprint256);
+                    branchVisited.add(respFp);
+                    const responderRev = checkCertificateRevocation(
+                        res.responderCert,
+                        certPool,
+                        ocsps,
+                        crls,
+                        allowWeakAlgorithms,
+                        branchVisited,
+                    );
+                    if (responderRev?.status === 'revoked') {
+                        continue; // Reject OCSP response signed by a revoked delegated responder
+                    }
                 }
             }
             candidates.push(res);

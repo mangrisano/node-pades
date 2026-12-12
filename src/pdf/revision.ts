@@ -44,6 +44,25 @@ export interface RevisionValidationOptions {
     fieldMdpLocks?: Array<{ action: 'All' | 'Include' | 'Exclude'; fields?: string[] }>;
 }
 
+function resolveFullyQualifiedFieldName(doc: ParsedPdfDocument, objNum: number, fieldBody: string): string {
+    const parts: string[] = [];
+    const visited = new Set<number>([objNum]);
+    let currentBody: string | undefined = fieldBody;
+
+    while (currentBody) {
+        const tRaw = extractDictEntry(currentBody, 'T');
+        if (tRaw) {
+            const localName = decodePdfString(tRaw);
+            if (localName) parts.unshift(localName);
+        }
+        const parentRef = parseRef(extractDictEntry(currentBody, 'Parent') ?? '');
+        if (!parentRef || visited.has(parentRef.objNum)) break;
+        visited.add(parentRef.objNum);
+        currentBody = getObjectBody(doc, parentRef.objNum);
+    }
+    return parts.join('.');
+}
+
 function isFieldLockedByFieldMdp(
     fieldName: string,
     locks: Array<{ action: 'All' | 'Include' | 'Exclude'; fields?: string[] }> | undefined,
@@ -323,19 +342,18 @@ export function validateIncrementalRevision(
     const isSigLikeMode = mode === 'signature' || mode === 'doc-timestamp';
 
     // Validate Catalog /Perms immutability: existing /Perms /DocMDP cannot be modified or deleted,
-    // and a later signature MUST NOT retroactively add /Perms /DocMDP to an already-signed document
+    // and a later signature MUST NOT retroactively add /Perms /DocMDP (even if /Perms already existed without /DocMDP)
     const oldPerms = resolveValue(signedDoc, extractDictEntry(signedCatalog, 'Perms'));
     const newPerms = resolveValue(nextDoc, extractDictEntry(nextCatalog, 'Perms'));
     if (newPerms && hasDuplicateDictKeys(newPerms)) {
         return { valid: false, reason: 'Catalog /Perms contains duplicate keys' };
     }
-    if (oldPerms) {
-        const oldDocMdp = extractDictEntry(oldPerms, 'DocMDP');
-        const newDocMdp = newPerms ? extractDictEntry(newPerms, 'DocMDP') : undefined;
-        if (oldDocMdp && (!newDocMdp || normalizePdfValue(oldDocMdp) !== normalizePdfValue(newDocMdp))) {
-            return { valid: false, reason: 'Existing Catalog /Perms /DocMDP entry was modified or removed' };
-        }
-    } else if (newPerms && extractDictEntry(newPerms, 'DocMDP')) {
+    const oldDocMdp = oldPerms ? extractDictEntry(oldPerms, 'DocMDP') : undefined;
+    const newDocMdp = newPerms ? extractDictEntry(newPerms, 'DocMDP') : undefined;
+    if (oldDocMdp && (!newDocMdp || normalizePdfValue(oldDocMdp) !== normalizePdfValue(newDocMdp))) {
+        return { valid: false, reason: 'Existing Catalog /Perms /DocMDP entry was modified or removed' };
+    }
+    if (!oldDocMdp && newDocMdp) {
         return { valid: false, reason: 'Subsequent revision retroactively added Catalog /Perms /DocMDP after signing' };
     }
 
@@ -511,8 +529,7 @@ export function validateIncrementalRevision(
                 ) {
                     const oldFf = parseInt(extractDictEntry(oldBody, 'Ff')?.trim() ?? '0', 10);
                     const isReadOnly = !Number.isNaN(oldFf) && (oldFf & 1) !== 0;
-                    const tRaw = extractDictEntry(oldBody, 'T');
-                    const fieldName = tRaw ? decodePdfString(tRaw) : '';
+                    const fieldName = resolveFullyQualifiedFieldName(signedDoc, objNum, oldBody);
                     if (isReadOnly) {
                         return {
                             valid: false,
