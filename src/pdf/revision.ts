@@ -63,6 +63,23 @@ function resolveFullyQualifiedFieldName(doc: ParsedPdfDocument, objNum: number, 
     return parts.join('.');
 }
 
+function resolveInheritedFieldFlags(doc: ParsedPdfDocument, objNum: number, fieldBody: string): number {
+    const visited = new Set<number>([objNum]);
+    let currentBody: string | undefined = fieldBody;
+    while (currentBody) {
+        const ffRaw = resolveValue(doc, extractDictEntry(currentBody, 'Ff'));
+        if (ffRaw !== undefined) {
+            const parsed = parseInt(ffRaw.trim(), 10);
+            if (!Number.isNaN(parsed)) return parsed;
+        }
+        const parentRef = parseRef(extractDictEntry(currentBody, 'Parent') ?? '');
+        if (!parentRef || visited.has(parentRef.objNum)) break;
+        visited.add(parentRef.objNum);
+        currentBody = getObjectBody(doc, parentRef.objNum);
+    }
+    return 0;
+}
+
 function isFieldLockedByFieldMdp(
     fieldName: string,
     locks: Array<{ action: 'All' | 'Include' | 'Exclude'; fields?: string[] }> | undefined,
@@ -527,8 +544,8 @@ export function validateIncrementalRevision(
                     FILLABLE_FORM_FIELD_TYPES.has(decodePdfName(extractDictEntry(oldBody, 'FT')?.trim() ?? '')) &&
                     dictOnlyChangedKeys(oldBody, newBody, ALLOWED_FORM_FIELD_FILL_KEYS)
                 ) {
-                    const oldFf = parseInt(extractDictEntry(oldBody, 'Ff')?.trim() ?? '0', 10);
-                    const isReadOnly = !Number.isNaN(oldFf) && (oldFf & 1) !== 0;
+                    const oldFf = resolveInheritedFieldFlags(signedDoc, objNum, oldBody);
+                    const isReadOnly = (oldFf & 1) !== 0;
                     const fieldName = resolveFullyQualifiedFieldName(signedDoc, objNum, oldBody);
                     if (isReadOnly) {
                         return {

@@ -1,11 +1,57 @@
 import type { HashAlgorithmName } from '../asn1/oids.js';
+import type { ParsedQcStatements } from '../asn1/x509.js';
 
-export type { HashAlgorithmName };
+export type { HashAlgorithmName, ParsedQcStatements };
 
 /** PAdES conformance levels according to ETSI EN 319 142-1 */
 export type PadesLevel = 'B-B' | 'B-T' | 'B-LT' | 'B-LTA';
 
-export type SignatureAlgorithm = 'rsa-pkcs1v15' | 'rsa-pss' | 'ecdsa';
+export type SignatureAlgorithm = 'rsa-pkcs1v15' | 'rsa-pss' | 'ecdsa' | 'ed25519' | 'ed448';
+
+/** ETSI EN 319 102-1 §5.1.3 normative 3-valued validation status */
+export type EtsiValidationStatus = 'TOTAL_PASSED' | 'TOTAL_FAILED' | 'INDETERMINATE';
+
+/** ETSI EN 319 102-1 §5.1.3 normative sub-indications */
+export type EtsiSubIndication =
+    | 'FORMAT_FAILURE'
+    | 'HASH_FAILURE'
+    | 'SIG_CRYPTO_FAILURE'
+    | 'REVOKED'
+    | 'REVOKED_NO_POE'
+    | 'REVOKED_CA_NO_POE'
+    | 'OUT_OF_BOUNDS_NO_POE'
+    | 'OUT_OF_BOUNDS_NOT_REVOKED'
+    | 'CRYPTO_CONSTRAINTS_FAILURE'
+    | 'NO_CERTIFICATE_CHAIN_FOUND'
+    | 'CERTIFICATE_CHAIN_GENERAL_FAILURE'
+    | 'TRY_LATER'
+    | 'NO_POE'
+    | 'GENERIC';
+
+/** eIDAS certificate qualification classification derived from ETSI EN 319 412-5 QCStatements */
+export type EidasQualificationLevel = 'QES' | 'QSeal' | 'AdES-QC' | 'AdES';
+
+/** ETSI EN 319 142-1 / RFC 5126 signature-policy-identifier (PAdES-EPES) */
+export interface SignaturePolicyOptions {
+    /** Signature policy OID (e.g. '2.16.380.1.1.1') */
+    oid: string;
+    /** Hash algorithm used to compute `hashValue` (default: 'sha256') */
+    hashAlgorithm?: HashAlgorithmName;
+    /** Digest bytes of the signature policy document */
+    hashValue: Buffer;
+    /** Optional policy URI qualifier (`id-spq-ets-uri`) */
+    qualifierUri?: string;
+}
+
+/** ETSI EN 319 122-1 / RFC 5126 commitment-type-indication presets or custom OID */
+export type CommitmentType =
+    | 'proofOfOrigin'
+    | 'proofOfReceipt'
+    | 'proofOfDelivery'
+    | 'proofOfSender'
+    | 'proofOfApproval'
+    | 'proofOfCreation'
+    | (string & {});
 
 export interface SignInput {
     /** DER-encoded CMS SignedAttributes SET (tag 0x31) to be signed */
@@ -221,6 +267,13 @@ export interface SignPdfOptions {
     docMdpPermission?: 1 | 2 | 3;
     /** Optional ISO 32000-1 /FieldMDP + /Lock field-locking policy */
     fieldMdp?: FieldMdpOptions;
+    /** Optional ETSI EN 319 142-1 signature-policy-identifier attribute (PAdES-EPES) */
+    signaturePolicy?: SignaturePolicyOptions;
+    /**
+     * Optional ETSI EN 319 142-1 commitment-type-indication attribute.
+     * Per ETSI EN 319 142-1 Table 1, when present the PDF `/Reason` entry is automatically omitted.
+     */
+    commitmentType?: CommitmentType;
     /**
      * CMS SignerIdentifier format (RFC 5652 §5.3).
      * Defaults to 'issuerAndSerialNumber' (SignerInfo v1).
@@ -306,6 +359,15 @@ export interface PreparedSignatureState {
     readonly signatureAlgorithm: SignatureAlgorithm;
     readonly signerIdentifier: 'issuerAndSerialNumber' | 'subjectKeyIdentifier';
     readonly pssSaltLength?: number;
+    /** Optional serialized signaturePolicy (EPES) for deterministic re-binding in finalizeSignature */
+    readonly signaturePolicy?: {
+        oid: string;
+        hashAlgorithm: HashAlgorithmName;
+        hashValueBase64: string;
+        qualifierUri?: string;
+    };
+    /** Optional commitmentType for deterministic re-binding in finalizeSignature */
+    readonly commitmentType?: CommitmentType;
     /** Base64-encoded signer leaf certificate DER */
     readonly signerCertDerBase64: string;
     /** Base64-encoded DER of CMS SignedAttributes SET (tag 0x31) */
@@ -339,6 +401,10 @@ export interface PrepareSignatureOptions {
     docMdpPermission?: 1 | 2 | 3;
     /** Optional ISO 32000-1 /FieldMDP + /Lock field-locking policy */
     fieldMdp?: FieldMdpOptions;
+    /** Optional ETSI EN 319 142-1 signature-policy-identifier attribute (PAdES-EPES) */
+    signaturePolicy?: SignaturePolicyOptions;
+    /** Optional ETSI EN 319 142-1 commitment-type-indication attribute (suppresses `/Reason` per Table 1) */
+    commitmentType?: CommitmentType;
     /** Enables strict PDF/A-safe signing mode (auto-detected from XMP if omitted) */
     pdfA?: boolean;
     /** Reserved byte size for the CMS /Contents placeholder (default: 16384) */
@@ -416,6 +482,12 @@ export interface SignatureVerificationDetail {
     isDocTimestamp: boolean;
     /** Overall validity of this signature (integrity + crypto + ESSCertIDv2 + timestamp if present) */
     valid: boolean;
+    /** Normative ETSI EN 319 102-1 3-valued validation status */
+    status: EtsiValidationStatus;
+    /** Normative ETSI EN 319 102-1 sub-indication when status is not TOTAL_PASSED */
+    subIndication?: EtsiSubIndication;
+    /** Best-Signature-Time (POE) established by signature timestamp or subsequent DocTimeStamp */
+    bestSignatureTime?: Date;
     /** ByteRange covered bytes match the CMS messageDigest */
     integrityValid: boolean;
     /** Cryptographic signature over SignedAttributes verified against signer certificate */
@@ -434,6 +506,10 @@ export interface SignatureVerificationDetail {
         fingerprint256: string;
         expiredAtValidationTime: boolean;
         notYetValidAtValidationTime: boolean;
+        /** Parsed eIDAS QCStatements (ETSI EN 319 412-5), if present */
+        qcStatements?: ParsedQcStatements;
+        /** eIDAS qualification classification inferred from QCStatements */
+        eidasQualification?: EidasQualificationLevel;
     };
     /** Trust chain verification result (only evaluated if trustedCertificates provided) */
     chainTrusted?: boolean;
@@ -445,6 +521,10 @@ export interface SignatureVerificationDetail {
     docMdpPermission?: 1 | 2 | 3;
     /** FieldMDP locking policy if this signature locks form fields */
     fieldMdp?: FieldMdpOptions;
+    /** Signature policy OID (PAdES-EPES), if present in CMS SignedAttributes */
+    signaturePolicyOid?: string;
+    /** Commitment type OID, if present in CMS SignedAttributes */
+    commitmentTypeOid?: string;
     /** Signature metadata from PDF dictionary */
     reason?: string;
     location?: string;
@@ -465,6 +545,8 @@ export interface SignatureVerificationDetail {
 export interface VerificationResult {
     /** True if at least one signature exists and all signatures are valid */
     valid: boolean;
+    /** Overall ETSI EN 319 102-1 3-valued validation status across all signatures */
+    status: EtsiValidationStatus;
     /** All signatures and DocTimeStamps found in the PDF, in document order */
     signatures: SignatureVerificationDetail[];
     /** Whether the PDF contains a /DSS (Document Security Store) dictionary */

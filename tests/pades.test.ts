@@ -1313,6 +1313,117 @@ describe('node-pades', () => {
             expect(tail).toContain('/ToUnicode');
         }
     });
+
+    it('supports Milestone 3: Ed25519 (RFC 8419), PAdES-EPES signaturePolicy, commitmentType (no /Reason), ETSI 319 102-1 status/POE, and QCStatements', async () => {
+        const signer = createAsyncTestSigner({
+            certPem: pki.rsaSignerCertPem,
+            keyPem: pki.rsaSignerKeyPem,
+            chainPems: [pki.rootCertPem],
+        });
+
+        // 1. PAdES-EPES (signaturePolicy) + commitmentType ('proofOfApproval') suppresses /Reason per EN 319 142-1 Table 1
+        const policyHash = (await import('node:crypto'))
+            .createHash('sha256')
+            .update('sample-policy-document')
+            .digest();
+        const epesPdf = await signPdf(classicPdf, {
+            signer,
+            level: 'B-LTA',
+            tsa,
+            revocationProvider,
+            reason: 'Should be suppressed because commitmentType is set',
+            signaturePolicy: {
+                oid: '2.16.380.1.1.1',
+                hashAlgorithm: 'sha256',
+                hashValue: policyHash,
+                qualifierUri: 'https://example.org/policy.pdf',
+            },
+            commitmentType: 'proofOfApproval',
+        });
+        const epesRes = verifyPdf(epesPdf, { trustedCertificates: [pki.rootCertPem] });
+        expect(epesRes.valid).toBe(true);
+        expect(epesRes.status).toBe('TOTAL_PASSED');
+        expect(epesRes.signatures[0]!.status).toBe('TOTAL_PASSED');
+        expect(epesRes.signatures[0]!.subIndication).toBeUndefined();
+        expect(epesRes.signatures[0]!.signaturePolicyOid).toBe('2.16.380.1.1.1');
+        expect(epesRes.signatures[0]!.commitmentTypeOid).toBe('1.2.840.113549.1.9.16.6.5');
+        expect(epesRes.signatures[0]!.reason).toBeUndefined();
+        expect(epesRes.signatures[0]!.bestSignatureTime).toBeInstanceOf(Date);
+        expect(epesRes.signatures[0]!.signerCertificate?.eidasQualification).toBe('AdES');
+
+        // 2. ETSI EN 319 102-1 status & subIndications (INDETERMINATE when untrusted / expired, TOTAL_FAILED on hash failure)
+        const untrusted = verifyPdf(epesPdf);
+        expect(untrusted.status).toBe('INDETERMINATE');
+        expect(untrusted.signatures[0]!.subIndication).toBe('NO_CERTIFICATE_CHAIN_FOUND');
+
+        const tamperedEpes = Buffer.from(epesPdf);
+        const helloIdx = tamperedEpes.indexOf(Buffer.from('Hello PAdES!', 'ascii'));
+        tamperedEpes[helloIdx] = 'Z'.charCodeAt(0);
+        const tamperedRes = verifyPdf(tamperedEpes, { trustedCertificates: [pki.rootCertPem] });
+        expect(tamperedRes.status).toBe('TOTAL_FAILED');
+        expect(tamperedRes.signatures[0]!.subIndication).toBe('HASH_FAILURE');
+
+        // 3. Ed25519 (RFC 8419) end-to-end signing & verification using real OpenSSL Ed25519 cert
+        const edKeyPath = join(pki.dir, 'ed25519.key');
+        const edCsrPath = join(pki.dir, 'ed25519.csr');
+        const edCrtPath = join(pki.dir, 'ed25519.crt');
+        execFileSync('openssl', ['genpkey', '-algorithm', 'ED25519', '-out', edKeyPath], { stdio: 'pipe' });
+        execFileSync('openssl', ['req', '-new', '-key', edKeyPath, '-subj', '/CN=Elena Ed25519', '-out', edCsrPath], {
+            stdio: 'pipe',
+        });
+        execFileSync(
+            'openssl',
+            [
+                'x509',
+                '-req',
+                '-in',
+                edCsrPath,
+                '-CA',
+                join(pki.dir, 'root.crt'),
+                '-CAkey',
+                join(pki.dir, 'root.key'),
+                '-CAcreateserial',
+                '-days',
+                '365',
+                '-extfile',
+                join(pki.dir, 'ca.cnf'),
+                '-extensions',
+                'v3_signer',
+                '-out',
+                edCrtPath,
+            ],
+            { stdio: 'pipe' },
+        );
+        const edCertPem = readFileSync(edCrtPath, 'utf8');
+        const edKeyPem = readFileSync(edKeyPath, 'utf8');
+        const { sign: cryptoSign } = await import('node:crypto');
+        const edSigner = {
+            getCertificate: () => edCertPem,
+            getCertificateChain: () => [pki.rootCertPem],
+            sign: async ({ signedAttrsDer }: { signedAttrsDer: Buffer }) =>
+                cryptoSign(null, signedAttrsDer, edKeyPem),
+        };
+        const edSigned = await signPdf(classicPdf, { signer: edSigner, level: 'B-B' });
+        const edRes = verifyPdf(edSigned, { trustedCertificates: [pki.rootCertPem] });
+        expect(edRes.valid).toBe(true);
+        expect(edRes.status).toBe('TOTAL_PASSED');
+        expect(edRes.signatures[0]!.signerCertificate?.subject).toContain('Elena Ed25519');
+
+        // 4. RFC 8419 §3.1: Ed25519 with non-SHA-512 hashAlgorithm MUST throw UNSUPPORTED_ALGORITHM
+        await expect(
+            signPdf(classicPdf, { signer: edSigner, level: 'B-B', hashAlgorithm: 'sha256' }),
+        ).rejects.toSatisfy(
+            (err: unknown) => err instanceof PadesError && err.code === 'UNSUPPORTED_ALGORITHM',
+        );
+
+        // 5. Untrusted DocTimeStamp MUST NOT grant POE / bestSignatureTime to an earlier signature
+        const bbOnly = await signPdf(classicPdf, { signer, level: 'B-B' });
+        const withDocTs = await addDocTimestamp(bbOnly, { tsa });
+        // Verify with untrustedCaCertPem: DocTimeStamp is untrusted -> sig[0] must NOT inherit its POE
+        const untrustedPoeRes = verifyPdf(withDocTs, { trustedCertificates: [pki.untrustedCaCertPem] });
+        expect(untrustedPoeRes.valid).toBe(false);
+        expect(untrustedPoeRes.signatures[0]!.bestSignatureTime).toBeUndefined();
+    });
 });
 
 /** Builds a valid 2x2 RGBA 8-bit PNG in memory for visible signature image testing. */

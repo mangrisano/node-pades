@@ -9,11 +9,36 @@ import {
     decodeTime,
     type DerNode,
 } from '../asn1/der.js';
-import { OID, oidToHashName, type HashAlgorithmName } from '../asn1/oids.js';
+import { OID, oidToHashName, type CmsHashAlgorithmName } from '../asn1/oids.js';
 import { parseCertificate, type ParsedCertificate } from '../asn1/x509.js';
 import { isPublicKeyStrongEnough } from '../cms/parser.js';
 
 export type RevocationStatus = 'good' | 'revoked' | 'unknown';
+
+export type CrlReasonName =
+    | 'unspecified'
+    | 'keyCompromise'
+    | 'cACompromise'
+    | 'affiliationChanged'
+    | 'superseded'
+    | 'cessationOfOperation'
+    | 'certificateHold'
+    | 'removeFromCRL'
+    | 'privilegeWithdrawn'
+    | 'aACompromise';
+
+const CRL_REASON_MAP: Record<number, CrlReasonName> = {
+    0: 'unspecified',
+    1: 'keyCompromise',
+    2: 'cACompromise',
+    3: 'affiliationChanged',
+    4: 'superseded',
+    5: 'cessationOfOperation',
+    6: 'certificateHold',
+    8: 'removeFromCRL',
+    9: 'privilegeWithdrawn',
+    10: 'aACompromise',
+};
 
 export interface RevocationCheckResult {
     status: RevocationStatus;
@@ -23,12 +48,14 @@ export interface RevocationCheckResult {
     nextUpdate?: Date;
     producedAt?: Date;
     revocationTime?: Date;
+    /** RFC 5280 §5.3.1 CRLReason (e.g. keyCompromise, cACompromise, superseded) */
+    revocationReason?: CrlReasonName;
     /** Delegated OCSP responder certificate that signed the BasicOCSPResponse, if distinct from issuer */
     responderCert?: ParsedCertificate;
     error?: string;
 }
 
-function resolveSignatureDigestAlg(sigAlgOid: string, params?: DerNode): HashAlgorithmName | 'sha1' | undefined {
+function resolveSignatureDigestAlg(sigAlgOid: string, params?: DerNode): CmsHashAlgorithmName | undefined {
     switch (sigAlgOid) {
         case OID.SHA1_WITH_RSA:
             return 'sha1';
@@ -221,6 +248,27 @@ export function verifyCrlForCertificate(
                 const revokedSerial = decodeIntegerBigInt(entry.children[0]!);
                 if (revokedSerial === targetSerial) {
                     const revocationTime = decodeTime(entry.children[1]!);
+                    let revocationReason: CrlReasonName | undefined;
+                    // Optional crlEntryExtensions SEQUENCE (entry.children[2])
+                    if (entry.children[2]?.tag === TAG.SEQUENCE) {
+                        for (const ext of entry.children[2]!.children) {
+                            if (ext.children.length < 2) continue;
+                            if (decodeOid(ext.children[0]!) === OID.CRL_REASON) {
+                                const valNode =
+                                    ext.children.length >= 3 && ext.children[1]!.tag === TAG.BOOLEAN
+                                        ? ext.children[2]!
+                                        : ext.children[1]!;
+                                try {
+                                    const enumNode = decodeDer(valNode.content);
+                                    if (enumNode.tag === TAG.ENUMERATED) {
+                                        revocationReason = CRL_REASON_MAP[Number(decodeIntegerBigInt(enumNode))];
+                                    }
+                                } catch {
+                                    // ignore malformed reason
+                                }
+                            }
+                        }
+                    }
                     return {
                         status: 'revoked',
                         source: 'crl',
@@ -228,6 +276,7 @@ export function verifyCrlForCertificate(
                         thisUpdate,
                         nextUpdate,
                         revocationTime,
+                        revocationReason,
                     };
                 }
             }
@@ -412,12 +461,22 @@ export function verifyOcspForCertificate(
         }
         if (certStatusNode.tagClass === 2 && certStatusNode.tagNumber === 1) {
             let revocationTime: Date | undefined;
+            let revocationReason: CrlReasonName | undefined;
             if (certStatusNode.children[0]) {
                 try {
                     revocationTime = decodeTime(certStatusNode.children[0]!);
                 } catch {
                     // ignore
                 }
+            }
+            // Optional [0] EXPLICIT CRLReason ENUMERATED inside RevokedInfo (RFC 6960 §4.2.1)
+            if (
+                certStatusNode.children[1]?.tagClass === 2 &&
+                certStatusNode.children[1]?.tagNumber === 0 &&
+                certStatusNode.children[1]?.children[0]?.tag === TAG.ENUMERATED
+            ) {
+                revocationReason =
+                    CRL_REASON_MAP[Number(decodeIntegerBigInt(certStatusNode.children[1]!.children[0]!))];
             }
             return {
                 status: 'revoked',
@@ -427,6 +486,7 @@ export function verifyOcspForCertificate(
                 nextUpdate,
                 producedAt,
                 revocationTime,
+                revocationReason,
                 responderCert: delegatedResponderCert,
             };
         }
