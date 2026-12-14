@@ -4,8 +4,8 @@ import type { EidasQualificationLevel } from '../pades/types.js';
 export interface TslQualificationRule {
     /** Exact qualifier URIs from `<Qualifiers><Qualifier uri="..."/>` */
     qualifierUris: string[];
-    /** Optional PolicySet OIDs from `<CriteriaList><PolicySet>` */
-    policyOids: string[];
+    /** Per-PolicySet OID lists from `<CriteriaList><PolicySet>` (each set requires ALL its OIDs) */
+    policySets: string[][];
     /** CriteriaList assert attribute ('all' | 'atLeastOne' | 'none') */
     assertMode: 'all' | 'atLeastOne' | 'none';
     /** True if CriteriaList contains non-PolicySet criteria (e.g. KeyUsage/OtherCriteria) we don't evaluate */
@@ -202,7 +202,7 @@ export function parseEtsiTrustedList(input: Buffer | string): ParsedTrustedList 
                     qeBlock,
                 );
             let assertMode: 'all' | 'atLeastOne' | 'none' = 'all';
-            const policyOids: string[] = [];
+            const policySets: string[][] = [];
             let hasUnsupportedCriteria = false;
             if (criteriaMatch) {
                 const attrs = criteriaMatch[1] ?? '';
@@ -213,16 +213,18 @@ export function parseEtsiTrustedList(input: Buffer | string): ParsedTrustedList 
                     assertMode = mode === 'atleastone' ? 'atLeastOne' : mode === 'none' ? 'none' : 'all';
                 }
                 for (const ps of extractAllTagBlocks(body, 'PolicySet')) {
+                    const setOids: string[] = [];
                     for (const oidText of extractAllTagBlocks(ps, 'Identifier')) {
                         const cleaned = oidText.trim().replace(/^urn:oid:/i, '');
-                        if (cleaned) policyOids.push(cleaned);
+                        if (cleaned) setOids.push(cleaned);
                     }
+                    if (setOids.length > 0) policySets.push(setOids);
                 }
                 if (/<(?:[A-Za-z0-9_.-]+:)?(?:KeyUsage|OtherCriteriaList|CriteriaList)\b/i.test(body)) {
                     hasUnsupportedCriteria = true;
                 }
             }
-            qualificationRules.push({ qualifierUris, policyOids, assertMode, hasUnsupportedCriteria });
+            qualificationRules.push({ qualifierUris, policySets, assertMode, hasUnsupportedCriteria });
         }
 
         // Parse <ServiceHistory><ServiceHistoryInstance> (ETSI TS 119 612 §5.5.10)
@@ -263,17 +265,27 @@ export function parseEtsiTrustedList(input: Buffer | string): ParsedTrustedList 
     };
 }
 
-function ruleMatchesCertificate(rule: TslQualificationRule, cert: ParsedCertificate): boolean {
-    if (rule.hasUnsupportedCriteria) return false;
-    if (rule.policyOids.length === 0) return true;
+function evaluatePolicySets(rule: TslQualificationRule, cert: ParsedCertificate): boolean {
+    if (rule.policySets.length === 0) return true;
     const certPolicies = new Set(cert.policyOids);
+    // ETSI TS 119 612 §5.5.9.2: each PolicySet matches only if ALL of its policy OIDs are in cert
+    const setMatches = (setOids: string[]): boolean => setOids.every((oid) => certPolicies.has(oid));
     if (rule.assertMode === 'all') {
-        return rule.policyOids.every((oid) => certPolicies.has(oid));
+        return rule.policySets.every(setMatches);
     }
     if (rule.assertMode === 'atLeastOne') {
-        return rule.policyOids.some((oid) => certPolicies.has(oid));
+        return rule.policySets.some(setMatches);
     }
-    return rule.policyOids.every((oid) => !certPolicies.has(oid));
+    return rule.policySets.every((s) => !setMatches(s));
+}
+
+function ruleCanApplyAsDowngrade(rule: TslQualificationRule, cert: ParsedCertificate): boolean {
+    if (!rule.hasUnsupportedCriteria) return evaluatePolicySets(rule, cert);
+    // Fail-closed for downgrade rules with unsupported criteria unless assert="all" already excludes cert via PolicySet
+    if (rule.assertMode === 'all' && rule.policySets.length > 0 && !evaluatePolicySets(rule, cert)) {
+        return false;
+    }
+    return true;
 }
 
 /**
@@ -303,23 +315,27 @@ export function resolveEidasQualificationWithTsl(
             return 'AdES';
         }
 
-        // Apply matching QualificationElement rules (ETSI TS 119 612 §5.5.9.2)
+        // Apply matching QualificationElement rules (ETSI TS 119 612 §5.5.9.2):
+        // - Upgrade qualifiers require full criteria evaluation (`!hasUnsupportedCriteria && evaluatePolicySets`)
+        // - Downgrade qualifiers (NotQualified, QCNoQSCD) fail closed when criteria are unevaluable
         for (const rule of matchedCaService.qualificationRules) {
-            if (!ruleMatchesCertificate(rule, cert)) continue;
+            const exactMatch = !rule.hasUnsupportedCriteria && evaluatePolicySets(rule, cert);
+            const downgradeMatch = ruleCanApplyAsDowngrade(rule, cert);
             for (const qUri of rule.qualifierUris) {
                 if (uriEndsWith(qUri, '/notqualified')) {
-                    return 'AdES';
-                }
-                if (uriEndsWith(qUri, '/qcstatement')) {
-                    isQualified = true;
+                    if (downgradeMatch) return 'AdES';
                 } else if (uriEndsWith(qUri, '/qcnoqscd') || uriEndsWith(qUri, '/qcnosscd')) {
-                    isQscd = false;
-                } else if (uriEndsWith(qUri, '/qcwithqscd') || uriEndsWith(qUri, '/qcwithsscd')) {
-                    isQscd = true;
-                } else if (uriEndsWith(qUri, '/qcforesig') && qcTypes.length === 0) {
-                    qcTypes = ['esign'];
-                } else if (uriEndsWith(qUri, '/qcforeseal') && qcTypes.length === 0) {
-                    qcTypes = ['eseal'];
+                    if (downgradeMatch) isQscd = false;
+                } else if (exactMatch) {
+                    if (uriEndsWith(qUri, '/qcstatement')) {
+                        isQualified = true;
+                    } else if (uriEndsWith(qUri, '/qcwithqscd') || uriEndsWith(qUri, '/qcwithsscd')) {
+                        isQscd = true;
+                    } else if (uriEndsWith(qUri, '/qcforesig') && qcTypes.length === 0) {
+                        qcTypes = ['esign'];
+                    } else if (uriEndsWith(qUri, '/qcforeseal') && qcTypes.length === 0) {
+                        qcTypes = ['eseal'];
+                    }
                 }
             }
         }
