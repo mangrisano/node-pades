@@ -574,14 +574,19 @@ export async function assemblePadesCms(options: AssemblePadesCmsOptions): Promis
         );
     }
 
+    // Pre-validate & encode signaturePolicyStore BEFORE calling TSA so invalid config never wastes a TSA request
+    const policyStoreAttr = options.signaturePolicyStore
+        ? encodeSignaturePolicyStoreAttribute(options.signaturePolicyStore)
+        : undefined;
+
     // Optional unsigned attributes: id-aa-signatureTimeStampToken (B-T) and id-aa-ets-sigPolicyStore
     const unsignedAttrsList: Buffer[] = [];
     if (getSignatureTimestamp) {
         const tstTokenDer = await getSignatureTimestamp(signatureValue);
         unsignedAttrsList.push(encodeAttribute(OID.SIGNATURE_TIMESTAMP_TOKEN, [tstTokenDer]));
     }
-    if (options.signaturePolicyStore) {
-        unsignedAttrsList.push(encodeSignaturePolicyStoreAttribute(options.signaturePolicyStore));
+    if (policyStoreAttr) {
+        unsignedAttrsList.push(policyStoreAttr);
     }
 
     let cmsDer = preTsaCmsDer;
