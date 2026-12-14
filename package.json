@@ -1,6 +1,6 @@
 {
     "name": "node-pades",
-    "version": "0.5.1",
+    "version": "0.5.2",
     "description": "Zero-dependency Node.js TypeScript library for PAdES (B-B, B-T, B-LT, B-LTA) PDF digital signatures with custom async signers, visible signatures, incremental multi-signing, and verification.",
     "type": "module",
     "main": "./dist/index.cjs",
