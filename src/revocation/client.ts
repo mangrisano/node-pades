@@ -151,8 +151,14 @@ export class HttpRevocationProvider implements RevocationProvider {
         this.maxOcspResponseBytes = options?.maxOcspResponseBytes ?? DEFAULT_MAX_OCSP_BYTES;
         this.maxCrlResponseBytes = options?.maxCrlResponseBytes ?? DEFAULT_MAX_CRL_BYTES;
         this.ocspHashAlgorithm = options?.ocspHashAlgorithm ?? 'sha1';
+        if (options?.requireOcspNonce && options?.includeOcspNonce === false) {
+            throw new PadesError(
+                'Conflicting OCSP options: requireOcspNonce=true cannot be combined with includeOcspNonce=false',
+                { code: 'CONFIGURATION_ERROR' },
+            );
+        }
         this.requireOcspNonce = options?.requireOcspNonce ?? false;
-        this.includeOcspNonce = options?.includeOcspNonce ?? this.requireOcspNonce;
+        this.includeOcspNonce = Boolean(options?.includeOcspNonce || this.requireOcspNonce);
     }
 
     async collectValidationData(certificatesDer: Buffer[]): Promise<ValidationDataBundle> {

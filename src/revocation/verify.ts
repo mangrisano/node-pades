@@ -489,6 +489,18 @@ export function verifyOcspForCertificate(
             };
         }
 
+        if (options?.requireNonce && !options?.expectedNonce) {
+            return {
+                status: 'unknown',
+                source: 'ocsp',
+                signatureValid: false,
+                thisUpdate,
+                nextUpdate,
+                producedAt,
+                error: 'OCSP nonce verification required but no expectedNonce was provided',
+            };
+        }
+
         if (options?.expectedNonce) {
             if (responseNonce) {
                 if (!responseNonce.equals(options.expectedNonce)) {
