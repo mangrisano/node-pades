@@ -8,6 +8,7 @@ export {
     extendLta,
 } from './pades/sign.js';
 export { verifyPdf } from './pades/verify.js';
+export { createPemSigner, type PemSignerOptions } from './pades/signer.js';
 export { PadesError, type PadesErrorCode, type PadesErrorOptions } from './errors.js';
 
 // Built-in RFC 3161 TSA & OCSP/CRL Revocation clients
@@ -28,13 +29,18 @@ export {
     type RevocationStatus,
 } from './revocation/verify.js';
 
-// ETSI TS 119 612 EU Trusted Lists (eIDAS TSL)
+// ETSI TS 119 612 EU Trusted Lists (eIDAS TSL) & TS 119 102-2 XML Validation Report
 export {
     parseEtsiTrustedList,
     type ParsedTrustedList,
     type ParsedTslService,
     type TslServiceQualifiers,
 } from './eidas/tsl.js';
+export {
+    ETSI_VALIDATION_REPORT_NS,
+    formatValidationReportXml,
+    type FormatValidationReportOptions,
+} from './eidas/report.js';
 
 // Certificate & CMS utilities
 export {

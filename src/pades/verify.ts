@@ -251,6 +251,7 @@ export function verifyPdf(pdf: Buffer, options: VerifyPdfOptions = {}): Verifica
             crls: ctx.dss.crlsRefs.length,
             vriEntries: ctx.dss.vriKeys.length,
         },
+        validationTime: ctx.options.validationDate ?? ctx.now,
         overallLevel,
     };
 }
