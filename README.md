@@ -1,6 +1,6 @@
 # node-pades
 
-Zero-dependency Node.js TypeScript library for **PAdES** (**B-B**, **B-T**, **B-LT**, **B-LTA**) PDF digital signatures compliant with **ETSI EN 319 142-1 / 142-2**, **ETSI EN 319 102-1**, **ETSI TS 119 312**, **ETSI EN 319 412-5 (eIDAS QCStatements)**, **ETSI TS 119 612 (EU Trusted Lists)**, **ISO 32000-1 / ISO 32000-2**, **ISO 19005 (PDF/A-safe)**, **RFC 5652**, **RFC 5035**, **RFC 3161 / 5816**, **RFC 6960 / 8954**, **RFC 5280**, and **RFC 8419**.
+Zero-dependency Node.js TypeScript library for **PAdES** (**B-B**, **B-T**, **B-LT**, **B-LTA**) PDF digital signatures compliant with **ETSI EN 319 142-1 / 142-2**, **ETSI EN 319 102-1**, **ETSI TS 119 102-2 (XML Validation Reports)**, **ETSI TS 119 312**, **ETSI EN 319 412-5 (eIDAS QCStatements)**, **ETSI TS 119 612 (EU Trusted Lists)**, **ISO 32000-1 / ISO 32000-2**, **ISO 19005 (PDF/A-safe)**, **RFC 5652**, **RFC 5035**, **RFC 3161 / 5816**, **RFC 6960 / 8954**, **RFC 5280**, and **RFC 8419**.
 
 ## Installation
 
@@ -19,7 +19,39 @@ Requires Node.js `>= 20.0.0`. Ships dual **ESM + CJS** builds with full TypeScri
 - **ISO 32000-1 / 2.0 Workflows**: true incremental updates (classic xref tables, PDF 1.5+ xref/object streams, hybrid xrefs, PDF 2.0 native), signing **pre-existing empty `/FT /Sig` template fields** in-place, `/DocMDP` (`P=1/2/3`), `/FieldMDP` + indirect `/Lock`, and optional `/VRI /TS` inspection
 - **PDF/A-safe & Pan-EU Unicode Visible Signatures**: auto-detects PDF/A XMP (UTF-8 & UTF-16), emits device-independent `/CalRGB`/`/CalGray`, automatically embeds **Unicode Type0 / `CIDFontType2` + `/Identity-H` + `/ToUnicode` CMap** for non-WinAnsi scripts, flattens PNG alpha (`PLTE`/`tRNS`/RGBA), handles `/Rotate` (`90`/`180`/`270`), and supports frontend `origin: 'top-left'`, `units: 'percent'`, and image-only stamps
 - **Hardened ETSI EN 319 102-1 & eIDAS Verification (`verifyPdf`)**: fail-closed trust (`trustedCertificates` or **ETSI TS 119 612 EU Trusted Lists** `trustedLists` with role-separated `CA/QC` vs `TSA/QTST`, `ServiceHistory`, `QualificationElement`/`CriteriaList` & `NotQualified`), 3-valued `status` (`TOTAL_PASSED` / `TOTAL_FAILED` / `INDETERMINATE`) + Table 5 `subIndication`, per-revision integrity diffing against shadow/overlay/DocMDP/FieldMDP attacks, reverse-order trusted `DocTimeStamp` POE (`bestSignatureTime`), bounded DFS chain validation with **RFC 5280 `NameConstraints`** (`dNSName`, `rfc822Name` incl. Subject DN `emailAddress`, normalized `directoryName`, `iPAddress`), **Base CRL + Delta CRL** (`removeFromCRL`, IDP `[0]` CDP matching), `CRLReason`, and eIDAS qualification (`QES` / `QSeal` / `AdES-QC` / `AdES`)
-- **Enterprise Resilience**: typed `PadesError` (`code`, `retryable`, `partialPdf`), injectable `fetchFn` & `lookupFn`, and built-in SSRF/redirect/size-limit hardening on HTTP TSA & revocation clients
+- **Enterprise Resilience & Turnkey Tooling**: built-in `createPemSigner()` (RSA, RSA-PSS, ECDSA, Ed25519/Ed448, encrypted keys with passphrase), **ETSI TS 119 102-2 XML Validation Reports** (`formatValidationReportXml()`), typed `PadesError` (`code`, `retryable`, `partialPdf`), injectable `fetchFn` & `lookupFn`, and built-in SSRF/redirect/size-limit hardening on HTTP TSA & revocation clients
+
+## Standards & Interoperability Matrix
+
+| Standard / Tool | Coverage |
+| --- | --- |
+| **ETSI EN 319 142-1** (PAdES Baseline) | `B-B`, `B-T`, `B-LT`, `B-LTA`, Table 1 attributes (`ESSCertIDv2` + `IssuerSerial`, `signaturePolicy` + `SPuri`/`SPUserNotice`, `signaturePolicyStore`, `commitmentType`, full `SignerAttributesV2`, `content-time-stamp`), `/DSS` + `/VRI` + `/VRI /TS`, `DocTimeStamp`, `extendLta()` |
+| **ETSI EN 319 142-2** | `adbe.pkcs7.detached` signing & verification, `adbe.pkcs7.sha1` legacy verification |
+| **ETSI EN 319 102-1 & TS 119 102-2** | 3-valued `status` + Table 5 `subIndication`, trusted POE, `formatValidationReportXml()` V1.4.1 XML reports |
+| **ETSI TS 119 612 & EN 319 412-5** | EU Trusted Lists (`parseEtsiTrustedList`, `ServiceHistory`, `QualificationElement`/`PolicySet`, `CA/QC` vs `TSA/QTST`) & `QCStatements` (`QES` / `QSeal` / `AdES-QC` / `AdES`) |
+| **RFC 5280 / 6960 / 8954 / 3161** | `NameConstraints`, Base + Delta CRL (`removeFromCRL`, IDP `[0]` CDP matching), OCSP SHA-1/SHA-2 + Nonce, RFC 3161 TSA |
+| **ISO 32000-1 / 2.0 & ISO 19005 (PDF/A)** | Classic xref + xref/object streams, `/DocMDP`, `/FieldMDP` + `/Lock`, PDF/A-1/2/3/4 safe appearances, OpenSSL CMS verified in CI |
+
+## Quick Start: Local PEM Signer (3 lines)
+
+```ts
+import { readFileSync, writeFileSync } from 'node:fs';
+import { createPemSigner, signPdf, verifyPdf, formatValidationReportXml } from 'node-pades';
+
+const signer = createPemSigner({
+    certificate: readFileSync('signer.crt', 'utf8'),
+    privateKey: readFileSync('signer.key', 'utf8'),
+    passphrase: process.env.KEY_PASSPHRASE, // optional
+    certificateChain: [readFileSync('ca.crt', 'utf8')],
+});
+
+const signed = await signPdf(readFileSync('document.pdf'), { signer, level: 'B-B' });
+const report = verifyPdf(signed, { trustedCertificates: [readFileSync('ca.crt', 'utf8')] });
+const xmlReport = formatValidationReportXml(report, { documentName: 'document.pdf' });
+writeFileSync('document-signed.pdf', signed);
+```
+
+See also runnable recipes in [`examples/`](./examples/): `two-step-otp-api.mjs`, `lta-renewal-cron.mjs`, `generate-demo.mjs`, and `visual-signer.mjs`.
 
 ## Quick Start: Single-Call Signing & Verification
 
