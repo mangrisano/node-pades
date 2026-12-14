@@ -140,6 +140,7 @@ export function prepareSignature(pdf: Buffer, options: PrepareSignatureOptions):
                   hashAlgorithm: options.signaturePolicy.hashAlgorithm ?? 'sha256',
                   hashValueBase64: options.signaturePolicy.hashValue.toString('base64'),
                   qualifierUri: options.signaturePolicy.qualifierUri,
+                  userNotice: options.signaturePolicy.userNotice,
               }
             : undefined,
         commitmentType: options.commitmentType,
@@ -245,6 +246,7 @@ export async function finalizeSignature(
                   hashAlgorithm: state.signaturePolicy.hashAlgorithm,
                   hashValue: Buffer.from(state.signaturePolicy.hashValueBase64, 'base64'),
                   qualifierUri: state.signaturePolicy.qualifierUri,
+                  userNotice: state.signaturePolicy.userNotice,
               }
             : undefined,
         commitmentType: state.commitmentType,
@@ -527,10 +529,14 @@ export async function addLtv(pdf: Buffer, options: AddLtvOptions = {}): Promise<
             for (const c of cms.certificates) {
                 sigCertsDer.push(c.rawDer);
             }
-            // Also include TSA certificates from signatureTimeStampToken (ETSI EN 319 142-1 B-LT)
-            if (cms.signerInfo.signatureTimestampTokenDer) {
+            // Also include TSA certificates from signatureTimeStampToken and contentTimestamp (ETSI EN 319 142-1 B-LT)
+            for (const tsDer of [
+                cms.signerInfo.signatureTimestampTokenDer,
+                cms.signerInfo.contentTimestampTokenDer,
+            ]) {
+                if (!tsDer) continue;
                 try {
-                    const tsaCms = parseCmsSignedData(cms.signerInfo.signatureTimestampTokenDer);
+                    const tsaCms = parseCmsSignedData(tsDer);
                     for (const c of tsaCms.certificates) {
                         sigCertsDer.push(c.rawDer);
                     }

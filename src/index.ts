@@ -16,6 +16,9 @@ export {
     HttpRevocationProvider,
     buildOcspRequest,
     isOcspResponseSuccessful,
+    type BuildOcspRequestOptions,
+    type HttpRevocationProviderOptions,
+    type OcspCertIdHashAlgorithm,
 } from './revocation/client.js';
 export {
     verifyCrlForCertificate,

@@ -45,12 +45,16 @@ export interface SignaturePolicyOptions {
     hashValue: Buffer;
     /** Optional policy URI qualifier (`id-spq-ets-uri`) */
     qualifierUri?: string;
+    /** Optional policy user notice explicit text (`id-spq-ets-unotice`) */
+    userNotice?: string;
 }
 
 /** ETSI EN 319 122-1 §5.2.9 signature-policy-store unsigned attribute */
 export interface SignaturePolicyStoreOptions {
-    /** Policy document OID (matches signaturePolicy.oid) */
-    oid: string;
+    /** Technical specification OID of the policy document format (SPDocSpecification.oid) */
+    oid?: string;
+    /** Technical specification URI of the policy document format (SPDocSpecification.uri, IA5String) */
+    uri?: string;
     /** Raw bytes of the signature policy document to embed inside the unsigned attribute */
     document: Buffer;
 }
@@ -396,6 +400,7 @@ export interface PreparedSignatureState {
         hashAlgorithm: HashAlgorithmName;
         hashValueBase64: string;
         qualifierUri?: string;
+        userNotice?: string;
     };
     /** Optional commitmentType for deterministic re-binding in finalizeSignature */
     readonly commitmentType?: CommitmentType;
@@ -587,6 +592,8 @@ export interface SignatureVerificationDetail {
     signingDate?: string;
     /** Embedded RFC 3161 signature timestamp (for B-T+) or DocTimeStamp info */
     timestamp?: TimestampVerificationDetail;
+    /** Embedded RFC 3161 content-time-stamp (id-aa-ets-contentTimestamp), if present */
+    contentTimestamp?: TimestampVerificationDetail;
     /** Detected PAdES conformance level for this signature */
     detectedLevel?: PadesLevel;
     /** ByteRange array [offset1, len1, offset2, len2] */

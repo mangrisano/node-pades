@@ -23,6 +23,16 @@ export interface ParsedTstInfo {
     nonce?: bigint;
 }
 
+export interface ParsedEssCertId {
+    hashAlg?: CmsHashAlgorithmName;
+    certHash: Buffer;
+    /** Optional IssuerSerial from ESSCertIDv2 / ESSCertID (RFC 5035 §4 / RFC 2634 §5.4.1) */
+    issuerSerial?: {
+        issuerDer?: Buffer;
+        serialNumberDer?: Buffer;
+    };
+}
+
 export interface ParsedCmsSignedData {
     contentTypeOid: string;
     encapContentTypeOid: string;
@@ -48,6 +58,8 @@ export interface ParsedCmsSignedData {
         forbiddenPadesAttrOids: string[];
         /** Signature policy OID (id-aa-ets-sigPolicyId), if present (PAdES-EPES) */
         signaturePolicyOid?: string;
+        /** Signature policy hash (OtherHashAlgAndValue) from id-aa-ets-sigPolicyId, if present */
+        signaturePolicyHash?: { hashAlg?: CmsHashAlgorithmName; hashValue: Buffer };
         /** Commitment type OID (id-aa-ets-commitmentType), if present */
         commitmentTypeOid?: string;
         /** Claimed signer roles from signer-attributes-v2, if present */
@@ -56,11 +68,41 @@ export interface ParsedCmsSignedData {
         contentTimestampTokenDer?: Buffer;
         /** True if unsignedAttrs contains id-aa-ets-sigPolicyStore */
         hasSignaturePolicyStore?: boolean;
-        essCertIdV2Hashes: Array<{ hashAlg?: CmsHashAlgorithmName; certHash: Buffer }>;
-        essCertIdV1Hashes: Buffer[];
+        /** Parsed SignaturePolicyStore (ETSI EN 319 122-1 §5.2.9), if present */
+        signaturePolicyStore?: {
+            oid?: string;
+            uri?: string;
+            document?: Buffer;
+            localUri?: string;
+            malformed?: boolean;
+        };
+        essCertIdV2Hashes: ParsedEssCertId[];
+        essCertIdV1Hashes: ParsedEssCertId[];
         signatureTimestampTokenDer?: Buffer;
     };
     signerCertificate?: ParsedCertificate;
+}
+
+function parseIssuerSerial(node: DerNode | undefined): ParsedEssCertId['issuerSerial'] | undefined {
+    if (!node) return undefined;
+    if (node.tag !== TAG.SEQUENCE || node.children.length < 2) {
+        // Fail-closed: malformed IssuerSerial node must be rejected by verifyEssCertId
+        return { issuerDer: undefined, serialNumberDer: undefined };
+    }
+    const generalNames = node.children[0]!;
+    const serialNode = node.children[1]!;
+    let issuerDer: Buffer | undefined;
+    if (generalNames.tag === TAG.SEQUENCE) {
+        for (const gn of generalNames.children) {
+            // GeneralName [4] EXPLICIT directoryName (Name)
+            if (gn.tagClass === 2 && gn.tagNumber === 4 && gn.children[0]) {
+                issuerDer = gn.children[0]!.bytes;
+                break;
+            }
+        }
+    }
+    const serialNumberDer = serialNode.tag === TAG.INTEGER ? serialNode.bytes : undefined;
+    return { issuerDer, serialNumberDer };
 }
 
 export function parseCmsSignedData(cmsDer: Buffer): ParsedCmsSignedData {
@@ -147,6 +189,7 @@ export function parseCmsSignedData(cmsDer: Buffer): ParsedCmsSignedData {
     let contentTypeAttrOid: string | undefined;
     let signingTime: Date | undefined;
     let signaturePolicyOid: string | undefined;
+    let signaturePolicyHash: { hashAlg?: CmsHashAlgorithmName; hashValue: Buffer } | undefined;
     let commitmentTypeOid: string | undefined;
     let claimedRoles: string[] | undefined;
     let contentTimestampTokenDer: Buffer | undefined;
@@ -157,8 +200,8 @@ export function parseCmsSignedData(cmsDer: Buffer): ParsedCmsSignedData {
         OID.CONTENT_REFERENCE,
         OID.SIGNER_LOCATION,
     ]);
-    const essCertIdV2Hashes: Array<{ hashAlg?: CmsHashAlgorithmName; certHash: Buffer }> = [];
-    const essCertIdV1Hashes: Buffer[] = [];
+    const essCertIdV2Hashes: ParsedEssCertId[] = [];
+    const essCertIdV1Hashes: ParsedEssCertId[] = [];
 
     if (si.children[siIdx]?.tagClass === 2 && si.children[siIdx]?.tagNumber === 0) {
         const signedAttrsNode = si.children[siIdx++]!;
@@ -206,13 +249,19 @@ export function parseCmsSignedData(cmsDer: Buffer): ParsedCmsSignedData {
                     for (const ess of certsSeq.children) {
                         if (ess.children.length === 0) continue;
                         let hashAlg: CmsHashAlgorithmName | undefined = 'sha256';
-                        let hashNode = ess.children[0]!;
-                        if (hashNode.tag === TAG.SEQUENCE && hashNode.children[0]?.tag === TAG.OID) {
-                            hashAlg = oidToHashName(decodeOid(hashNode.children[0]!));
-                            hashNode = ess.children[1]!;
+                        let cIdx = 0;
+                        if (ess.children[0]!.tag === TAG.SEQUENCE && ess.children[0]!.children[0]?.tag === TAG.OID) {
+                            hashAlg = oidToHashName(decodeOid(ess.children[0]!.children[0]!));
+                            cIdx = 1;
                         }
+                        const hashNode = ess.children[cIdx];
                         if (hashNode && hashNode.tag === TAG.OCTET_STRING) {
-                            essCertIdV2Hashes.push({ hashAlg, certHash: decodeOctetString(hashNode) });
+                            const issuerSerial = parseIssuerSerial(ess.children[cIdx + 1]);
+                            essCertIdV2Hashes.push({
+                                hashAlg,
+                                certHash: decodeOctetString(hashNode),
+                                issuerSerial,
+                            });
                         }
                     }
                 }
@@ -221,13 +270,29 @@ export function parseCmsSignedData(cmsDer: Buffer): ParsedCmsSignedData {
                 if (certsSeq) {
                     for (const ess of certsSeq.children) {
                         if (ess.children[0]?.tag === TAG.OCTET_STRING) {
-                            essCertIdV1Hashes.push(decodeOctetString(ess.children[0]!));
+                            essCertIdV1Hashes.push({
+                                hashAlg: 'sha1',
+                                certHash: decodeOctetString(ess.children[0]!),
+                                issuerSerial: parseIssuerSerial(ess.children[1]),
+                            });
                         }
                     }
                 }
             } else if (attrOid === OID.SIGNATURE_POLICY_ID) {
                 if (firstVal.tag === TAG.SEQUENCE && firstVal.children[0]?.tag === TAG.OID) {
                     signaturePolicyOid = decodeOid(firstVal.children[0]!);
+                    const sigPolicyHashNode = firstVal.children[1];
+                    if (
+                        sigPolicyHashNode?.tag === TAG.SEQUENCE &&
+                        sigPolicyHashNode.children.length >= 2 &&
+                        sigPolicyHashNode.children[0]?.children[0]?.tag === TAG.OID &&
+                        sigPolicyHashNode.children[1]?.tag === TAG.OCTET_STRING
+                    ) {
+                        signaturePolicyHash = {
+                            hashAlg: oidToHashName(decodeOid(sigPolicyHashNode.children[0]!.children[0]!)),
+                            hashValue: decodeOctetString(sigPolicyHashNode.children[1]!),
+                        };
+                    }
                 }
             } else if (attrOid === OID.COMMITMENT_TYPE_INDICATION) {
                 if (firstVal.tag === TAG.SEQUENCE && firstVal.children[0]?.tag === TAG.OID) {
@@ -280,6 +345,9 @@ export function parseCmsSignedData(cmsDer: Buffer): ParsedCmsSignedData {
 
     let signatureTimestampTokenDer: Buffer | undefined;
     let hasSignaturePolicyStore = false;
+    let signaturePolicyStore:
+        | { oid?: string; uri?: string; document?: Buffer; localUri?: string; malformed?: boolean }
+        | undefined;
     if (si.children[siIdx]?.tagClass === 2 && si.children[siIdx]?.tagNumber === 1) {
         const unsignedAttrsNode = si.children[siIdx++]!;
         for (const attr of unsignedAttrsNode.children) {
@@ -288,8 +356,42 @@ export function parseCmsSignedData(cmsDer: Buffer): ParsedCmsSignedData {
             const valSet = attr.children[1]!;
             if (attrOid === OID.SIGNATURE_TIMESTAMP_TOKEN && valSet.children[0]) {
                 signatureTimestampTokenDer = valSet.children[0]!.bytes;
-            } else if (attrOid === OID.SIGNATURE_POLICY_STORE && valSet.children[0]) {
+            } else if (attrOid === OID.SIGNATURE_POLICY_STORE) {
+                // ETSI EN 319 122-1 §5.2.9: at most one signature-policy-store attribute with exactly one value
+                if (hasSignaturePolicyStore) {
+                    throw new Error(
+                        'Duplicate CMS SignaturePolicyStore unsigned attribute (forbidden by ETSI EN 319 122-1 §5.2.9)',
+                    );
+                }
+                if (valSet.children.length !== 1) {
+                    throw new Error(
+                        'CMS SignaturePolicyStore unsigned attribute must have exactly 1 value (ETSI EN 319 122-1 §5.2.9)',
+                    );
+                }
                 hasSignaturePolicyStore = true;
+                const storeSeq = valSet.children[0]!;
+                if (storeSeq.tag === TAG.SEQUENCE && storeSeq.children.length === 2) {
+                    const specNode = storeSeq.children[0]!;
+                    const docNode = storeSeq.children[1]!;
+                    const oid = specNode.tag === TAG.OID ? decodeOid(specNode) : undefined;
+                    const uri =
+                        specNode.tag === TAG.IA5_STRING ? specNode.content.toString('ascii') : undefined;
+                    const document =
+                        docNode.tag === TAG.OCTET_STRING ? decodeOctetString(docNode) : undefined;
+                    const localUri =
+                        docNode.tag === TAG.IA5_STRING ? docNode.content.toString('ascii') : undefined;
+                    const validSpec = oid !== undefined || uri !== undefined;
+                    const validDoc = document !== undefined || localUri !== undefined;
+                    signaturePolicyStore = {
+                        oid,
+                        uri,
+                        document,
+                        localUri,
+                        malformed: !validSpec || !validDoc,
+                    };
+                } else {
+                    signaturePolicyStore = { malformed: true };
+                }
             }
         }
     }
@@ -328,10 +430,12 @@ export function parseCmsSignedData(cmsDer: Buffer): ParsedCmsSignedData {
             signingTime,
             forbiddenPadesAttrOids,
             signaturePolicyOid,
+            signaturePolicyHash,
             commitmentTypeOid,
             claimedRoles,
             contentTimestampTokenDer,
             hasSignaturePolicyStore: hasSignaturePolicyStore || undefined,
+            signaturePolicyStore,
             essCertIdV2Hashes,
             essCertIdV1Hashes,
             signatureTimestampTokenDer,
@@ -525,7 +629,8 @@ export function verifyCmsCrypto(
 }
 
 /**
- * Verifies ESSCertIDv2 (or legacy ESSCertID) attribute against the signer certificate.
+ * Verifies ESSCertIDv2 (or legacy ESSCertID) attribute against the signer certificate,
+ * including optional IssuerSerial matching (RFC 5035 §4 / ETSI EN 319 142-1).
  */
 export function verifyEssCertId(
     parsed: ParsedCmsSignedData,
@@ -535,17 +640,29 @@ export function verifyEssCertId(
     if (!cert) return false;
     const { essCertIdV2Hashes, essCertIdV1Hashes } = parsed.signerInfo;
 
+    const matchesIssuerSerial = (entry: ParsedEssCertId): boolean => {
+        if (!entry.issuerSerial) return true;
+        if (!entry.issuerSerial.issuerDer || !entry.issuerSerial.serialNumberDer) {
+            return false;
+        }
+        return (
+            entry.issuerSerial.issuerDer.equals(cert.issuerDer) &&
+            entry.issuerSerial.serialNumberDer.equals(cert.serialNumberDer)
+        );
+    };
+
     if (essCertIdV2Hashes.length > 0) {
         const first = essCertIdV2Hashes[0]!;
         if (!first.hashAlg) return false;
         if (!options?.allowWeakAlgorithms && first.hashAlg === 'sha1') return false;
         const expected = computeCmsDigest(first.hashAlg, cert.rawDer);
-        return expected.equals(first.certHash);
+        return expected.equals(first.certHash) && matchesIssuerSerial(first);
     }
     if (essCertIdV1Hashes.length > 0) {
         if (!options?.allowWeakAlgorithms) return false;
+        const first = essCertIdV1Hashes[0]!;
         const expected = createHash('sha1').update(cert.rawDer).digest();
-        return expected.equals(essCertIdV1Hashes[0]!);
+        return expected.equals(first.certHash) && matchesIssuerSerial(first);
     }
     return false;
 }

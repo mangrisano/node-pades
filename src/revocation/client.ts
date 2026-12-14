@@ -1,14 +1,17 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
     TAG,
     decodeDer,
     decodeIntegerBigInt,
     encodeAlgorithmIdentifier,
+    encodeContext,
     encodeOctetString,
+    encodeOid,
     encodeSequence,
 } from '../asn1/der.js';
-import { OID } from '../asn1/oids.js';
+import { OID, hashNameToOid } from '../asn1/oids.js';
 import { parseCertificate, pemToDer, type ParsedCertificate } from '../asn1/x509.js';
+import { PadesError } from '../errors.js';
 import { assertSafeHttpUrl, fetchBytesWithPolicy, type DnsLookupFn } from '../http/client.js';
 import type { RevocationProvider, ValidationDataBundle } from '../pades/types.js';
 import { verifyCrlForCertificate, verifyOcspForCertificate } from './verify.js';
@@ -20,17 +23,31 @@ const MAX_TOTAL_HTTP_REQUESTS = 20;
 
 export { assertSafeHttpUrl as assertSafeRevocationUrl };
 
+export type OcspCertIdHashAlgorithm = 'sha1' | 'sha256' | 'sha384' | 'sha512';
+
+export interface BuildOcspRequestOptions {
+    /** Hash algorithm for CertID issuerNameHash and issuerKeyHash (default: 'sha1' for broadest compatibility) */
+    hashAlgorithm?: OcspCertIdHashAlgorithm;
+    /** Optional RFC 6960 / RFC 8954 OCSP Nonce bytes (1..32 bytes) */
+    nonce?: Buffer;
+}
+
 /**
  * Builds an RFC 6960 OCSPRequest DER for a subject certificate and its issuer certificate.
  */
 export function buildOcspRequest(
     subjectCert: ParsedCertificate,
     issuerCert: ParsedCertificate,
+    options?: BuildOcspRequestOptions,
 ): Buffer {
-    // RFC 6960 §4.1.1: CertID uses SHA-1 by broadest responder compatibility
-    const hashAlg = encodeAlgorithmIdentifier(OID.SHA1);
-    const issuerNameHash = createHash('sha1').update(issuerCert.subjectDer).digest();
-    const issuerKeyHash = createHash('sha1').update(issuerCert.subjectPublicKeyBytes).digest();
+    // RFC 6960 §4.1.1: CertID defaults to SHA-1 for broadest responder compatibility; SHA-256/384/512 supported via options
+    const alg: OcspCertIdHashAlgorithm = options?.hashAlgorithm ?? 'sha1';
+    const hashAlg =
+        alg === 'sha1'
+            ? encodeAlgorithmIdentifier(OID.SHA1)
+            : encodeAlgorithmIdentifier(hashNameToOid(alg), null);
+    const issuerNameHash = createHash(alg).update(issuerCert.subjectDer).digest();
+    const issuerKeyHash = createHash(alg).update(issuerCert.subjectPublicKeyBytes).digest();
 
     const certId = encodeSequence([
         hashAlg,
@@ -41,7 +58,23 @@ export function buildOcspRequest(
 
     const singleRequest = encodeSequence([certId]);
     const requestList = encodeSequence([singleRequest]);
-    const tbsRequest = encodeSequence([requestList]);
+    const tbsFields: Buffer[] = [requestList];
+    if (options?.nonce !== undefined) {
+        // RFC 8954 §2.1: Nonce MUST be between 1 and 32 octets
+        if (options.nonce.length < 1 || options.nonce.length > 32) {
+            throw new PadesError(
+                `OCSP nonce length must be between 1 and 32 bytes per RFC 8954 §2.1 (got ${options.nonce.length})`,
+                { code: 'CONFIGURATION_ERROR' },
+            );
+        }
+        // RFC 8954 §2.1: Nonce ::= OCTET STRING wrapped in Extension.extnValue OCTET STRING
+        const nonceExt = encodeSequence([
+            encodeOid(OID.OCSP_NONCE),
+            encodeOctetString(encodeOctetString(options.nonce)),
+        ]);
+        tbsFields.push(encodeContext(2, encodeSequence([nonceExt]), true));
+    }
+    const tbsRequest = encodeSequence(tbsFields);
     return encodeSequence([tbsRequest]);
 }
 
@@ -84,6 +117,15 @@ export interface HttpRevocationProviderOptions {
     maxOcspResponseBytes?: number;
     /** Maximum allowed CRL response body size in bytes (default: 10 MiB) */
     maxCrlResponseBytes?: number;
+    /** Hash algorithm for OCSP CertID (default: 'sha1' for broadest responder compatibility) */
+    ocspHashAlgorithm?: OcspCertIdHashAlgorithm;
+    /** When true, includes a 16-byte RFC 8954 OCSP Nonce in requests and rejects mismatched response nonces */
+    includeOcspNonce?: boolean;
+    /**
+     * When true, requires the OCSP responder to echo the request nonce (prevents replay downgrade on HTTP OCSP).
+     * Automatically enables `includeOcspNonce`. Defaults to false for compatibility with responders that omit nonces.
+     */
+    requireOcspNonce?: boolean;
 }
 
 /**
@@ -97,6 +139,9 @@ export class HttpRevocationProvider implements RevocationProvider {
     private readonly allowPrivateNetworks: boolean;
     private readonly maxOcspResponseBytes: number;
     private readonly maxCrlResponseBytes: number;
+    private readonly ocspHashAlgorithm: OcspCertIdHashAlgorithm;
+    private readonly includeOcspNonce: boolean;
+    private readonly requireOcspNonce: boolean;
 
     constructor(options?: HttpRevocationProviderOptions) {
         this.timeoutMs = options?.timeoutMs ?? 10000;
@@ -105,6 +150,9 @@ export class HttpRevocationProvider implements RevocationProvider {
         this.allowPrivateNetworks = options?.allowPrivateNetworks ?? false;
         this.maxOcspResponseBytes = options?.maxOcspResponseBytes ?? DEFAULT_MAX_OCSP_BYTES;
         this.maxCrlResponseBytes = options?.maxCrlResponseBytes ?? DEFAULT_MAX_CRL_BYTES;
+        this.ocspHashAlgorithm = options?.ocspHashAlgorithm ?? 'sha1';
+        this.requireOcspNonce = options?.requireOcspNonce ?? false;
+        this.includeOcspNonce = options?.includeOcspNonce ?? this.requireOcspNonce;
     }
 
     async collectValidationData(certificatesDer: Buffer[]): Promise<ValidationDataBundle> {
@@ -149,7 +197,11 @@ export class HttpRevocationProvider implements RevocationProvider {
             // 1. Try OCSP if issuer is known and AIA has OCSP URLs
             let gotOcsp = false;
             if (issuer && cert.ocspUrls.length > 0) {
-                const ocspReq = buildOcspRequest(cert, issuer);
+                const nonce = this.includeOcspNonce ? randomBytes(16) : undefined;
+                const ocspReq = buildOcspRequest(cert, issuer, {
+                    hashAlgorithm: this.ocspHashAlgorithm,
+                    nonce,
+                });
                 for (const url of cert.ocspUrls.slice(0, MAX_URLS_PER_CERT)) {
                     if (budget.remaining <= 0) break;
                     budget.remaining--;
@@ -167,7 +219,10 @@ export class HttpRevocationProvider implements RevocationProvider {
                             this.maxOcspResponseBytes,
                         );
                         if (respDer && isOcspResponseSuccessful(respDer)) {
-                            const verified = verifyOcspForCertificate(respDer, cert, issuer);
+                            const verified = verifyOcspForCertificate(respDer, cert, issuer, {
+                                expectedNonce: nonce,
+                                requireNonce: this.requireOcspNonce,
+                            });
                             // Only accept definitive OCSP status ('good' or 'revoked'); fall back to CRL on 'unknown' (B5)
                             if (verified?.signatureValid && verified.status !== 'unknown') {
                                 ocsps.push(respDer);

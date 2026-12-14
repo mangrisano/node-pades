@@ -198,6 +198,7 @@ function encodeSignaturePolicyAttribute(policy: SignaturePolicyOptions): Buffer 
         encodeOctetString(policy.hashValue),
     ]);
     const fields: Buffer[] = [encodeOid(policy.oid), sigPolicyHash];
+    const qualifiers: Buffer[] = [];
     if (policy.qualifierUri !== undefined) {
         // IA5String must contain only 7-bit ASCII characters (0x00..0x7F)
         for (let i = 0; i < policy.qualifierUri.length; i++) {
@@ -208,11 +209,28 @@ function encodeSignaturePolicyAttribute(policy: SignaturePolicyOptions): Buffer 
                 );
             }
         }
-        const spUriQualifier = encodeSequence([
-            encodeOid(OID.SIGNATURE_POLICY_SPURI),
-            encodeTlv(TAG.IA5_STRING, Buffer.from(policy.qualifierUri, 'ascii')),
-        ]);
-        fields.push(encodeSequence([spUriQualifier]));
+        qualifiers.push(
+            encodeSequence([
+                encodeOid(OID.SIGNATURE_POLICY_SPURI),
+                encodeTlv(TAG.IA5_STRING, Buffer.from(policy.qualifierUri, 'ascii')),
+            ]),
+        );
+    }
+    if (policy.userNotice !== undefined) {
+        // SPUserNotice ::= SEQUENCE { noticeRef NoticeReference OPTIONAL, explicitText DisplayText OPTIONAL }
+        // DisplayText ::= CHOICE { utf8String UTF8String (SIZE (1..200)) } (RFC 5126 §5.8.1)
+        const noticeLen = [...policy.userNotice].length;
+        if (noticeLen < 1 || noticeLen > 200) {
+            throw new PadesError(
+                `signaturePolicy.userNotice must be between 1 and 200 characters (got ${noticeLen})`,
+                { code: 'CONFIGURATION_ERROR' },
+            );
+        }
+        const spUserNotice = encodeSequence([encodeUtf8String(policy.userNotice)]);
+        qualifiers.push(encodeSequence([encodeOid(OID.SIGNATURE_POLICY_USER_NOTICE), spUserNotice]));
+    }
+    if (qualifiers.length > 0) {
+        fields.push(encodeSequence(qualifiers));
     }
     return encodeAttribute(OID.SIGNATURE_POLICY_ID, [encodeSequence(fields)]);
 }
@@ -244,9 +262,26 @@ function encodeSignerAttributesV2(attrs: SignerAttributesOptions): Buffer | unde
 
 /**
  * Encodes ETSI EN 319 122-1 §5.2.9 SignaturePolicyStore (`0.4.0.19122.1.3`) unsigned attribute.
+ * SPDocSpecification ::= CHOICE { oid OBJECT IDENTIFIER, uri IA5String }
  */
 function encodeSignaturePolicyStoreAttribute(store: SignaturePolicyStoreOptions): Buffer {
-    const spDocSpec = encodeOid(store.oid);
+    let spDocSpec: Buffer;
+    if (store.oid !== undefined) {
+        spDocSpec = encodeOid(store.oid);
+    } else if (store.uri !== undefined) {
+        for (let i = 0; i < store.uri.length; i++) {
+            if (store.uri.charCodeAt(i) > 0x7f) {
+                throw new PadesError('signaturePolicyStore.uri must be a 7-bit ASCII URI (IA5String)', {
+                    code: 'CONFIGURATION_ERROR',
+                });
+            }
+        }
+        spDocSpec = encodeTlv(TAG.IA5_STRING, Buffer.from(store.uri, 'ascii'));
+    } else {
+        throw new PadesError('signaturePolicyStore requires either oid or uri (SPDocSpecification)', {
+            code: 'CONFIGURATION_ERROR',
+        });
+    }
     const spDocument = encodeOctetString(store.document);
     return encodeAttribute(OID.SIGNATURE_POLICY_STORE, [encodeSequence([spDocSpec, spDocument])]);
 }
