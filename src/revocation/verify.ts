@@ -134,12 +134,14 @@ function verifyAsn1Signature(
 interface ParsedCrlExtensions {
     crlNumber?: bigint;
     deltaCrlIndicator?: bigint;
+    /** URIs extracted from IssuingDistributionPoint [0] distributionPoint.fullName, if present */
+    idpDistributionPointUris?: string[];
     unsupportedIdpScope: boolean;
 }
 
 /**
  * Parses TBSCertList [0] EXPLICIT crlExtensions for cRLNumber (2.5.29.20),
- * deltaCRLIndicator (2.5.29.27), and partitioned/indirect IDP (2.5.29.28) (RFC 5280 §5.2).
+ * deltaCRLIndicator (2.5.29.27), and IssuingDistributionPoint (2.5.29.28) (RFC 5280 §5.2).
  */
 function parseCrlScopeExtensions(tbsCertList: DerNode, startIdx: number): ParsedCrlExtensions {
     const result: ParsedCrlExtensions = { unsupportedIdpScope: false };
@@ -174,9 +176,27 @@ function parseCrlScopeExtensions(tbsCertList: DerNode, startIdx: number): Parsed
                     try {
                         const idp = decodeDer(valNode.content);
                         for (const field of idp.children) {
-                            // [0] distributionPoint (partitioned CRL), [1] onlyContainsUserCerts, [2] onlyContainsCACerts,
-                            // [3] onlySomeReasons, [4] indirectCRL, [5] onlyContainsAttributeCerts
-                            if (field.tagClass === 2 && field.tagNumber >= 0 && field.tagNumber <= 5) {
+                            if (field.tagClass !== 2) continue;
+                            if (field.tagNumber === 0) {
+                                // [0] distributionPoint DistributionPointName ::= CHOICE { fullName [0] GeneralNames, nameRelativeToCRLIssuer [1] RDN }
+                                const dpn = field.children[0];
+                                if (dpn && dpn.tagClass === 2 && dpn.tagNumber === 0) {
+                                    const uris: string[] = [];
+                                    for (const gn of dpn.children) {
+                                        if (gn.tagClass === 2 && gn.tagNumber === 6 && !gn.constructed) {
+                                            uris.push(gn.content.toString('ascii'));
+                                        }
+                                    }
+                                    if (uris.length === 0) {
+                                        result.unsupportedIdpScope = true;
+                                    } else {
+                                        result.idpDistributionPointUris = uris;
+                                    }
+                                } else {
+                                    result.unsupportedIdpScope = true;
+                                }
+                            } else if (field.tagNumber >= 1 && field.tagNumber <= 5) {
+                                // [1] onlyContainsUserCerts, [2] onlyContainsCACerts, [3] onlySomeReasons, [4] indirectCRL, [5] onlyContainsAttributeCerts
                                 result.unsupportedIdpScope = true;
                             }
                         }
@@ -194,6 +214,7 @@ interface InternalCrlEvaluation {
     result: RevocationCheckResult;
     crlNumber?: bigint;
     deltaCrlIndicator?: bigint;
+    idpUris?: string[];
 }
 
 function evaluateSingleCrl(
@@ -278,6 +299,23 @@ function evaluateSingleCrl(
                 },
             };
         }
+        // RFC 5280 §6.3.3(b)(2)(i): if IDP specifies [0] distributionPoint, at least one URI must match subjectCert's CDP
+        if (scope.idpDistributionPointUris) {
+            const certCdpSet = new Set(subjectCert.crlUrls.map((u) => u.trim()));
+            const matchesCdp = scope.idpDistributionPointUris.some((u) => certCdpSet.has(u.trim()));
+            if (!matchesCdp) {
+                return {
+                    result: {
+                        status: 'unknown',
+                        source: 'crl',
+                        signatureValid: true,
+                        thisUpdate,
+                        nextUpdate,
+                        error: 'CRL IssuingDistributionPoint does not match certificate CRLDistributionPoints',
+                    },
+                };
+            }
+        }
 
         const targetSerial = decodeIntegerBigInt(decodeDer(subjectCert.serialNumberDer));
         if (tbsCertList.children[idx]?.tag === TAG.SEQUENCE) {
@@ -310,6 +348,7 @@ function evaluateSingleCrl(
                     return {
                         crlNumber: scope.crlNumber,
                         deltaCrlIndicator: scope.deltaCrlIndicator,
+                        idpUris: scope.idpDistributionPointUris,
                         result: {
                             status: 'revoked',
                             source: 'crl',
@@ -327,6 +366,7 @@ function evaluateSingleCrl(
         return {
             crlNumber: scope.crlNumber,
             deltaCrlIndicator: scope.deltaCrlIndicator,
+            idpUris: scope.idpDistributionPointUris,
             result: {
                 status: 'good',
                 source: 'crl',
@@ -395,10 +435,13 @@ export function verifyCrlSetForCertificate(
         if (base.crlNumber === undefined) continue;
         for (const delta of deltas) {
             // RFC 5280 §5.2.4: delta MUST have cRLNumber > base.cRLNumber, cRLNumber > deltaCRLIndicator,
-            // deltaCRLIndicator <= base.cRLNumber, and delta.thisUpdate >= base.thisUpdate
+            // deltaCRLIndicator <= base.cRLNumber, matching IDP scope, and delta.thisUpdate >= base.thisUpdate
             if (delta.crlNumber === undefined) continue;
             if (delta.deltaCrlIndicator! > base.crlNumber) continue;
             if (delta.crlNumber <= base.crlNumber || delta.crlNumber <= delta.deltaCrlIndicator!) continue;
+            const baseIdpKey = (base.idpUris ?? []).slice().sort().join('\0');
+            const deltaIdpKey = (delta.idpUris ?? []).slice().sort().join('\0');
+            if (baseIdpKey !== deltaIdpKey) continue;
             if (
                 delta.result.thisUpdate &&
                 base.result.thisUpdate &&

@@ -2219,6 +2219,31 @@ subjectAltName = DNS:evil.other.com
         const stayRevoked = verifyCrlSetForCertificate([baseCompromiseCrl, deltaRemoveCrl], signerCert, rootCert);
         expect(stayRevoked.every((r) => r.status === 'revoked')).toBe(true);
 
+        // CRL with IDP [0] distributionPoint.fullName: accepted iff URI matches cert CDP (RFC 5280 §6.3.3(b)(2)(i))
+        const buildIdpCrl = (uri: string): Buffer => {
+            const fullName = encodeContext(0, encodeContext(6, Buffer.from(uri, 'ascii'), false), true);
+            const idpVal = encodeSequence([encodeContext(0, fullName, true)]);
+            const exts = encodeSequence([
+                encodeSequence([encodeOid(OID.ISSUING_DISTRIBUTION_POINT), encodeOctetString(idpVal)]),
+            ]);
+            const tbs = encodeSequence([
+                encodeInteger(1),
+                sigAlg,
+                rootCert.subjectDer,
+                encodeGeneralizedTime(t2),
+                encodeGeneralizedTime(tNext),
+                encodeContext(0, exts, true),
+            ]);
+            return encodeSequence([tbs, sigAlg, encodeBitString(cryptoSign('sha256', tbs, pki.rootKeyPem))]);
+        };
+        const certWithCdp = { ...signerCert, crlUrls: ['http://crl.example.org/ca.crl'] };
+        expect(verifyCrlForCertificate(buildIdpCrl('http://crl.example.org/ca.crl'), certWithCdp, rootCert)?.status).toBe(
+            'good',
+        );
+        expect(verifyCrlForCertificate(buildIdpCrl('http://crl.other.org/other.crl'), certWithCdp, rootCert)?.status).toBe(
+            'unknown',
+        );
+
         // End-to-end verifyPdf with Base (good) + Delta (revoked) in /DSS -> revoked
         const bbForDelta = await signPdf(classicPdf, { signer: rsaSigner, level: 'B-B' });
         const ltvWithDelta = await addLtv(bbForDelta, {
@@ -2372,6 +2397,21 @@ keyUsage = critical, nonRepudiation
         expect(verifyPdf(qcPdf, { trustedLists: [notQualTslXml] }).signatures[0]!.signerCertificate?.eidasQualification).toBe(
             'AdES',
         );
+
+        // TSL downgrade rule with unsupported <KeyUsage> criteria MUST fail closed (AdES, not QES)
+        const unsupportedCriteriaDowngradeTsl = buildTslXml({
+            statusSuffix: 'granted',
+        }).replace(
+            '</tsl:ServiceInformationExtensions>',
+            `<tsl:Extension><Qualifications><QualificationElement>
+              <Qualifiers><Qualifier uri="http://uri.etsi.org/TrstSvc/TrustedList/SvcInfoExt/NotQualified"/></Qualifiers>
+              <CriteriaList assert="all"><KeyUsage><KeyUsageBit name="nonRepudiation">false</KeyUsageBit></KeyUsage></CriteriaList>
+            </QualificationElement></Qualifications></tsl:Extension></tsl:ServiceInformationExtensions>`,
+        );
+        expect(
+            verifyPdf(qcPdf, { trustedLists: [unsupportedCriteriaDowngradeTsl] }).signatures[0]!.signerCertificate
+                ?.eidasQualification,
+        ).toBe('AdES');
 
         // Withdrawn TSL service (even with spoofed XML comment) MUST NOT be trusted at current date
         const withdrawnTslXml = buildTslXml({
