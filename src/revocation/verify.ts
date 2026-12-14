@@ -93,9 +93,6 @@ function resolveSignatureDigestAlg(sigAlgOid: string, params?: DerNode): CmsHash
     }
 }
 
-const OID_CRL_DELTA_INDICATOR = '2.5.29.27';
-const OID_CRL_ISSUING_DIST_POINT = '2.5.29.28';
-
 function verifyAsn1Signature(
     tbsBytes: Buffer,
     sigAlgNode: DerNode,
@@ -134,11 +131,18 @@ function verifyAsn1Signature(
     return cryptoVerify(digestAlg, tbsBytes, signerCert.x509.publicKey, sigBytes);
 }
 
+interface ParsedCrlExtensions {
+    crlNumber?: bigint;
+    deltaCrlIndicator?: bigint;
+    unsupportedIdpScope: boolean;
+}
+
 /**
- * Checks TBSCertList [0] EXPLICIT crlExtensions for delta-CRL or partitioned/indirect IDP
- * so incomplete CRLs never produce a false "good" determination (RFC 5280 §5.2.4, §5.2.5).
+ * Parses TBSCertList [0] EXPLICIT crlExtensions for cRLNumber (2.5.29.20),
+ * deltaCRLIndicator (2.5.29.27), and partitioned/indirect IDP (2.5.29.28) (RFC 5280 §5.2).
  */
-function hasUnsupportedCrlScopeExtension(tbsCertList: DerNode, startIdx: number): boolean {
+function parseCrlScopeExtensions(tbsCertList: DerNode, startIdx: number): ParsedCrlExtensions {
+    const result: ParsedCrlExtensions = { unsupportedIdpScope: false };
     for (let i = startIdx; i < tbsCertList.children.length; i++) {
         const child = tbsCertList.children[i]!;
         if (child.tagClass === 2 && child.tagNumber === 0 && child.children[0]) {
@@ -146,42 +150,58 @@ function hasUnsupportedCrlScopeExtension(tbsCertList: DerNode, startIdx: number)
             for (const ext of extSeq.children) {
                 if (ext.children.length < 2) continue;
                 const extOid = decodeOid(ext.children[0]!);
-                if (extOid === OID_CRL_DELTA_INDICATOR) {
-                    return true; // Delta CRL is incomplete on its own
-                }
-                if (extOid === OID_CRL_ISSUING_DIST_POINT) {
-                    const valNode =
-                        ext.children.length >= 3 && ext.children[1]!.tag === TAG.BOOLEAN
-                            ? ext.children[2]!
-                            : ext.children[1]!;
+                const valNode =
+                    ext.children.length >= 3 && ext.children[1]!.tag === TAG.BOOLEAN
+                        ? ext.children[2]!
+                        : ext.children[1]!;
+                if (extOid === OID.CRL_NUMBER) {
+                    try {
+                        const n = decodeDer(valNode.content);
+                        if (n.tag === TAG.INTEGER) result.crlNumber = decodeIntegerBigInt(n);
+                        else result.unsupportedIdpScope = true;
+                    } catch {
+                        result.unsupportedIdpScope = true;
+                    }
+                } else if (extOid === OID.DELTA_CRL_INDICATOR) {
+                    try {
+                        const n = decodeDer(valNode.content);
+                        if (n.tag === TAG.INTEGER) result.deltaCrlIndicator = decodeIntegerBigInt(n);
+                        else result.unsupportedIdpScope = true;
+                    } catch {
+                        result.unsupportedIdpScope = true;
+                    }
+                } else if (extOid === OID.ISSUING_DISTRIBUTION_POINT) {
                     try {
                         const idp = decodeDer(valNode.content);
                         for (const field of idp.children) {
-                            // [1] onlyContainsUserCerts, [2] onlyContainsCACerts, [3] onlySomeReasons, [4] indirectCRL, [5] onlyContainsAttributeCerts
-                            if (field.tagClass === 2 && field.tagNumber >= 1 && field.tagNumber <= 5) {
-                                return true;
+                            // [0] distributionPoint (partitioned CRL), [1] onlyContainsUserCerts, [2] onlyContainsCACerts,
+                            // [3] onlySomeReasons, [4] indirectCRL, [5] onlyContainsAttributeCerts
+                            if (field.tagClass === 2 && field.tagNumber >= 0 && field.tagNumber <= 5) {
+                                result.unsupportedIdpScope = true;
                             }
                         }
                     } catch {
-                        return true;
+                        result.unsupportedIdpScope = true;
                     }
                 }
             }
         }
     }
-    return false;
+    return result;
 }
 
-/**
- * Parses and cryptographically verifies an RFC 5280 X.509 CRL (CertificateList)
- * against `issuerCert` and checks whether `subjectCert` is revoked.
- */
-export function verifyCrlForCertificate(
+interface InternalCrlEvaluation {
+    result: RevocationCheckResult;
+    crlNumber?: bigint;
+    deltaCrlIndicator?: bigint;
+}
+
+function evaluateSingleCrl(
     crlDer: Buffer,
     subjectCert: ParsedCertificate,
     issuerCert: ParsedCertificate,
     options?: { allowWeakAlgorithms?: boolean },
-): RevocationCheckResult | undefined {
+): InternalCrlEvaluation | undefined {
     try {
         const root = decodeDer(crlDer);
         if (root.tag !== TAG.SEQUENCE || root.children.length < 3) return undefined;
@@ -192,14 +212,13 @@ export function verifyCrlForCertificate(
         if (tbsCertList.tag !== TAG.SEQUENCE) return undefined;
 
         let idx = 0;
-        // Optional version INTEGER
         if (tbsCertList.children[idx]?.tag === TAG.INTEGER) {
             idx++;
         }
         /* signature AlgorithmIdentifier */ idx++;
         const crlIssuerNode = tbsCertList.children[idx++];
         if (!crlIssuerNode || !crlIssuerNode.bytes.equals(issuerCert.subjectDer)) {
-            return undefined; // CRL not issued by this CA
+            return undefined;
         }
 
         const thisUpdateNode = tbsCertList.children[idx++];
@@ -213,15 +232,16 @@ export function verifyCrlForCertificate(
             nextUpdate = decodeTime(tbsCertList.children[idx++]!);
         }
 
-        // RFC 5280 §4.2.1.3: if issuer has KeyUsage, cRLSign must be set (fail-closed on malformed KeyUsage)
         if (issuerCert.keyUsageMalformed || (issuerCert.keyUsage && !issuerCert.keyUsage.cRLSign)) {
             return {
-                status: 'unknown',
-                source: 'crl',
-                signatureValid: false,
-                thisUpdate,
-                nextUpdate,
-                error: 'CRL issuer certificate lacks cRLSign KeyUsage',
+                result: {
+                    status: 'unknown',
+                    source: 'crl',
+                    signatureValid: false,
+                    thisUpdate,
+                    nextUpdate,
+                    error: 'CRL issuer certificate lacks cRLSign KeyUsage',
+                },
             };
         }
 
@@ -234,28 +254,31 @@ export function verifyCrlForCertificate(
         );
         if (!signatureValid) {
             return {
-                status: 'unknown',
-                source: 'crl',
-                signatureValid: false,
-                thisUpdate,
-                nextUpdate,
-                error: 'CRL cryptographic signature verification failed',
+                result: {
+                    status: 'unknown',
+                    source: 'crl',
+                    signatureValid: false,
+                    thisUpdate,
+                    nextUpdate,
+                    error: 'CRL cryptographic signature verification failed',
+                },
             };
         }
 
-        // Reject delta-CRLs and partitioned/indirect CRLs (RFC 5280 §5.2.4, §5.2.5)
-        if (hasUnsupportedCrlScopeExtension(tbsCertList, idx)) {
+        const scope = parseCrlScopeExtensions(tbsCertList, idx);
+        if (scope.unsupportedIdpScope) {
             return {
-                status: 'unknown',
-                source: 'crl',
-                signatureValid: true,
-                thisUpdate,
-                nextUpdate,
-                error: 'CRL is a delta-CRL or partitioned/indirect CRL (incomplete scope)',
+                result: {
+                    status: 'unknown',
+                    source: 'crl',
+                    signatureValid: true,
+                    thisUpdate,
+                    nextUpdate,
+                    error: 'CRL is a partitioned or indirect CRL (incomplete scope)',
+                },
             };
         }
 
-        // Check revokedCertificates SEQUENCE OF SEQUENCE { userCertificate INTEGER, revocationDate Time, ... }
         const targetSerial = decodeIntegerBigInt(decodeDer(subjectCert.serialNumberDer));
         if (tbsCertList.children[idx]?.tag === TAG.SEQUENCE) {
             const revokedList = tbsCertList.children[idx]!;
@@ -265,7 +288,6 @@ export function verifyCrlForCertificate(
                 if (revokedSerial === targetSerial) {
                     const revocationTime = decodeTime(entry.children[1]!);
                     let revocationReason: CrlReasonName | undefined;
-                    // Optional crlEntryExtensions SEQUENCE (entry.children[2])
                     if (entry.children[2]?.tag === TAG.SEQUENCE) {
                         for (const ext of entry.children[2]!.children) {
                             if (ext.children.length < 2) continue;
@@ -286,28 +308,145 @@ export function verifyCrlForCertificate(
                         }
                     }
                     return {
-                        status: 'revoked',
-                        source: 'crl',
-                        signatureValid: true,
-                        thisUpdate,
-                        nextUpdate,
-                        revocationTime,
-                        revocationReason,
+                        crlNumber: scope.crlNumber,
+                        deltaCrlIndicator: scope.deltaCrlIndicator,
+                        result: {
+                            status: 'revoked',
+                            source: 'crl',
+                            signatureValid: true,
+                            thisUpdate,
+                            nextUpdate,
+                            revocationTime,
+                            revocationReason,
+                        },
                     };
                 }
             }
         }
 
         return {
-            status: 'good',
-            source: 'crl',
-            signatureValid: true,
-            thisUpdate,
-            nextUpdate,
+            crlNumber: scope.crlNumber,
+            deltaCrlIndicator: scope.deltaCrlIndicator,
+            result: {
+                status: 'good',
+                source: 'crl',
+                signatureValid: true,
+                thisUpdate,
+                nextUpdate,
+            },
         };
     } catch {
         return undefined;
     }
+}
+
+/**
+ * Parses and cryptographically verifies a single RFC 5280 X.509 CRL (CertificateList)
+ * against `issuerCert` and checks whether `subjectCert` is revoked.
+ * Standalone delta-CRLs return status='unknown' (use `verifyCrlSetForCertificate` to combine Base + Delta CRLs).
+ */
+export function verifyCrlForCertificate(
+    crlDer: Buffer,
+    subjectCert: ParsedCertificate,
+    issuerCert: ParsedCertificate,
+    options?: { allowWeakAlgorithms?: boolean },
+): RevocationCheckResult | undefined {
+    const evalRes = evaluateSingleCrl(crlDer, subjectCert, issuerCert, options);
+    if (!evalRes) return undefined;
+    if (evalRes.deltaCrlIndicator !== undefined) {
+        return {
+            status: 'unknown',
+            source: 'crl',
+            signatureValid: evalRes.result.signatureValid,
+            thisUpdate: evalRes.result.thisUpdate,
+            nextUpdate: evalRes.result.nextUpdate,
+            error: 'Standalone delta-CRL is incomplete without a matching base CRL (RFC 5280 §5.2.4)',
+        };
+    }
+    return evalRes.result;
+}
+
+/**
+ * Verifies a set of CRLs from `/DSS`, combining verified Base CRLs with matching RFC 5280 §5.2.4
+ * Delta CRLs (`deltaCRLIndicator <= base.cRLNumber`, including `removeFromCRL` un-revocation).
+ */
+export function verifyCrlSetForCertificate(
+    crlsDer: Buffer[],
+    subjectCert: ParsedCertificate,
+    issuerCert: ParsedCertificate,
+    options?: { allowWeakAlgorithms?: boolean },
+): RevocationCheckResult[] {
+    const bases: InternalCrlEvaluation[] = [];
+    const deltas: InternalCrlEvaluation[] = [];
+
+    for (const crlDer of crlsDer) {
+        const evalRes = evaluateSingleCrl(crlDer, subjectCert, issuerCert, options);
+        if (!evalRes || !evalRes.result.signatureValid || evalRes.result.status === 'unknown') continue;
+        if (evalRes.deltaCrlIndicator !== undefined) {
+            deltas.push(evalRes);
+        } else {
+            bases.push(evalRes);
+        }
+    }
+
+    const out: RevocationCheckResult[] = [];
+    for (const base of bases) {
+        out.push(base.result);
+        if (base.crlNumber === undefined) continue;
+        for (const delta of deltas) {
+            // RFC 5280 §5.2.4: delta MUST have cRLNumber > base.cRLNumber, cRLNumber > deltaCRLIndicator,
+            // deltaCRLIndicator <= base.cRLNumber, and delta.thisUpdate >= base.thisUpdate
+            if (delta.crlNumber === undefined) continue;
+            if (delta.deltaCrlIndicator! > base.crlNumber) continue;
+            if (delta.crlNumber <= base.crlNumber || delta.crlNumber <= delta.deltaCrlIndicator!) continue;
+            if (
+                delta.result.thisUpdate &&
+                base.result.thisUpdate &&
+                delta.result.thisUpdate.getTime() < base.result.thisUpdate.getTime()
+            ) {
+                continue;
+            }
+
+            const mergedThisUpdate = delta.result.thisUpdate ?? base.result.thisUpdate;
+            const mergedNextUpdate = delta.result.nextUpdate ?? base.result.nextUpdate;
+
+            if (delta.result.status === 'revoked') {
+                if (delta.result.revocationReason === 'removeFromCRL') {
+                    // RFC 5280 §5.2.4: removeFromCRL un-revokes a certificate previously on certificateHold
+                    const wasHoldOrGood =
+                        base.result.status === 'good' || base.result.revocationReason === 'certificateHold';
+                    out.push(
+                        wasHoldOrGood
+                            ? {
+                                  status: 'good',
+                                  source: 'crl',
+                                  signatureValid: true,
+                                  thisUpdate: mergedThisUpdate,
+                                  nextUpdate: mergedNextUpdate,
+                              }
+                            : {
+                                  ...base.result,
+                                  thisUpdate: mergedThisUpdate,
+                                  nextUpdate: mergedNextUpdate,
+                              },
+                    );
+                } else {
+                    out.push({
+                        ...delta.result,
+                        thisUpdate: mergedThisUpdate,
+                        nextUpdate: mergedNextUpdate,
+                    });
+                }
+            } else {
+                out.push({
+                    ...base.result,
+                    thisUpdate: mergedThisUpdate,
+                    nextUpdate: mergedNextUpdate,
+                });
+            }
+        }
+    }
+    return out;
 }
 
 /**

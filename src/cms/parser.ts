@@ -64,6 +64,10 @@ export interface ParsedCmsSignedData {
         commitmentTypeOid?: string;
         /** Claimed signer roles from signer-attributes-v2, if present */
         claimedRoles?: string[];
+        /** True if signer-attributes-v2 contains certifiedAttributesV2 [1] */
+        hasCertifiedAttributes?: boolean;
+        /** True if signer-attributes-v2 contains signedAssertions [2] */
+        hasSignedAssertions?: boolean;
         /** Content timestamp token DER (id-aa-ets-contentTimestamp), if present */
         contentTimestampTokenDer?: Buffer;
         /** True if unsignedAttrs contains id-aa-ets-sigPolicyStore */
@@ -192,6 +196,8 @@ export function parseCmsSignedData(cmsDer: Buffer): ParsedCmsSignedData {
     let signaturePolicyHash: { hashAlg?: CmsHashAlgorithmName; hashValue: Buffer } | undefined;
     let commitmentTypeOid: string | undefined;
     let claimedRoles: string[] | undefined;
+    let hasCertifiedAttributes = false;
+    let hasSignedAssertions = false;
     let contentTimestampTokenDer: Buffer | undefined;
     const forbiddenPadesAttrOids: string[] = [];
     const FORBIDDEN_PADES_ATTR_OIDS = new Set<string>([
@@ -330,6 +336,29 @@ export function parseCmsSignedData(cmsDer: Buffer): ParsedCmsSignedData {
                                     }
                                 }
                             }
+                        } else if (
+                            item.tagClass === 2 &&
+                            item.tagNumber === 1 &&
+                            item.children[0]?.tag === TAG.SEQUENCE &&
+                            item.children[0]!.children.length > 0 &&
+                            item.children[0]!.children.every(
+                                (c) => c.tagClass === 2 && (c.tagNumber === 0 || c.tagNumber === 1),
+                            )
+                        ) {
+                            hasCertifiedAttributes = true;
+                        } else if (
+                            item.tagClass === 2 &&
+                            item.tagNumber === 2 &&
+                            item.children[0]?.tag === TAG.SEQUENCE &&
+                            item.children[0]!.children.length > 0 &&
+                            item.children[0]!.children.every(
+                                (c) =>
+                                    c.tag === TAG.SEQUENCE &&
+                                    c.children.length >= 2 &&
+                                    c.children[0]!.tag === TAG.OID,
+                            )
+                        ) {
+                            hasSignedAssertions = true;
                         }
                     }
                     if (roles.length > 0) claimedRoles = roles;
@@ -433,6 +462,8 @@ export function parseCmsSignedData(cmsDer: Buffer): ParsedCmsSignedData {
             signaturePolicyHash,
             commitmentTypeOid,
             claimedRoles,
+            hasCertifiedAttributes: hasCertifiedAttributes || undefined,
+            hasSignedAssertions: hasSignedAssertions || undefined,
             contentTimestampTokenDer,
             hasSignaturePolicyStore: hasSignaturePolicyStore || undefined,
             signaturePolicyStore,

@@ -1121,6 +1121,32 @@ export function getStreamBytes(doc: ParsedPdfDocument, objNum: number): Buffer |
 }
 
 /**
+ * Extracts an optional `/TS` RFC 3161 timestamp stream from `/DSS /VRI` matching any candidate VRI key
+ * (ETSI EN 319 142-1 §5.4.2.2 / ISO 32000-2 §12.8.4.3).
+ */
+export function extractVriTimestamp(
+    doc: ParsedPdfDocument,
+    dssInfo: ExtractedDssInfo,
+    candidateVriKeys: string[],
+): Buffer | undefined {
+    if (!dssInfo.vriDictRaw) return undefined;
+    for (const key of candidateVriKeys) {
+        const entryRaw = extractDictEntry(dssInfo.vriDictRaw, key.toUpperCase());
+        if (!entryRaw) continue;
+        const entryBody = resolveValue(doc, entryRaw);
+        if (!entryBody) continue;
+        const tsVal = extractDictEntry(entryBody, 'TS');
+        if (!tsVal) continue;
+        const tsRef = parseRef(tsVal);
+        if (tsRef) {
+            const bytes = getStreamBytes(doc, tsRef.objNum);
+            if (bytes && bytes.length > 0) return bytes;
+        }
+    }
+    return undefined;
+}
+
+/**
  * Extracts decoded DER streams for all certificates, OCSP responses, and CRLs in /DSS.
  */
 export function extractDssStreams(doc: ParsedPdfDocument, dssInfo: ExtractedDssInfo): ExtractedDssStreams {

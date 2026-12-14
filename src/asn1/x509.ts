@@ -30,6 +30,29 @@ export interface ParsedQcStatements {
     qcTypes: Array<'esign' | 'eseal' | 'web'>;
 }
 
+export interface ParsedSubjectAltName {
+    dnsNames: string[];
+    emails: string[];
+    ipAddresses: Buffer[];
+    dirNames: Array<Array<Map<string, string>>>;
+    otherTagNumbers: number[];
+    malformed?: boolean;
+}
+
+export interface ParsedNameSubtree {
+    type: 'rfc822Name' | 'dNSName' | 'directoryName' | 'iPAddress' | 'other';
+    otherTagNumber?: number;
+    stringValue?: string;
+    dirNameRdns?: Array<Map<string, string>>;
+    ipBytes?: Buffer;
+}
+
+export interface ParsedNameConstraints {
+    permitted: ParsedNameSubtree[];
+    excluded: ParsedNameSubtree[];
+    malformed?: boolean;
+}
+
 export interface ParsedCertificate {
     rawDer: Buffer;
     x509: X509Certificate;
@@ -70,6 +93,12 @@ export interface ParsedCertificate {
     hasUnknownCriticalExtension: boolean;
     /** True if the certificate contains id-pkix-ocsp-nocheck (RFC 6960 §4.2.2.2.1) */
     hasOcspNoCheck: boolean;
+    /** Parsed SubjectAltName extension (RFC 5280 §4.2.1.6), if present */
+    subjectAltName?: ParsedSubjectAltName;
+    /** Parsed NameConstraints extension (RFC 5280 §4.2.1.10), if present */
+    nameConstraints?: ParsedNameConstraints;
+    /** Parsed CertificatePolicies OIDs (RFC 5280 §4.2.1.4) */
+    policyOids: string[];
     /** Parsed ETSI EN 319 412-5 eIDAS QCStatements extension, if present */
     qcStatements?: ParsedQcStatements;
     /** OCSP responder URLs from AIA extension */
@@ -141,6 +170,9 @@ export function parseCertificate(input: Buffer | string): ParsedCertificate {
     let extendedKeyUsageCritical = false;
     let hasUnknownCriticalExtension = false;
     let hasOcspNoCheck = false;
+    let subjectAltName: ParsedSubjectAltName | undefined;
+    let nameConstraints: ParsedNameConstraints | undefined;
+    const policyOids: string[] = [];
     let qcStatements: ParsedQcStatements | undefined;
 
     const RECOGNIZED_EXTENSIONS = new Set<string>([
@@ -152,8 +184,9 @@ export function parseCertificate(input: Buffer | string): ParsedCertificate {
         OID.KEY_USAGE,
         OID.EXTENDED_KEY_USAGE,
         OID.QC_STATEMENTS,
-        '2.5.29.17', // SubjectAltName
-        '2.5.29.32', // CertificatePolicies
+        OID.SUBJECT_ALT_NAME,
+        OID.NAME_CONSTRAINTS,
+        OID.CERTIFICATE_POLICIES,
         OID.OCSP_NO_CHECK,
     ]);
 
@@ -197,6 +230,12 @@ export function parseCertificate(input: Buffer | string): ParsedCertificate {
                     parseExtendedKeyUsage(valueNode.content, extendedKeyUsage);
                 } else if (extOid === OID.OCSP_NO_CHECK) {
                     hasOcspNoCheck = true;
+                } else if (extOid === OID.SUBJECT_ALT_NAME) {
+                    subjectAltName = parseSubjectAltName(valueNode.content);
+                } else if (extOid === OID.NAME_CONSTRAINTS) {
+                    nameConstraints = parseNameConstraints(valueNode.content);
+                } else if (extOid === OID.CERTIFICATE_POLICIES) {
+                    parseCertificatePolicies(valueNode.content, policyOids);
                 } else if (extOid === OID.QC_STATEMENTS) {
                     qcStatements = parseQcStatements(valueNode.content);
                 } else if (isCritical && !RECOGNIZED_EXTENSIONS.has(extOid)) {
@@ -232,6 +271,9 @@ export function parseCertificate(input: Buffer | string): ParsedCertificate {
         extendedKeyUsageCritical,
         hasUnknownCriticalExtension,
         hasOcspNoCheck,
+        subjectAltName,
+        nameConstraints,
+        policyOids,
         qcStatements,
         ocspUrls,
         caIssuersUrls,
@@ -361,6 +403,292 @@ function parseCdpExtension(content: Buffer, crlUrls: string[]): void {
     } catch {
         // Ignore malformed optional extension
     }
+}
+
+const OID_EMAIL_ADDRESS = '1.2.840.113549.1.9.1';
+
+function parseCertificatePolicies(content: Buffer, out: string[]): void {
+    try {
+        const seq = decodeDer(content);
+        if (seq.tag !== TAG.SEQUENCE) return;
+        for (const polInfo of seq.children) {
+            if (polInfo.tag === TAG.SEQUENCE && polInfo.children[0]?.tag === TAG.OID) {
+                out.push(decodeOid(polInfo.children[0]!));
+            }
+        }
+    } catch {
+        // ignore malformed optional policies
+    }
+}
+
+/**
+ * Decodes an X.501 Name (SEQUENCE OF RDN) into RFC 5280 §7.1 normalized attribute maps
+ * (case-insensitive, trimmed/collapsed whitespace, independent of PrintableString vs UTF8String tag).
+ */
+function parseNormalizedRdns(nameNode: DerNode): Array<Map<string, string>> {
+    if (nameNode.tag !== TAG.SEQUENCE) return [];
+    const rdns: Array<Map<string, string>> = [];
+    for (const rdnSet of nameNode.children) {
+        if (rdnSet.tag !== TAG.SET) continue;
+        const attrs = new Map<string, string>();
+        for (const atv of rdnSet.children) {
+            if (atv.tag !== TAG.SEQUENCE || atv.children.length < 2) continue;
+            if (atv.children[0]!.tag !== TAG.OID) continue;
+            const oid = decodeOid(atv.children[0]!);
+            const valNode = atv.children[1]!;
+            let normalized: string;
+            if (
+                valNode.tag === TAG.UTF8_STRING ||
+                valNode.tag === TAG.PRINTABLE_STRING ||
+                valNode.tag === TAG.IA5_STRING ||
+                valNode.tag === 0x14 // TeletexString / T61String
+            ) {
+                normalized = valNode.content.toString('utf8').trim().replace(/\s+/g, ' ').toLowerCase();
+            } else if (valNode.tag === 0x1e && valNode.content.length % 2 === 0) {
+                // BMPString (UTF-16BE)
+                const swapped = Buffer.alloc(valNode.content.length);
+                for (let i = 0; i < valNode.content.length; i += 2) {
+                    swapped[i] = valNode.content[i + 1]!;
+                    swapped[i + 1] = valNode.content[i]!;
+                }
+                normalized = swapped.toString('utf16le').trim().replace(/\s+/g, ' ').toLowerCase();
+            } else {
+                normalized = 'hex:' + valNode.bytes.toString('hex');
+            }
+            attrs.set(oid, normalized);
+        }
+        rdns.push(attrs);
+    }
+    return rdns;
+}
+
+function parseSubjectAltName(content: Buffer): ParsedSubjectAltName {
+    try {
+        const seq = decodeDer(content);
+        if (seq.tag !== TAG.SEQUENCE) {
+            return { dnsNames: [], emails: [], ipAddresses: [], dirNames: [], otherTagNumbers: [], malformed: true };
+        }
+        const dnsNames: string[] = [];
+        const emails: string[] = [];
+        const ipAddresses: Buffer[] = [];
+        const dirNames: Array<Array<Map<string, string>>> = [];
+        const otherTagNumbers: number[] = [];
+        for (const gn of seq.children) {
+            if (gn.tagClass !== 2) continue;
+            if (gn.tagNumber === 1) emails.push(gn.content.toString('ascii').toLowerCase());
+            else if (gn.tagNumber === 2) dnsNames.push(gn.content.toString('ascii').toLowerCase());
+            else if (gn.tagNumber === 4 && gn.children[0]?.tag === TAG.SEQUENCE) {
+                dirNames.push(parseNormalizedRdns(gn.children[0]!));
+            } else if (gn.tagNumber === 7) ipAddresses.push(gn.content);
+            else otherTagNumbers.push(gn.tagNumber);
+        }
+        return { dnsNames, emails, ipAddresses, dirNames, otherTagNumbers };
+    } catch {
+        return { dnsNames: [], emails: [], ipAddresses: [], dirNames: [], otherTagNumbers: [], malformed: true };
+    }
+}
+
+function parseGeneralSubtrees(node: DerNode): { subtrees: ParsedNameSubtree[]; malformed: boolean } {
+    const out: ParsedNameSubtree[] = [];
+    for (const subtree of node.children) {
+        if (subtree.tag !== TAG.SEQUENCE || subtree.children.length < 1) {
+            return { subtrees: [], malformed: true };
+        }
+        // RFC 5280 §4.2.1.10: minimum MUST be 0 (omitted in DER) and maximum MUST be absent
+        for (let i = 1; i < subtree.children.length; i++) {
+            const extra = subtree.children[i]!;
+            if (extra.tagClass === 2 && extra.tagNumber === 0) {
+                try {
+                    if (decodeIntegerBigInt(extra) !== 0n) return { subtrees: [], malformed: true };
+                } catch {
+                    return { subtrees: [], malformed: true };
+                }
+            } else {
+                return { subtrees: [], malformed: true };
+            }
+        }
+        const base = subtree.children[0]!;
+        if (base.tagClass !== 2) {
+            return { subtrees: [], malformed: true };
+        }
+        if (base.tagNumber === 1) {
+            out.push({ type: 'rfc822Name', stringValue: base.content.toString('ascii').toLowerCase() });
+        } else if (base.tagNumber === 2) {
+            out.push({ type: 'dNSName', stringValue: base.content.toString('ascii').toLowerCase() });
+        } else if (base.tagNumber === 4 && base.children[0]?.tag === TAG.SEQUENCE) {
+            out.push({
+                type: 'directoryName',
+                dirNameRdns: parseNormalizedRdns(base.children[0]!),
+            });
+        } else if (base.tagNumber === 7) {
+            out.push({ type: 'iPAddress', ipBytes: base.content });
+        } else {
+            out.push({ type: 'other', otherTagNumber: base.tagNumber });
+        }
+    }
+    return { subtrees: out, malformed: false };
+}
+
+function parseNameConstraints(content: Buffer): ParsedNameConstraints {
+    try {
+        const seq = decodeDer(content);
+        if (seq.tag !== TAG.SEQUENCE) return { permitted: [], excluded: [], malformed: true };
+        let permitted: ParsedNameSubtree[] = [];
+        let excluded: ParsedNameSubtree[] = [];
+        for (const child of seq.children) {
+            if (child.tagClass === 2 && child.tagNumber === 0) {
+                const parsed = parseGeneralSubtrees(child);
+                if (parsed.malformed) return { permitted: [], excluded: [], malformed: true };
+                permitted = parsed.subtrees;
+            } else if (child.tagClass === 2 && child.tagNumber === 1) {
+                const parsed = parseGeneralSubtrees(child);
+                if (parsed.malformed) return { permitted: [], excluded: [], malformed: true };
+                excluded = parsed.subtrees;
+            } else {
+                return { permitted: [], excluded: [], malformed: true };
+            }
+        }
+        if (permitted.length === 0 && excluded.length === 0) {
+            return { permitted: [], excluded: [], malformed: true };
+        }
+        return { permitted, excluded };
+    } catch {
+        return { permitted: [], excluded: [], malformed: true };
+    }
+}
+
+function normalizeDns(s: string): string {
+    return s.toLowerCase().replace(/\.+$/, '');
+}
+
+function dnsMatchesSubtree(name: string, constraint: string): boolean {
+    const n = normalizeDns(name);
+    const c = normalizeDns(constraint.startsWith('.') ? constraint.slice(1) : constraint);
+    if (c.length === 0) return true;
+    return n === c || n.endsWith('.' + c);
+}
+
+function emailMatchesSubtree(email: string, constraint: string): boolean {
+    if (constraint.includes('@')) return email === constraint;
+    const atIdx = email.lastIndexOf('@');
+    if (atIdx === -1) return false;
+    const domain = email.slice(atIdx + 1);
+    return constraint.startsWith('.') ? domain.endsWith(constraint) : domain === constraint;
+}
+
+function ipMatchesSubtree(ip: Buffer, constraint: Buffer): boolean {
+    if (constraint.length !== ip.length * 2) return false;
+    const net = constraint.subarray(0, ip.length);
+    const mask = constraint.subarray(ip.length);
+    for (let i = 0; i < ip.length; i++) {
+        if ((ip[i]! & mask[i]!) !== (net[i]! & mask[i]!)) return false;
+    }
+    return true;
+}
+
+function dirNameMatchesSubtree(
+    subjectRdns: Array<Map<string, string>>,
+    constraintRdns: Array<Map<string, string>>,
+): boolean {
+    if (constraintRdns.length > subjectRdns.length) return false;
+    for (let i = 0; i < constraintRdns.length; i++) {
+        const subMap = subjectRdns[i]!;
+        const conMap = constraintRdns[i]!;
+        if (subMap.size !== conMap.size) return false;
+        for (const [oid, val] of conMap.entries()) {
+            if (subMap.get(oid) !== val) return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * Enforces RFC 5280 §4.2.1.10 / §6.1.3 NameConstraints from a CA certificate against a subordinate certificate.
+ */
+export function checkNameConstraints(
+    cert: ParsedCertificate,
+    constraints: ParsedNameConstraints,
+): boolean {
+    if (constraints.malformed) return false;
+    if (cert.subjectAltName?.malformed) return false;
+
+    const subjectRdns = (() => {
+        try {
+            return parseNormalizedRdns(decodeDer(cert.subjectDer));
+        } catch {
+            return [];
+        }
+    })();
+
+    const permDir = constraints.permitted.filter((s) => s.type === 'directoryName' && s.dirNameRdns);
+    const exclDir = constraints.excluded.filter((s) => s.type === 'directoryName' && s.dirNameRdns);
+
+    const allDirNames: Array<Array<Map<string, string>>> = [];
+    if (subjectRdns.length > 0) allDirNames.push(subjectRdns);
+    if (cert.subjectAltName?.dirNames) allDirNames.push(...cert.subjectAltName.dirNames);
+
+    for (const dn of allDirNames) {
+        if (permDir.length > 0 && !permDir.some((s) => dirNameMatchesSubtree(dn, s.dirNameRdns!))) {
+            return false;
+        }
+        if (exclDir.some((s) => dirNameMatchesSubtree(dn, s.dirNameRdns!))) {
+            return false;
+        }
+    }
+
+    // Extract emailAddress (1.2.840.113549.1.9.1) from Subject DN per RFC 5280 §4.2.1.10
+    const allEmails: string[] = [];
+    for (const rdn of subjectRdns) {
+        const em = rdn.get(OID_EMAIL_ADDRESS);
+        if (em) allEmails.push(em);
+    }
+    if (cert.subjectAltName?.emails) {
+        allEmails.push(...cert.subjectAltName.emails);
+    }
+
+    const permEmail = constraints.permitted.filter(
+        (s) => s.type === 'rfc822Name' && s.stringValue !== undefined,
+    );
+    const exclEmail = constraints.excluded.filter(
+        (s) => s.type === 'rfc822Name' && s.stringValue !== undefined,
+    );
+    for (const email of allEmails) {
+        if (permEmail.length > 0 && !permEmail.some((s) => emailMatchesSubtree(email, s.stringValue!))) {
+            return false;
+        }
+        if (exclEmail.some((s) => emailMatchesSubtree(email, s.stringValue!))) {
+            return false;
+        }
+    }
+
+    const san = cert.subjectAltName;
+    if (san) {
+        const permDns = constraints.permitted.filter((s) => s.type === 'dNSName' && s.stringValue !== undefined);
+        const exclDns = constraints.excluded.filter((s) => s.type === 'dNSName' && s.stringValue !== undefined);
+        for (const dns of san.dnsNames) {
+            if (permDns.length > 0 && !permDns.some((s) => dnsMatchesSubtree(dns, s.stringValue!))) return false;
+            if (exclDns.some((s) => dnsMatchesSubtree(dns, s.stringValue!))) return false;
+        }
+
+        const permIp = constraints.permitted.filter((s) => s.type === 'iPAddress' && s.ipBytes);
+        const exclIp = constraints.excluded.filter((s) => s.type === 'iPAddress' && s.ipBytes);
+        for (const ip of san.ipAddresses) {
+            if (permIp.length > 0 && !permIp.some((s) => ipMatchesSubtree(ip, s.ipBytes!))) return false;
+            if (exclIp.some((s) => ipMatchesSubtree(ip, s.ipBytes!))) return false;
+        }
+
+        // Fail-closed: if NameConstraints specifies an unsupported GeneralName type present in SAN, reject
+        const otherConstraintTags = new Set(
+            [...constraints.permitted, ...constraints.excluded]
+                .filter((s) => s.type === 'other' && s.otherTagNumber !== undefined)
+                .map((s) => s.otherTagNumber!),
+        );
+        for (const tagNum of san.otherTagNumbers) {
+            if (otherConstraintTags.has(tagNum)) return false;
+        }
+    }
+
+    return true;
 }
 
 /**

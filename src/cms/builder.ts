@@ -244,20 +244,66 @@ function encodeCommitmentTypeAttribute(commitment: CommitmentType): Buffer {
 }
 
 /**
- * Encodes ETSI EN 319 122-1 §5.2.6.1 SignerAttributesV2 (`0.4.0.19122.1.1`) with claimed roles.
- * Uses X.520 `id-at-title` (`2.5.4.12`, DirectoryString/UTF8String syntax) for plain role strings.
+ * Encodes ETSI EN 319 122-1 §5.2.6.1 SignerAttributesV2 (`0.4.0.19122.1.1`).
+ * Supports claimedAttributes [0] EXPLICIT, certifiedAttributesV2 [1] EXPLICIT, and signedAssertions [2] EXPLICIT.
  */
 function encodeSignerAttributesV2(attrs: SignerAttributesOptions): Buffer | undefined {
+    const fields: Buffer[] = [];
     const roles = attrs.claimedRoles?.filter((r) => r.length > 0) ?? [];
-    if (roles.length === 0) return undefined;
-    const claimedAttr = encodeAttribute(
-        OID.TITLE_ATTR,
-        roles.map((r) => encodeUtf8String(r)),
-    );
-    const claimedAttributesSeq = encodeSequence([claimedAttr]);
-    // SignerAttributesV2 ::= SEQUENCE { claimedAttributes [0] EXPLICIT ClaimedAttributes OPTIONAL, ... }
-    const signerAttrsV2 = encodeSequence([encodeContext(0, claimedAttributesSeq, true)]);
-    return encodeAttribute(OID.SIGNER_ATTRIBUTES_V2, [signerAttrsV2]);
+    if (roles.length > 0) {
+        const claimedAttr = encodeAttribute(
+            OID.TITLE_ATTR,
+            roles.map((r) => encodeUtf8String(r)),
+        );
+        fields.push(encodeContext(0, encodeSequence([claimedAttr]), true));
+    }
+    const certAttrs = attrs.certifiedAttributesDer ?? [];
+    if (certAttrs.length > 0) {
+        for (const buf of certAttrs) {
+            try {
+                // ETSI EN 319 122-1 §5.2.6.1: CertifiedAttributeChoice ::= CHOICE { attrCert [0] IMPLICIT, otherAttrCert [1] IMPLICIT }
+                const node = decodeDer(buf);
+                if (
+                    node.end !== buf.length ||
+                    node.tagClass !== 2 ||
+                    (node.tagNumber !== 0 && node.tagNumber !== 1)
+                ) {
+                    throw new Error('invalid CertifiedAttributeChoice');
+                }
+            } catch {
+                throw new PadesError(
+                    'signerAttributes.certifiedAttributesDer entries must be valid CertifiedAttributeChoice ([0] or [1]) DER structures',
+                    { code: 'CONFIGURATION_ERROR' },
+                );
+            }
+        }
+        fields.push(encodeContext(1, encodeSequence(certAttrs), true));
+    }
+    const assertions = attrs.signedAssertionsDer ?? [];
+    if (assertions.length > 0) {
+        for (const buf of assertions) {
+            try {
+                // ETSI EN 319 122-1 §5.2.6.1: SignedAssertion ::= SEQUENCE { signedAssertionID OBJECT IDENTIFIER, signedAssertion ANY }
+                const node = decodeDer(buf);
+                if (
+                    node.end !== buf.length ||
+                    node.tag !== TAG.SEQUENCE ||
+                    node.children.length < 2 ||
+                    node.children[0]!.tag !== TAG.OID
+                ) {
+                    throw new Error('invalid SignedAssertion');
+                }
+            } catch {
+                throw new PadesError(
+                    'signerAttributes.signedAssertionsDer entries must be valid SignedAssertion (SEQUENCE { OID, ANY }) DER structures',
+                    { code: 'CONFIGURATION_ERROR' },
+                );
+            }
+        }
+        fields.push(encodeContext(2, encodeSequence(assertions), true));
+    }
+    if (fields.length === 0) return undefined;
+    return encodeAttribute(OID.SIGNER_ATTRIBUTES_V2, [encodeSequence(fields)]);
 }
 
 /**

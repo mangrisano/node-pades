@@ -144,7 +144,17 @@ export function prepareSignature(pdf: Buffer, options: PrepareSignatureOptions):
               }
             : undefined,
         commitmentType: options.commitmentType,
-        signerAttributes: options.signerAttributes,
+        signerAttributes: options.signerAttributes
+            ? {
+                  claimedRoles: options.signerAttributes.claimedRoles,
+                  certifiedAttributesDerBase64: options.signerAttributes.certifiedAttributesDer?.map((b) =>
+                      b.toString('base64'),
+                  ),
+                  signedAssertionsDerBase64: options.signerAttributes.signedAssertionsDer?.map((b) =>
+                      b.toString('base64'),
+                  ),
+              }
+            : undefined,
         contentTimestampTokenDerBase64: options.contentTimestampTokenDer?.toString('base64'),
         signerCertDerBase64: signerCert.rawDer.toString('base64'),
         signedAttrsSetDerBase64: cmsPrep.signedAttrsSetDer.toString('base64'),
@@ -250,7 +260,17 @@ export async function finalizeSignature(
               }
             : undefined,
         commitmentType: state.commitmentType,
-        signerAttributes: state.signerAttributes,
+        signerAttributes: state.signerAttributes
+            ? {
+                  claimedRoles: state.signerAttributes.claimedRoles,
+                  certifiedAttributesDer: state.signerAttributes.certifiedAttributesDerBase64?.map((s) =>
+                      Buffer.from(s, 'base64'),
+                  ),
+                  signedAssertionsDer: state.signerAttributes.signedAssertionsDerBase64?.map((s) =>
+                      Buffer.from(s, 'base64'),
+                  ),
+              }
+            : undefined,
         contentTimestampTokenDer: state.contentTimestampTokenDerBase64
             ? Buffer.from(state.contentTimestampTokenDerBase64, 'base64')
             : undefined,

@@ -1,6 +1,7 @@
+import { createHash } from 'node:crypto';
 import { decodeDer, TAG } from '../asn1/der.js';
 import { OID } from '../asn1/oids.js';
-import { parseCertificate, type ParsedCertificate } from '../asn1/x509.js';
+import { checkNameConstraints, parseCertificate, type ParsedCertificate } from '../asn1/x509.js';
 import {
     computeCmsDigest,
     isPublicKeyStrongEnough,
@@ -9,6 +10,12 @@ import {
     verifyEssCertId,
     verifyTimestampToken,
 } from '../cms/parser.js';
+import {
+    isTslServiceGrantedAt,
+    parseEtsiTrustedList,
+    resolveEidasQualificationWithTsl,
+    type ParsedTslService,
+} from '../eidas/tsl.js';
 import { findDictStart, readBalancedDict } from '../pdf/dict.js';
 import { extractSignedBytes } from '../pdf/incremental.js';
 import {
@@ -16,6 +23,7 @@ import {
     extractDssInfo,
     extractDssStreams,
     extractExistingSignatures,
+    extractVriTimestamp,
     getObjectBody,
     parsePdfDocument,
     parseRef,
@@ -27,7 +35,7 @@ import {
 } from '../pdf/parser.js';
 import { validateIncrementalRevision } from '../pdf/revision.js';
 import {
-    verifyCrlForCertificate,
+    verifyCrlSetForCertificate,
     verifyOcspForCertificate,
     type RevocationCheckResult,
 } from '../revocation/verify.js';
@@ -55,9 +63,34 @@ interface VerificationContext {
     readonly dss: ExtractedDssInfo;
     readonly dssStreams: ExtractedDssStreams;
     readonly dssParsedCerts: ParsedCertificate[];
-    readonly trustAnchors: ParsedCertificate[];
+    /** Explicit trust anchors supplied via options.trustedCertificates (valid for both CA and TSA) */
+    readonly explicitTrustAnchors: ParsedCertificate[];
+    /** Parsed ETSI TS 119 612 Trusted List services (role-separated: CA/QC vs TSA/QTST, evaluated at refDate) */
+    readonly tslServices: ParsedTslService[];
     readonly options: VerifyPdfOptions;
     readonly now: Date;
+}
+
+function getTrustAnchorsForRole(
+    ctx: VerificationContext,
+    role: 'ca' | 'tsa',
+    refDate: Date,
+): ParsedCertificate[] {
+    const map = new Map<string, ParsedCertificate>();
+    for (const c of ctx.explicitTrustAnchors) {
+        map.set(c.fingerprint256, c);
+    }
+    for (const svc of ctx.tslServices) {
+        const matchesRole = role === 'ca' ? svc.isQualifiedCa : svc.isQualifiedTsa;
+        if (matchesRole && isTslServiceGrantedAt(svc, refDate)) {
+            for (const c of svc.certificates) {
+                if (!map.has(c.fingerprint256)) {
+                    map.set(c.fingerprint256, c);
+                }
+            }
+        }
+    }
+    return [...map.values()];
 }
 
 interface ByteRangeCheckResult {
@@ -235,7 +268,18 @@ function buildVerificationContext(pdf: Buffer, options: VerifyPdfOptions): Verif
             // ignore malformed cert in DSS
         }
     }
-    const trustAnchors = (options.trustedCertificates ?? []).map((c) => parseCertificate(c));
+    const explicitTrustAnchors = (options.trustedCertificates ?? []).map((c) => parseCertificate(c));
+
+    const tslServices: ParsedTslService[] = [];
+    for (const tlInput of options.trustedLists ?? []) {
+        const parsedTl =
+            typeof tlInput === 'string' || Buffer.isBuffer(tlInput)
+                ? parseEtsiTrustedList(tlInput)
+                : tlInput;
+        for (const svc of parsedTl.services) {
+            tslServices.push(svc);
+        }
+    }
 
     return {
         pdf,
@@ -243,7 +287,8 @@ function buildVerificationContext(pdf: Buffer, options: VerifyPdfOptions): Verif
         dss,
         dssStreams,
         dssParsedCerts,
-        trustAnchors,
+        explicitTrustAnchors,
+        tslServices,
         options,
         now: new Date(),
     };
@@ -468,13 +513,14 @@ function verifyDocTimestampSignature(
             errors.push('TSA certificate contains a malformed KeyUsage extension');
         }
         const cms = parseCmsSignedData(sig.contentsDer);
-        const combinedTsaPool = [...cms.certificates, ...ctx.dssParsedCerts, ...ctx.trustAnchors];
+        const tsaAnchors = getTrustAnchorsForRole(ctx, 'tsa', refDate);
+        const combinedTsaPool = [...cms.certificates, ...ctx.dssParsedCerts, ...tsaAnchors];
         let verifiedTsaChain: ParsedCertificate[] | undefined;
-        if (ctx.trustAnchors.length > 0) {
+        if (tsaAnchors.length > 0) {
             verifiedTsaChain = verifyCertChain(
                 tsRes.tsaCert,
                 combinedTsaPool,
-                ctx.trustAnchors,
+                tsaAnchors,
                 refDate,
                 Boolean(ctx.options.allowExpiredCertificates),
                 Boolean(ctx.options.allowWeakAlgorithms),
@@ -570,6 +616,8 @@ function verifyCmsPadesSignature(
     let signaturePolicyOid: string | undefined;
     let commitmentTypeOid: string | undefined;
     let claimedRoles: string[] | undefined;
+    let hasCertifiedAttributes: boolean | undefined;
+    let hasSignedAssertions: boolean | undefined;
     let hasContentTimestamp: boolean | undefined;
     let hasSignaturePolicyStore: boolean | undefined;
     let bestSignatureTime: Date | undefined;
@@ -581,6 +629,8 @@ function verifyCmsPadesSignature(
         signaturePolicyOid = cms.signerInfo.signaturePolicyOid;
         commitmentTypeOid = cms.signerInfo.commitmentTypeOid;
         claimedRoles = cms.signerInfo.claimedRoles;
+        hasCertifiedAttributes = cms.signerInfo.hasCertifiedAttributes;
+        hasSignedAssertions = cms.signerInfo.hasSignedAssertions;
         hasContentTimestamp = Boolean(cms.signerInfo.contentTimestampTokenDer) || undefined;
         hasSignaturePolicyStore = cms.signerInfo.hasSignaturePolicyStore;
 
@@ -756,6 +806,28 @@ function verifyCmsPadesSignature(
             embeddedTsTrusted = tsCheck.trusted;
             if (tsCheck.caRevoked) caRevoked = true;
             if (tsCheck.hasStaleEvidence) hasStaleRevocation = true;
+        } else if (ctx.dss.vriDictRaw) {
+            // ISO 32000-2 §12.8.4.3 optional /VRI /TS: supplementary only (never invalidates a valid signature or promotes to B-T)
+            const vriKeys = [
+                createHash('sha1').update(sig.contentsDer).digest('hex').toUpperCase(),
+                createHash('sha1').update(Buffer.from(sig.contentsHexRaw, 'hex')).digest('hex').toUpperCase(),
+            ];
+            const vriTsDer = extractVriTimestamp(ctx.doc, ctx.dss, vriKeys);
+            if (vriTsDer) {
+                const vriErrors: string[] = [];
+                verifyEmbeddedSignatureTimestamp(
+                    ctx,
+                    vriTsDer,
+                    cms.signerInfo.signatureValue,
+                    subsequentDocTsPoe,
+                    vriErrors,
+                    warnings,
+                    'VRI timestamp',
+                );
+                for (const ve of vriErrors) {
+                    warnings.push(`Optional /VRI /TS ignored: ${ve}`);
+                }
+            }
         }
 
         // 4b. ETSI EN 319 102-1 temporal ordering: content-time-stamp MUST NOT be later than signature timestamp or DocTimeStamp POE
@@ -816,13 +888,14 @@ function verifyCmsPadesSignature(
                 );
             }
 
-            const combinedPool = [...cms.certificates, ...ctx.dssParsedCerts, ...ctx.trustAnchors];
+            const caAnchors = getTrustAnchorsForRole(ctx, 'ca', refDate);
+            const combinedPool = [...cms.certificates, ...ctx.dssParsedCerts, ...caAnchors];
             let verifiedChain: ParsedCertificate[] | undefined;
-            if (ctx.trustAnchors.length > 0) {
+            if (caAnchors.length > 0) {
                 verifiedChain = verifyCertChain(
                     cms.signerCertificate,
                     combinedPool,
-                    ctx.trustAnchors,
+                    caAnchors,
                     refDate,
                     Boolean(ctx.options.allowExpiredCertificates),
                     Boolean(ctx.options.allowWeakAlgorithms),
@@ -858,8 +931,25 @@ function verifyCmsPadesSignature(
                 warnings.push('Incomplete OCSP/CRL revocation data for signer certificate chain');
             }
             // Only expose eIDAS qualification classification when trust chain was actually verified (Opus B2)
-            if (signerCertInfo && chainTrusted !== true) {
-                signerCertInfo.eidasQualification = undefined;
+            // When ETSI TS 119 612 trustedLists are supplied, cross-check against granted CA/QC service qualifiers at refDate
+            if (signerCertInfo) {
+                if (chainTrusted !== true) {
+                    signerCertInfo.eidasQualification = undefined;
+                } else if (ctx.tslServices.length > 0 && verifiedChain) {
+                    const topCert = verifiedChain[verifiedChain.length - 1]!;
+                    const matchedAnchor = caAnchors.find(
+                        (a) =>
+                            a.fingerprint256 === topCert.fingerprint256 ||
+                            (topCert.x509.checkIssued(a.x509) && topCert.x509.verify(a.x509.publicKey)),
+                    );
+                    const fullChainForTsl = matchedAnchor ? [...verifiedChain, matchedAnchor] : verifiedChain;
+                    signerCertInfo.eidasQualification = resolveEidasQualificationWithTsl(
+                        cms.signerCertificate,
+                        fullChainForTsl,
+                        ctx.tslServices,
+                        refDate,
+                    );
+                }
             }
         } else {
             errors.push('Signer certificate not found in CMS SignedData');
@@ -917,6 +1007,8 @@ function verifyCmsPadesSignature(
         signaturePolicyOid,
         commitmentTypeOid,
         claimedRoles,
+        hasCertifiedAttributes,
+        hasSignedAssertions,
         hasContentTimestamp,
         hasSignaturePolicyStore,
         reason: sig.reason,
@@ -993,13 +1085,14 @@ function verifyEmbeddedSignatureTimestamp(
         }
 
         const tsaCms = parseCmsSignedData(tokenDer);
-        const combinedTsaPool = [...tsaCms.certificates, ...ctx.dssParsedCerts, ...ctx.trustAnchors];
+        const tsaAnchors = getTrustAnchorsForRole(ctx, 'tsa', tsRefDate);
+        const combinedTsaPool = [...tsaCms.certificates, ...ctx.dssParsedCerts, ...tsaAnchors];
         let tsaChain: ParsedCertificate[] | undefined;
-        if (tsValid && ctx.trustAnchors.length > 0) {
+        if (tsValid && tsaAnchors.length > 0) {
             tsaChain = verifyCertChain(
                 tsRes.tsaCert,
                 combinedTsaPool,
-                ctx.trustAnchors,
+                tsaAnchors,
                 tsRefDate,
                 Boolean(ctx.options.allowExpiredCertificates),
                 Boolean(ctx.options.allowWeakAlgorithms),
@@ -1357,9 +1450,8 @@ function checkCertificateRevocation(
             candidates.push(res);
         }
     }
-    for (const crlDer of crls) {
-        const res = verifyCrlForCertificate(crlDer, cert, issuer, { allowWeakAlgorithms });
-        if (res && res.signatureValid && res.status !== 'unknown') {
+    for (const res of verifyCrlSetForCertificate(crls, cert, issuer, { allowWeakAlgorithms })) {
+        if (res.signatureValid && res.status !== 'unknown') {
             candidates.push(res);
         }
     }
@@ -1443,6 +1535,29 @@ function verifyCertChain(
         return undefined;
     }
 
+    const pathSatisfiesNameConstraints = (
+        path: ParsedCertificate[],
+        anchor?: ParsedCertificate,
+    ): boolean => {
+        const fullChain =
+            anchor && path[path.length - 1]?.fingerprint256 !== anchor.fingerprint256
+                ? [...path, anchor]
+                : path;
+        for (let caIdx = 1; caIdx < fullChain.length; caIdx++) {
+            const ca = fullChain[caIdx]!;
+            if (!ca.nameConstraints) continue;
+            for (let subIdx = 0; subIdx < caIdx; subIdx++) {
+                const sub = fullChain[subIdx]!;
+                // RFC 5280 §6.1.3(b): self-issued intermediate certs are exempt (except end-entity leaf at subIdx === 0)
+                if (subIdx > 0 && sub.subjectDer.equals(sub.issuerDer)) continue;
+                if (!checkNameConstraints(sub, ca.nameConstraints)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+
     const dfs = (
         current: ParsedCertificate,
         intermediatesBelow: number,
@@ -1455,17 +1570,21 @@ function verifyCertChain(
         if (failedStates.has(stateKey)) return undefined;
 
         if (anchorMap.has(current.fingerprint256)) {
-            return path;
+            return pathSatisfiesNameConstraints(path) ? path : undefined;
         }
 
         // 1. Check direct issuance by any trust anchor
+        let ncRejected = false;
         for (const anchor of trustAnchors) {
             if (
                 current.x509.checkIssued(anchor.x509) &&
                 current.x509.verify(anchor.x509.publicKey) &&
                 isValidCaIssuer(anchor, intermediatesBelow, true)
             ) {
-                return path;
+                if (pathSatisfiesNameConstraints(path, anchor)) {
+                    return path;
+                }
+                ncRejected = true;
             }
         }
 
@@ -1490,7 +1609,9 @@ function verifyCertChain(
             }
         }
 
-        failedStates.add(stateKey);
+        if (!ncRejected) {
+            failedStates.add(stateKey);
+        }
         return undefined;
     };
 
