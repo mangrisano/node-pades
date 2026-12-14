@@ -30,6 +30,7 @@
         "build": "tsup",
         "typecheck": "tsc --noEmit",
         "test": "vitest run",
+        "test:interop": "vitest run --config vitest.interop.config.ts",
         "test:watch": "vitest",
         "prepublishOnly": "npm run typecheck && npm test && npm run build",
         "demo": "npm run build && node examples/generate-demo.mjs",

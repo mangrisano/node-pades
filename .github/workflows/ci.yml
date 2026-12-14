@@ -11,7 +11,7 @@ jobs:
         runs-on: ubuntu-latest
         strategy:
             matrix:
-                node-version: [20, 22]
+                node-version: [20, 22, 24]
 
         steps:
             - uses: actions/checkout@v4
@@ -23,3 +23,17 @@ jobs:
             - run: npm run typecheck
             - run: npm test
             - run: npm run build
+
+    interop:
+        runs-on: ubuntu-latest
+
+        steps:
+            - uses: actions/checkout@v4
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: 22
+                  cache: npm
+            - run: sudo apt-get update
+            - run: sudo apt-get install --yes --no-install-recommends poppler-utils
+            - run: npm ci
+            - run: npm run test:interop

@@ -177,7 +177,10 @@ const renewed = await extendLta(withLta, {
 ```bash
 npm run typecheck   # TypeScript type checking
 npm test            # Vitest suite (real OpenSSL PKI, Ed25519/Ed448, SHA-3, CRL/OCSP, PDF/A, openssl cms -verify)
+npm run test:interop # PDF signature interoperability across B-B/B-T/B-LT/B-LTA samples
 npm run build       # Dual ESM + CJS + DTS build in dist/
 npm run demo        # Generate a sample multi-signed PAdES B-LTA PDF in demo-output/
 npm run demo:ui     # Launch local interactive visual signature placer at http://127.0.0.1:3456
 ```
+
+Poppler (`pdfsig`) checks the approval signature in each generated PDF without checking certificate trust or revocation. OpenSSL verifies the B-LTA document timestamp against the test CA. These checks do not independently validate the embedded signature timestamp, DSS revocation evidence or full ETSI profile conformance.
