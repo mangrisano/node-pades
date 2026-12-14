@@ -694,7 +694,7 @@ describe('node-pades', () => {
         await expect(assertSafeRevocationUrl('http://127.0.0.1/ocsp', true)).resolves.toBeInstanceOf(URL);
 
         // Deeply nested ASN.1 SEQUENCE (depth 80 > MAX_ASN1_DEPTH 64)
-        let nested = Buffer.from([TAG.NULL, 0x00]);
+        let nested: Buffer = Buffer.from([TAG.NULL, 0x00]);
         for (let i = 0; i < 80; i++) {
             nested = encodeTlv(TAG.SEQUENCE, nested);
         }
@@ -2470,6 +2470,113 @@ keyUsage = critical, nonRepudiation
         expect(badVriTsRes.valid).toBe(true);
         expect(badVriTsRes.signatures[0]!.detectedLevel).toBe('B-B');
         expect(badVriTsRes.signatures[0]!.warnings.some((w) => w.includes('Optional /VRI /TS ignored'))).toBe(true);
+    });
+
+    it('provides ready-to-use createPemSigner (RSA, RSA-PSS, ECDSA, encrypted key, mismatch guard) and ETSI TS 119 102-2 XML validation report', async () => {
+        const { createPemSigner, formatValidationReportXml, ETSI_VALIDATION_REPORT_NS } = await import(
+            '../src/index.js'
+        );
+
+        // 1. RSA PKCS#1 v1.5 + RSA-PSS + ECDSA via createPemSigner
+        const rsaPemSigner = createPemSigner({
+            certificate: pki.rsaSignerCertPem,
+            privateKey: pki.rsaSignerKeyPem,
+            certificateChain: [pki.rootCertPem],
+        });
+        const signedRsa = await signPdf(classicPdf, {
+            signer: rsaPemSigner,
+            level: 'B-T',
+            tsa,
+            fieldName: 'Sig_<Test>&"1"',
+        });
+        const rsaReport = verifyPdf(signedRsa, { trustedCertificates: [pki.rootCertPem] });
+        expect(rsaReport.status).toBe('TOTAL_PASSED');
+
+        const pssPemSigner = createPemSigner({
+            certificate: pki.rsaSignerCertPem,
+            privateKey: pki.rsaSignerKeyPem,
+            certificateChain: [pki.rootCertPem],
+            signatureAlgorithm: 'rsa-pss',
+        });
+        const signedPss = await signPdf(classicPdf, { signer: pssPemSigner, level: 'B-B' });
+        expect(verifyPdf(signedPss, { trustedCertificates: [pki.rootCertPem] }).status).toBe('TOTAL_PASSED');
+
+        const ecPemSigner = createPemSigner({
+            certificate: pki.ecSignerCertPem,
+            privateKey: pki.ecSignerKeyPem,
+            certificateChain: [pki.rootCertPem],
+        });
+        const signedEc = await signPdf(classicPdf, { signer: ecPemSigner, level: 'B-B' });
+        expect(verifyPdf(signedEc, { trustedCertificates: [pki.rootCertPem] }).status).toBe('TOTAL_PASSED');
+
+        // Encrypted PEM private key with passphrase
+        const encKeyPath = join(pki.dir, 'rsa-enc.key');
+        execFileSync(
+            'openssl',
+            ['pkcs8', '-topk8', '-in', join(pki.dir, 'rsa.key'), '-out', encKeyPath, '-passout', 'pass:s3cr3t!'],
+            { stdio: 'pipe' },
+        );
+        const encPemSigner = createPemSigner({
+            certificate: pki.rsaSignerCertPem,
+            privateKey: readFileSync(encKeyPath, 'utf8'),
+            passphrase: 's3cr3t!',
+            certificateChain: [pki.rootCertPem],
+        });
+        const signedEnc = await signPdf(classicPdf, { signer: encPemSigner, level: 'B-B' });
+        expect(verifyPdf(signedEnc, { trustedCertificates: [pki.rootCertPem] }).status).toBe('TOTAL_PASSED');
+
+        // Fail-fast on mismatched privateKey vs certificate
+        expect(() =>
+            createPemSigner({
+                certificate: pki.rsaSignerCertPem,
+                privateKey: pki.ecSignerKeyPem,
+            }),
+        ).toThrow(PadesError);
+
+        // 2. ETSI TS 119 102-2 XML Validation Report (TOTAL_PASSED + XML escaping + INDETERMINATE)
+        const xmlPassed = formatValidationReportXml(rsaReport, {
+            documentName: 'invoice_<2026>&"final".pdf',
+            validationTime: new Date('2026-12-14T12:00:00.000Z'),
+        });
+        expect(xmlPassed).toContain(`xmlns:vr="${ETSI_VALIDATION_REPORT_NS}"`);
+        expect(xmlPassed).toContain('urn:etsi:019102:mainindication:total-passed');
+        expect(xmlPassed).toContain('<vr:ValidationTime>2026-12-14T12:00:00.000Z</vr:ValidationTime>');
+        expect(xmlPassed).toContain('<vr:BestSignatureTime>');
+        // Confirm XML special characters in fieldName & documentName are escaped (no raw `<Test>` or `<2026>`)
+        expect(xmlPassed).toContain('Sig_&lt;Test&gt;&amp;&quot;1&quot;');
+        expect(xmlPassed).toContain('invoice_&lt;2026&gt;&amp;&quot;final&quot;.pdf');
+
+        const untrustedReport = verifyPdf(signedRsa);
+        const xmlIndeterminate = formatValidationReportXml(untrustedReport);
+        expect(xmlIndeterminate).toContain('urn:etsi:019102:mainindication:indeterminate');
+        expect(xmlIndeterminate).toContain('urn:etsi:019102:subindication:NO_CERTIFICATE_CHAIN_FOUND');
+        // BestSignatureTime is mandatory in ETSI TS 119 102-2 even without POE, and ReportData uses <vr:Type>/<vr:Value>
+        expect(xmlIndeterminate).toContain('<vr:BestSignatureTime>');
+        expect(xmlIndeterminate).toContain('<vr:Type>urn:node-pades:validation:error</vr:Type>');
+        expect(xmlIndeterminate).toContain('<vr:Value>');
+        expect(xmlIndeterminate.indexOf('<vr:ValidationTimeInfo>')).toBeLessThan(
+            xmlIndeterminate.indexOf('<vr:SignatureValidationStatus>'),
+        );
+
+        // Zero-signature PDF emits a valid TOTAL_FAILED / FORMAT_FAILURE report
+        const emptyXml = formatValidationReportXml(verifyPdf(classicPdf));
+        expect(emptyXml).toContain('<vr:SignatureValidationReport>');
+        expect(emptyXml).toContain('urn:etsi:019102:mainindication:total-failed');
+        expect(emptyXml).toContain('urn:etsi:019102:subindication:FORMAT_FAILURE');
+
+        // Two-step RSA-PSS with custom pssSaltLength=20 decoded from signatureAlgorithmParamsDer
+        const pss20Prep = prepareSignature(classicPdf, {
+            certificate: pki.rsaSignerCertPem,
+            signatureAlgorithm: 'rsa-pss',
+            pssSaltLength: 20,
+        });
+        const pss20Sig = await pssPemSigner.sign(pss20Prep.toBeSigned);
+        const pss20Pdf = await finalizeSignature(pss20Prep.preparedPdf, pss20Prep.state, {
+            signatureValue: pss20Sig,
+            certificateChain: [pki.rootCertPem],
+            level: 'B-B',
+        });
+        expect(verifyPdf(pss20Pdf, { trustedCertificates: [pki.rootCertPem] }).status).toBe('TOTAL_PASSED');
     });
 });
 

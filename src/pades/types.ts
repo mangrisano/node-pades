@@ -639,6 +639,8 @@ export interface VerificationResult {
         crls: number;
         vriEntries: number;
     };
+    /** Effective validation date/time used by verifyPdf() */
+    validationTime: Date;
     /** Highest PAdES level detected across the document */
     overallLevel?: PadesLevel;
 }
