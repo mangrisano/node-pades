@@ -1634,6 +1634,340 @@ describe('node-pades', () => {
         expect(revokedTsaRes.signatures[0]!.status).toBe('INDETERMINATE');
         expect(revokedTsaRes.signatures[0]!.subIndication).toBe('REVOKED_CA_NO_POE');
     });
+
+    it('enforces SPUserNotice + SignaturePolicyStore hash/OID, ESSCertIDv2 IssuerSerial, full contentTimestamp validation, SHA-3 CRL, and OCSP SHA-256 + Nonce', async () => {
+        const { createHash, randomBytes, sign: cryptoSign } = await import('node:crypto');
+        const {
+            encodeAlgorithmIdentifier,
+            encodeBitString,
+            encodeContext,
+            encodeGeneralizedTime,
+            encodeInteger,
+            encodeOctetString,
+            encodeSequence,
+        } = await import('../src/asn1/der.js');
+        const { OID } = await import('../src/asn1/oids.js');
+        const { parseCertificate } = await import('../src/asn1/x509.js');
+        const { parseCmsSignedData, verifyEssCertId } = await import('../src/cms/parser.js');
+        const { buildOcspRequest } = await import('../src/revocation/client.js');
+        const { verifyCrlForCertificate, verifyOcspForCertificate } = await import('../src/revocation/verify.js');
+
+        const rsaSigner = createAsyncTestSigner({
+            certPem: pki.rsaSignerCertPem,
+            keyPem: pki.rsaSignerKeyPem,
+            chainPems: [pki.rootCertPem],
+        });
+
+        // 1. SPUserNotice + SignaturePolicyStore (distinct SPDocSpecification OID per ETSI EN 319 122-1 §5.2.9)
+        const policyDoc = Buffer.from('Official Corporate Signing Policy v2');
+        const policyHash = createHash('sha256').update(policyDoc).digest();
+        const noticeText = 'Signed under Corporate Policy v2';
+        const validPolicyPdf = await signPdf(classicPdf, {
+            signer: rsaSigner,
+            level: 'B-B',
+            signaturePolicy: {
+                oid: '2.16.380.1.1.99',
+                hashAlgorithm: 'sha256',
+                hashValue: policyHash,
+                qualifierUri: 'https://example.org/policy/v2',
+                userNotice: noticeText,
+            },
+            signaturePolicyStore: {
+                // SPDocSpecification identifies the format spec, NOT sigPolicyId (distinct OID MUST be accepted)
+                oid: '0.4.0.1733.2.1',
+                document: policyDoc,
+            },
+        });
+        const validPolicyRes = verifyPdf(validPolicyPdf, { trustedCertificates: [pki.rootCertPem] });
+        expect(validPolicyRes.valid).toBe(true);
+        expect(validPolicyRes.status).toBe('TOTAL_PASSED');
+
+        // Confirm SPUserNotice explicitText is actually encoded inside the CMS SignedAttributes
+        const parsedDoc = parsePdfDocument(validPolicyPdf);
+        const extracted = extractExistingSignatures(parsedDoc);
+        expect(extracted[0]!.contentsDer.includes(Buffer.from(noticeText, 'utf8'))).toBe(true);
+
+        // RFC 5126 DisplayText SIZE (1..200): reject empty or >200 char userNotice
+        await expect(
+            signPdf(classicPdf, {
+                signer: rsaSigner,
+                level: 'B-B',
+                signaturePolicy: {
+                    oid: '2.16.380.1.1.99',
+                    hashAlgorithm: 'sha256',
+                    hashValue: policyHash,
+                    userNotice: 'x'.repeat(201),
+                },
+            }),
+        ).rejects.toSatisfy(
+            (err: unknown) => err instanceof PadesError && err.code === 'CONFIGURATION_ERROR',
+        );
+
+        // Tampered policy store document hash MUST fail verification
+        const badPolicyDocPdf = await signPdf(classicPdf, {
+            signer: rsaSigner,
+            level: 'B-B',
+            signaturePolicy: {
+                oid: '2.16.380.1.1.99',
+                hashAlgorithm: 'sha256',
+                hashValue: policyHash,
+            },
+            signaturePolicyStore: {
+                oid: '0.4.0.1733.2.1',
+                document: Buffer.from('Tampered policy document'),
+            },
+        });
+        const badPolicyDocRes = verifyPdf(badPolicyDocPdf, { trustedCertificates: [pki.rootCertPem] });
+        expect(badPolicyDocRes.valid).toBe(false);
+        expect(
+            badPolicyDocRes.signatures[0]!.errors.some((e) => e.includes('SignaturePolicyStore document digest')),
+        ).toBe(true);
+
+        // Fail-closed: SignaturePolicyStore without SignaturePolicyId MUST fail verification
+        const orphanStorePdf = await signPdf(classicPdf, {
+            signer: rsaSigner,
+            level: 'B-B',
+            signaturePolicyStore: {
+                uri: 'https://example.org/spec/txt',
+                document: policyDoc,
+            },
+        });
+        const orphanStoreRes = verifyPdf(orphanStorePdf, { trustedCertificates: [pki.rootCertPem] });
+        expect(orphanStoreRes.valid).toBe(false);
+        expect(
+            orphanStoreRes.signatures[0]!.errors.some((e) =>
+                e.includes('SignaturePolicyStore unsigned attribute is present without a matching SignaturePolicyId'),
+            ),
+        ).toBe(true);
+
+        // 2. ESSCertIDv2 IssuerSerial verification (matching passes; wrong serial, wrong issuer, or malformed fails; absent passes)
+        const parsedCms = parseCmsSignedData(extracted[0]!.contentsDer);
+        expect(verifyEssCertId(parsedCms)).toBe(true);
+        expect(parsedCms.signerInfo.essCertIdV2Hashes[0]!.issuerSerial?.serialNumberDer).toBeDefined();
+        const baseEss = parsedCms.signerInfo.essCertIdV2Hashes[0]!;
+        expect(
+            verifyEssCertId({
+                ...parsedCms,
+                signerInfo: {
+                    ...parsedCms.signerInfo,
+                    essCertIdV2Hashes: [
+                        {
+                            ...baseEss,
+                            issuerSerial: {
+                                issuerDer: baseEss.issuerSerial!.issuerDer,
+                                serialNumberDer: encodeInteger(999999999),
+                            },
+                        },
+                    ],
+                },
+            }),
+        ).toBe(false);
+        expect(
+            verifyEssCertId({
+                ...parsedCms,
+                signerInfo: {
+                    ...parsedCms.signerInfo,
+                    essCertIdV2Hashes: [
+                        {
+                            ...baseEss,
+                            issuerSerial: {
+                                issuerDer: Buffer.from([0x30, 0x00]),
+                                serialNumberDer: baseEss.issuerSerial!.serialNumberDer,
+                            },
+                        },
+                    ],
+                },
+            }),
+        ).toBe(false);
+        expect(
+            verifyEssCertId({
+                ...parsedCms,
+                signerInfo: {
+                    ...parsedCms.signerInfo,
+                    essCertIdV2Hashes: [{ ...baseEss, issuerSerial: undefined }],
+                },
+            }),
+        ).toBe(true);
+
+        // 3. Full contentTimestamp validation:
+        //    3a. contentTimestamp detail populated & addLtv actually passes contentTimestamp TSA cert to revocationProvider
+        const contentTsPdf = await signPdf(classicPdf, {
+            signer: rsaSigner,
+            level: 'B-B',
+            tsa,
+            includeContentTimestamp: true,
+        });
+        const contentTsRes = verifyPdf(contentTsPdf, { trustedCertificates: [pki.rootCertPem] });
+        expect(contentTsRes.valid).toBe(true);
+        expect(contentTsRes.signatures[0]!.contentTimestamp?.valid).toBe(true);
+        expect(contentTsRes.signatures[0]!.contentTimestamp?.genTime).toBeInstanceOf(Date);
+
+        const tsaCertFp = parseCertificate(pki.tsaCertPem).fingerprint256;
+        const collectedFingerprints: string[] = [];
+        const goodSignerOcsp = createSignedOcspResponse(pki, pki.rsaSignerCertPem, 'good');
+        const goodTsaOcsp = createSignedOcspResponse(pki, pki.tsaCertPem, 'good');
+        const contentTsBltPdf = await addLtv(contentTsPdf, {
+            strictLtv: true,
+            revocationProvider: {
+                async collectValidationData(certs) {
+                    for (const c of certs) collectedFingerprints.push(parseCertificate(c).fingerprint256);
+                    return { certs: [...certs, pki.rootCertDer], ocsps: [goodSignerOcsp, goodTsaOcsp], crls: [] };
+                },
+            },
+        });
+        expect(collectedFingerprints).toContain(tsaCertFp);
+        const contentTsBltRes = verifyPdf(contentTsBltPdf, { trustedCertificates: [pki.rootCertPem] });
+        expect(contentTsBltRes.valid).toBe(true);
+        expect(contentTsBltRes.status).toBe('TOTAL_PASSED');
+
+        //    3b. Revoked contentTimestamp TSA cert in /DSS MUST fail verification
+        const revokedTsaOcsp = createSignedOcspResponse(pki, pki.tsaCertPem, 'revoked');
+        const contentTsWithRevokedTsa = await addLtv(contentTsPdf, {
+            revocationProvider: {
+                async collectValidationData(certs) {
+                    return { certs: [...certs, pki.rootCertDer], ocsps: [goodSignerOcsp, revokedTsaOcsp], crls: [] };
+                },
+            },
+        });
+        const revokedContentTsRes = verifyPdf(contentTsWithRevokedTsa, {
+            trustedCertificates: [pki.rootCertPem],
+        });
+        expect(revokedContentTsRes.valid).toBe(false);
+        expect(revokedContentTsRes.signatures[0]!.subIndication).toBe('REVOKED_CA_NO_POE');
+
+        //    3c. Temporal ordering violation: contentTimestamp.genTime > signatureTimestamp.genTime MUST fail
+        const fixedSigningDate = new Date();
+        const futureTsa = createMockTsaClient(pki, {
+            genTime: new Date(Date.now() + 60 * 1000),
+        });
+        const earlierTsa = createMockTsaClient(pki, {
+            genTime: new Date(Date.now() + 5 * 1000),
+        });
+        const prep = prepareSignature(classicPdf, {
+            certificate: pki.rsaSignerCertPem,
+            signingDate: fixedSigningDate,
+        });
+        const signedBytes = extractSignedBytes(prep.preparedPdf, prep.state.byteRange);
+        const futureContentTs = await futureTsa.getTimestampToken(
+            createHash('sha256').update(signedBytes).digest(),
+            'sha256',
+        );
+        const badOrderPrep = prepareSignature(classicPdf, {
+            certificate: pki.rsaSignerCertPem,
+            signingDate: fixedSigningDate,
+            contentTimestampTokenDer: futureContentTs,
+        });
+        const badOrderSig = await rsaSigner.sign(badOrderPrep.toBeSigned);
+        const badOrderPdf = await finalizeSignature(badOrderPrep.preparedPdf, badOrderPrep.state, {
+            signatureValue: badOrderSig,
+            certificateChain: [pki.rootCertPem],
+            level: 'B-T',
+            tsa: earlierTsa,
+        });
+        const badOrderRes = verifyPdf(badOrderPdf, { trustedCertificates: [pki.rootCertPem] });
+        expect(badOrderRes.valid).toBe(false);
+        expect(badOrderRes.signatures[0]!.contentTimestamp?.valid).toBe(true);
+        expect(
+            badOrderRes.signatures[0]!.errors.some((e) => e.includes('is later than signature timestamp genTime')),
+        ).toBe(true);
+
+        // 4. SHA-3 signature algorithm support in CRL verification (RSASSA_PKCS1V15_WITH_SHA3_256)
+        const rootCert = parseCertificate(pki.rootCertPem);
+        const signerCert = parseCertificate(pki.rsaSignerCertPem);
+        const now = new Date();
+        const nextMonth = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
+        const sha3SigAlg = encodeAlgorithmIdentifier(OID.RSASSA_PKCS1V15_WITH_SHA3_256);
+        const tbsCrl = encodeSequence([
+            encodeInteger(1),
+            sha3SigAlg,
+            rootCert.subjectDer,
+            encodeGeneralizedTime(now),
+            encodeGeneralizedTime(nextMonth),
+        ]);
+        const crlSig = cryptoSign('sha3-256', tbsCrl, pki.rootKeyPem);
+        const sha3CrlDer = encodeSequence([tbsCrl, sha3SigAlg, encodeBitString(crlSig)]);
+        const sha3CrlRes = verifyCrlForCertificate(sha3CrlDer, signerCert, rootCert);
+        expect(sha3CrlRes?.signatureValid).toBe(true);
+        expect(sha3CrlRes?.status).toBe('good');
+
+        // 5. OCSP CertID SHA-256 + RFC 8954 OCSP Nonce (buildOcspRequest & verifyOcspForCertificate)
+        const reqNonce = randomBytes(16);
+        const ocspReqDer = buildOcspRequest(signerCert, rootCert, {
+            hashAlgorithm: 'sha256',
+            nonce: reqNonce,
+        });
+        const parsedReq = decodeDer(ocspReqDer);
+        const tbsReq = parsedReq.children[0]!;
+        const certId = tbsReq.children[0]!.children[0]!.children[0]!;
+        expect(decodeOid(certId.children[0]!.children[0]!)).toBe(OID.SHA256);
+        // Verify [2] EXPLICIT requestExtensions contains OID.OCSP_NONCE
+        const reqExtCtx = tbsReq.children[1]!;
+        expect(reqExtCtx.tagClass).toBe(2);
+        expect(reqExtCtx.tagNumber).toBe(2);
+        expect(decodeOid(reqExtCtx.children[0]!.children[0]!.children[0]!)).toBe(OID.OCSP_NONCE);
+
+        // Build a BasicOCSPResponse with matching nonce and verify match / mismatch / missing-when-required
+        const buildOcspRespWithNonce = (respNonce?: Buffer): Buffer => {
+            const nameHash = createHash('sha256').update(rootCert.subjectDer).digest();
+            const keyHash = createHash('sha256').update(rootCert.subjectPublicKeyBytes).digest();
+            const respCertId = encodeSequence([
+                encodeAlgorithmIdentifier(OID.SHA256, null),
+                encodeOctetString(nameHash),
+                encodeOctetString(keyHash),
+                signerCert.serialNumberDer,
+            ]);
+            const singleResp = encodeSequence([
+                respCertId,
+                encodeContext(0, Buffer.alloc(0), false), // good [0] IMPLICIT NULL
+                encodeGeneralizedTime(now),
+            ]);
+            const tbsFields: Buffer[] = [
+                encodeContext(1, rootCert.subjectDer, true), // byName [1]
+                encodeGeneralizedTime(now),
+                encodeSequence([singleResp]),
+            ];
+            if (respNonce) {
+                const nonceExt = encodeSequence([
+                    encodeOid(OID.OCSP_NONCE),
+                    encodeOctetString(encodeOctetString(respNonce)),
+                ]);
+                tbsFields.push(encodeContext(1, encodeSequence([nonceExt]), true));
+            }
+            const tbsResp = encodeSequence(tbsFields);
+            const sigAlg = encodeAlgorithmIdentifier(OID.SHA256_WITH_RSA);
+            const sig = cryptoSign('sha256', tbsResp, pki.rootKeyPem);
+            const basic = encodeSequence([tbsResp, sigAlg, encodeBitString(sig)]);
+            const respBytes = encodeSequence([encodeOid(OID.OCSP_BASIC), encodeOctetString(basic)]);
+            return encodeSequence([encodeTlv(TAG.ENUMERATED, Buffer.from([0])), encodeContext(0, respBytes, true)]);
+        };
+
+        const matchingOcsp = buildOcspRespWithNonce(reqNonce);
+        const matchRes = verifyOcspForCertificate(matchingOcsp, signerCert, rootCert, {
+            expectedNonce: reqNonce,
+            requireNonce: true,
+        });
+        expect(matchRes?.signatureValid).toBe(true);
+        expect(matchRes?.status).toBe('good');
+
+        const wrongNonceOcsp = buildOcspRespWithNonce(randomBytes(16));
+        const mismatchRes = verifyOcspForCertificate(wrongNonceOcsp, signerCert, rootCert, {
+            expectedNonce: reqNonce,
+        });
+        expect(mismatchRes?.signatureValid).toBe(false);
+        expect(mismatchRes?.error).toContain('nonce');
+
+        const noNonceOcsp = buildOcspRespWithNonce();
+        const missingReqRes = verifyOcspForCertificate(noNonceOcsp, signerCert, rootCert, {
+            expectedNonce: reqNonce,
+            requireNonce: true,
+        });
+        expect(missingReqRes?.signatureValid).toBe(false);
+        expect(missingReqRes?.error).toContain('nonce');
+
+        // RFC 8954 §2.1: nonce length outside 1..32 bytes MUST throw CONFIGURATION_ERROR
+        expect(() => buildOcspRequest(signerCert, rootCert, { nonce: Buffer.alloc(0) })).toThrow(PadesError);
+        expect(() => buildOcspRequest(signerCert, rootCert, { nonce: randomBytes(33) })).toThrow(PadesError);
+    });
 });
 
 /** Builds a valid 2x2 RGBA 8-bit PNG in memory for visible signature image testing. */

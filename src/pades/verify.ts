@@ -1,3 +1,4 @@
+import { decodeDer, TAG } from '../asn1/der.js';
 import { OID } from '../asn1/oids.js';
 import { parseCertificate, type ParsedCertificate } from '../asn1/x509.js';
 import {
@@ -565,6 +566,7 @@ function verifyCmsPadesSignature(
     let revocationCheck: RevocationCheckResult | undefined;
     let allChainRevocationCovered = false;
     let timestampDetail: TimestampVerificationDetail | undefined;
+    let contentTimestampDetail: TimestampVerificationDetail | undefined;
     let signaturePolicyOid: string | undefined;
     let commitmentTypeOid: string | undefined;
     let claimedRoles: string[] | undefined;
@@ -655,17 +657,67 @@ function verifyCmsPadesSignature(
             errors.push('Missing digest algorithm in CMS');
         }
 
-        // 1b. Verify id-aa-ets-contentTimestamp (ETSI EN 319 122-1 §5.2.8) against the exact signed ByteRange bytes
+        // 1b. Verify id-aa-ets-contentTimestamp (ETSI EN 319 122-1 §5.2.8 & EN 319 102-1)
+        // Validates imprint over ByteRange, TSA cert validity, trust chain, and /DSS revocation
         if (coverage.byteRangeGapValid && cms.signerInfo.contentTimestampTokenDer) {
-            const contentTsRes = verifyTimestampToken(
+            const contentTsCheck = verifyEmbeddedSignatureTimestamp(
+                ctx,
                 cms.signerInfo.contentTimestampTokenDer,
                 coverage.signedBytes,
-                { allowWeakAlgorithms: ctx.options.allowWeakAlgorithms },
+                subsequentDocTsPoe,
+                errors,
+                warnings,
+                'Content timestamp',
             );
-            if (!contentTsRes.valid) {
+            contentTimestampDetail = contentTsCheck.detail;
+            if (contentTsCheck.caRevoked) caRevoked = true;
+            if (contentTsCheck.hasStaleEvidence) hasStaleRevocation = true;
+        }
+
+        // 1c. Verify id-aa-ets-sigPolicyStore against id-aa-ets-sigPolicyId (ETSI EN 319 122-1 §5.2.9)
+        // Fail-closed: unsigned SignaturePolicyStore MUST NOT be injected without a valid SignaturePolicyId
+        if (cms.signerInfo.hasSignaturePolicyStore) {
+            const store = cms.signerInfo.signaturePolicyStore;
+            if (!cms.signerInfo.signaturePolicyOid || !cms.signerInfo.signaturePolicyHash) {
                 errors.push(
-                    `Content timestamp invalid: ${contentTsRes.error ?? 'messageImprint mismatch'}`,
+                    'SignaturePolicyStore unsigned attribute is present without a matching SignaturePolicyId',
                 );
+            } else if (!store || store.malformed) {
+                errors.push('Malformed SignaturePolicyStore unsigned attribute (ETSI EN 319 122-1 §5.2.9)');
+            } else if (store.document) {
+                const { hashAlg, hashValue } = cms.signerInfo.signaturePolicyHash;
+                if (!hashAlg) {
+                    errors.push('Unsupported digest algorithm in SignaturePolicyId');
+                } else if (hashAlg === 'sha1' && !ctx.options.allowWeakAlgorithms) {
+                    errors.push('Weak SHA-1 digest algorithm in SignaturePolicyId is rejected by default');
+                } else {
+                    const wholeDocMatch = computeCmsDigest(hashAlg, store.document).equals(hashValue);
+                    let asn1PolicyInfoMatch = false;
+                    if (!wholeDocMatch) {
+                        // ETSI TR 102 272 / RFC 5126 §5.8.1: ASN.1 SignaturePolicy hashes signPolicyInfo (2nd element)
+                        try {
+                            const asn1Policy = decodeDer(store.document);
+                            if (
+                                asn1Policy.tag === TAG.SEQUENCE &&
+                                asn1Policy.end === store.document.length &&
+                                asn1Policy.children.length >= 2 &&
+                                asn1Policy.children[1]!.tag === TAG.SEQUENCE
+                            ) {
+                                asn1PolicyInfoMatch = computeCmsDigest(
+                                    hashAlg,
+                                    asn1Policy.children[1]!.bytes,
+                                ).equals(hashValue);
+                            }
+                        } catch {
+                            // Not an ASN.1 SignaturePolicy document
+                        }
+                    }
+                    if (!wholeDocMatch && !asn1PolicyInfoMatch) {
+                        errors.push(
+                            'SignaturePolicyStore document digest does not match SignaturePolicyId hash',
+                        );
+                    }
+                }
             }
         }
 
@@ -704,6 +756,27 @@ function verifyCmsPadesSignature(
             embeddedTsTrusted = tsCheck.trusted;
             if (tsCheck.caRevoked) caRevoked = true;
             if (tsCheck.hasStaleEvidence) hasStaleRevocation = true;
+        }
+
+        // 4b. ETSI EN 319 102-1 temporal ordering: content-time-stamp MUST NOT be later than signature timestamp or DocTimeStamp POE
+        if (contentTimestampDetail?.valid && contentTimestampDetail.genTime) {
+            if (
+                timestampDetail?.valid &&
+                timestampDetail.genTime &&
+                contentTimestampDetail.genTime.getTime() > timestampDetail.genTime.getTime()
+            ) {
+                errors.push(
+                    `Content timestamp genTime (${contentTimestampDetail.genTime.toISOString()}) is later than signature timestamp genTime (${timestampDetail.genTime.toISOString()})`,
+                );
+            }
+            if (
+                subsequentDocTsPoe &&
+                contentTimestampDetail.genTime.getTime() > subsequentDocTsPoe.getTime()
+            ) {
+                errors.push(
+                    `Content timestamp genTime (${contentTimestampDetail.genTime.toISOString()}) is later than subsequent DocTimeStamp genTime (${subsequentDocTsPoe.toISOString()})`,
+                );
+            }
         }
 
         // 5. Signer certificate validity, RFC 5280 KeyUsage, trust chain & DSS revocation
@@ -852,6 +925,7 @@ function verifyCmsPadesSignature(
         name: sig.name,
         signingDate: sig.signingDate,
         timestamp: timestampDetail,
+        contentTimestamp: contentTimestampDetail,
         byteRange: sig.byteRange,
         errors,
         warnings,
@@ -861,17 +935,18 @@ function verifyCmsPadesSignature(
 function verifyEmbeddedSignatureTimestamp(
     ctx: VerificationContext,
     tokenDer: Buffer,
-    signatureValue: Buffer,
+    expectedData: Buffer,
     subsequentDocTsPoe: Date | undefined,
     errors: string[],
     warnings: string[],
+    label = 'Signature timestamp',
 ): {
     detail: TimestampVerificationDetail;
     trusted: boolean;
     caRevoked: boolean;
     hasStaleEvidence: boolean;
 } {
-    const tsRes = verifyTimestampToken(tokenDer, signatureValue, {
+    const tsRes = verifyTimestampToken(tokenDer, expectedData, {
         allowWeakAlgorithms: ctx.options.allowWeakAlgorithms,
     });
     let tsValid = tsRes.valid;
@@ -881,15 +956,15 @@ function verifyEmbeddedSignatureTimestamp(
     let hasStaleEvidence = false;
 
     if (tsValid && tsRes.ekuNotCritical) {
-        warnings.push('Signature timestamp TSA id-kp-timeStamping ExtendedKeyUsage is not marked critical (RFC 3161 §2.3)');
+        warnings.push(`${label} TSA id-kp-timeStamping ExtendedKeyUsage is not marked critical (RFC 3161 §2.3)`);
     }
     if (tsValid && tsRes.tsaCert) {
         if (tsRes.tsaCert.hasUnknownCriticalExtension) {
             tsValid = false;
-            tsError = 'Signature timestamp TSA certificate contains an unrecognized critical X.509 extension';
+            tsError = `${label} TSA certificate contains an unrecognized critical X.509 extension`;
         } else if (tsRes.tsaCert.keyUsageMalformed) {
             tsValid = false;
-            tsError = 'Signature timestamp TSA certificate contains a malformed KeyUsage extension';
+            tsError = `${label} TSA certificate contains a malformed KeyUsage extension`;
         }
     }
     if (tsValid && tsRes.tsaCert) {
@@ -898,7 +973,7 @@ function verifyEmbeddedSignatureTimestamp(
         const tsaInfo = buildCertInfo(tsRes.tsaCert, tsRefDate);
         const tsaWindowOk = checkCertificateTimeWindow(
             tsaInfo,
-            'Signature timestamp TSA',
+            `${label} TSA`,
             Boolean(ctx.options.allowExpiredCertificates),
             errors,
             warnings,
@@ -909,12 +984,12 @@ function verifyEmbeddedSignatureTimestamp(
             if (genInfo.expiredAtValidationTime || genInfo.notYetValidAtValidationTime) {
                 genTimeWindowOk = Boolean(ctx.options.allowExpiredCertificates);
                 const target = ctx.options.allowExpiredCertificates ? warnings : errors;
-                target.push('Signature timestamp TSA certificate was not valid at timestamp genTime');
+                target.push(`${label} TSA certificate was not valid at timestamp genTime`);
             }
         }
         if (!tsaWindowOk || !genTimeWindowOk) {
             tsValid = false;
-            tsError = 'Signature timestamp TSA certificate was not valid at timestamp time';
+            tsError = `${label} TSA certificate was not valid at timestamp time`;
         }
 
         const tsaCms = parseCmsSignedData(tokenDer);
@@ -931,7 +1006,7 @@ function verifyEmbeddedSignatureTimestamp(
             );
             if (!tsaChain) {
                 tsValid = false;
-                tsError = 'Signature timestamp TSA certificate chain is not trusted';
+                tsError = `${label} TSA certificate chain is not trusted`;
             } else {
                 trusted = true;
             }
@@ -954,12 +1029,12 @@ function verifyEmbeddedSignatureTimestamp(
             hasStaleEvidence = tsaRev.hasStaleEvidence;
             if (errors.length > beforeErrCount) {
                 tsValid = false;
-                tsError = 'Signature timestamp TSA certificate is revoked';
+                tsError = `${label} TSA certificate is revoked`;
             }
         }
     }
     if (!tsValid) {
-        errors.push(`Signature timestamp invalid: ${tsError ?? 'unknown error'}`);
+        errors.push(`${label} invalid: ${tsError ?? 'unknown error'}`);
     }
     return {
         detail: {

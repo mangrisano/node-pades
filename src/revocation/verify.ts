@@ -68,6 +68,15 @@ function resolveSignatureDigestAlg(sigAlgOid: string, params?: DerNode): CmsHash
         case OID.SHA512_WITH_RSA:
         case OID.ECDSA_WITH_SHA512:
             return 'sha512';
+        case OID.RSASSA_PKCS1V15_WITH_SHA3_256:
+        case OID.ECDSA_WITH_SHA3_256:
+            return 'sha3-256';
+        case OID.RSASSA_PKCS1V15_WITH_SHA3_384:
+        case OID.ECDSA_WITH_SHA3_384:
+            return 'sha3-384';
+        case OID.RSASSA_PKCS1V15_WITH_SHA3_512:
+        case OID.ECDSA_WITH_SHA3_512:
+            return 'sha3-512';
         case OID.RSASSA_PSS: {
             if (params?.tag === TAG.SEQUENCE) {
                 for (const p of params.children) {
@@ -309,7 +318,7 @@ export function verifyOcspForCertificate(
     ocspDer: Buffer,
     subjectCert: ParsedCertificate,
     issuerCert: ParsedCertificate,
-    options?: { allowWeakAlgorithms?: boolean },
+    options?: { allowWeakAlgorithms?: boolean; expectedNonce?: Buffer; requireNonce?: boolean },
 ): RevocationCheckResult | undefined {
     try {
         const root = decodeDer(ocspDer);
@@ -356,8 +365,34 @@ export function verifyOcspForCertificate(
         /* responderID */ idx++;
         const producedAtNode = tbsResponseData.children[idx++];
         const producedAt = producedAtNode ? decodeTime(producedAtNode) : undefined;
-        const responsesSeq = tbsResponseData.children[idx];
+        const responsesSeq = tbsResponseData.children[idx++];
         if (!responsesSeq || responsesSeq.tag !== TAG.SEQUENCE) return undefined;
+
+        // Optional [1] EXPLICIT responseExtensions SEQUENCE OF Extension (RFC 6960 §4.2.1 / RFC 8954)
+        let responseNonce: Buffer | undefined;
+        const respExtCtx = tbsResponseData.children[idx];
+        if (respExtCtx?.tagClass === 2 && respExtCtx.tagNumber === 1 && respExtCtx.children[0]?.tag === TAG.SEQUENCE) {
+            for (const ext of respExtCtx.children[0]!.children) {
+                if (ext.children.length < 2) continue;
+                if (decodeOid(ext.children[0]!) === OID.OCSP_NONCE) {
+                    const valNode =
+                        ext.children.length >= 3 && ext.children[1]!.tag === TAG.BOOLEAN
+                            ? ext.children[2]!
+                            : ext.children[1]!;
+                    const rawVal = valNode.content;
+                    try {
+                        const inner = decodeDer(rawVal);
+                        responseNonce =
+                            inner.tag === TAG.OCTET_STRING && inner.end === rawVal.length
+                                ? decodeOctetString(inner)
+                                : rawVal;
+                    } catch {
+                        responseNonce = rawVal;
+                    }
+                    break;
+                }
+            }
+        }
 
         const targetSerial = decodeIntegerBigInt(decodeDer(subjectCert.serialNumberDer));
 
@@ -452,6 +487,32 @@ export function verifyOcspForCertificate(
                 producedAt,
                 error: 'OCSP response signature verification failed or unauthorized responder',
             };
+        }
+
+        if (options?.expectedNonce) {
+            if (responseNonce) {
+                if (!responseNonce.equals(options.expectedNonce)) {
+                    return {
+                        status: 'unknown',
+                        source: 'ocsp',
+                        signatureValid: false,
+                        thisUpdate,
+                        nextUpdate,
+                        producedAt,
+                        error: 'OCSP response nonce does not match request nonce',
+                    };
+                }
+            } else if (options.requireNonce) {
+                return {
+                    status: 'unknown',
+                    source: 'ocsp',
+                    signatureValid: false,
+                    thisUpdate,
+                    nextUpdate,
+                    producedAt,
+                    error: 'OCSP response omitted required nonce extension',
+                };
+            }
         }
 
         // CertStatus ::= CHOICE { good [0] IMPLICIT NULL, revoked [1] IMPLICIT RevokedInfo, unknown [2] IMPLICIT UnknownInfo }

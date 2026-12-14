@@ -269,7 +269,7 @@ export function createAsyncTestSigner(options: {
  * Creates an in-memory RFC 3161 TSA client that produces real, cryptographically valid
  * DER-encoded TimeStampTokens signed by the test TSA certificate.
  */
-export function createMockTsaClient(pki: TestPki): TsaClient {
+export function createMockTsaClient(pki: TestPki, options?: { genTime?: Date }): TsaClient {
     const tsaCert = parseCertificate(pki.tsaCertPem);
     const rootCert = parseCertificate(pki.rootCertPem);
 
@@ -278,7 +278,7 @@ export function createMockTsaClient(pki: TestPki): TsaClient {
             const hashAlgId = encodeAlgorithmIdentifier(hashNameToOid(hashAlgorithm));
             const messageImprint = encodeSequence([hashAlgId, encodeOctetString(digest)]);
             const serial = randomBytes(8);
-            const genTime = new Date();
+            const genTime = options?.genTime ?? new Date();
 
             const tstInfoDer = encodeSequence([
                 encodeInteger(1),
