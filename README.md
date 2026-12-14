@@ -177,7 +177,10 @@ const renewed = await extendLta(withLta, {
 ```bash
 npm run typecheck   # TypeScript type checking
 npm test            # Vitest suite (real OpenSSL PKI, Ed25519/Ed448, SHA-3, CRL/OCSP, PDF/A, openssl cms -verify)
+npm run test:interop  # Independent Poppler/OpenSSL validation of PAdES B-B/B-T/B-LT/B-LTA
 npm run build       # Dual ESM + CJS + DTS build in dist/
 npm run demo        # Generate a sample multi-signed PAdES B-LTA PDF in demo-output/
 npm run demo:ui     # Launch local interactive visual signature placer at http://127.0.0.1:3456
 ```
+
+The interoperability check requires Poppler (`pdfsig`) and uses it to independently parse and verify PDF signatures. OpenSSL independently verifies the RFC 3161 archive timestamp in B-LTA PDFs. Certificate trust and ETSI conformance are covered by the library's dedicated tests.
