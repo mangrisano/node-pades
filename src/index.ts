@@ -22,13 +22,29 @@ export {
 } from './revocation/client.js';
 export {
     verifyCrlForCertificate,
+    verifyCrlSetForCertificate,
     verifyOcspForCertificate,
     type RevocationCheckResult,
     type RevocationStatus,
 } from './revocation/verify.js';
 
+// ETSI TS 119 612 EU Trusted Lists (eIDAS TSL)
+export {
+    parseEtsiTrustedList,
+    type ParsedTrustedList,
+    type ParsedTslService,
+    type TslServiceQualifiers,
+} from './eidas/tsl.js';
+
 // Certificate & CMS utilities
-export { parseCertificate, pemToDer, type ParsedCertificate } from './asn1/x509.js';
+export {
+    checkNameConstraints,
+    parseCertificate,
+    pemToDer,
+    type ParsedCertificate,
+    type ParsedNameConstraints,
+    type ParsedSubjectAltName,
+} from './asn1/x509.js';
 export { parseCmsSignedData, verifyTimestampToken, type ParsedCmsSignedData, type ParsedTstInfo } from './cms/parser.js';
 
 // Types

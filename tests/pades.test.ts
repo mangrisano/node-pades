@@ -1968,6 +1968,469 @@ describe('node-pades', () => {
         expect(() => buildOcspRequest(signerCert, rootCert, { nonce: Buffer.alloc(0) })).toThrow(PadesError);
         expect(() => buildOcspRequest(signerCert, rootCert, { nonce: randomBytes(33) })).toThrow(PadesError);
     });
+
+    it('supports SignerAttributesV2 (certified/signedAssertions), RFC 5280 NameConstraints, Delta CRL + Base CRL, ETSI TS 119 612 Trusted Lists, and /VRI /TS', async () => {
+        const { createHash, sign: cryptoSign } = await import('node:crypto');
+        const {
+            encodeAlgorithmIdentifier,
+            encodeBitString,
+            encodeContext,
+            encodeGeneralizedTime,
+            encodeInteger,
+            encodeOctetString,
+            encodeSequence,
+        } = await import('../src/asn1/der.js');
+        const { OID } = await import('../src/asn1/oids.js');
+        const { parseCertificate } = await import('../src/asn1/x509.js');
+        const { parseEtsiTrustedList } = await import('../src/eidas/tsl.js');
+        const { verifyCrlForCertificate, verifyCrlSetForCertificate } = await import('../src/revocation/verify.js');
+
+        const rsaSigner = createAsyncTestSigner({
+            certPem: pki.rsaSignerCertPem,
+            keyPem: pki.rsaSignerKeyPem,
+            chainPems: [pki.rootCertPem],
+        });
+
+        // 1. Full SignerAttributesV2: claimedRoles + certifiedAttributesDer + signedAssertionsDer (incl. two-step round-trip)
+        const mockAttrCert = encodeContext(0, encodeSequence([encodeInteger(1)]), true);
+        const mockSignedAssertion = encodeSequence([encodeOid('1.2.3.4.5'), encodeOctetString(Buffer.from('ok'))]);
+        const saPrep = prepareSignature(classicPdf, {
+            certificate: pki.rsaSignerCertPem,
+            signerAttributes: {
+                claimedRoles: ['Director'],
+                certifiedAttributesDer: [mockAttrCert],
+                signedAssertionsDer: [mockSignedAssertion],
+            },
+        });
+        const saSigVal = await rsaSigner.sign(saPrep.toBeSigned);
+        const saPdf = await finalizeSignature(saPrep.preparedPdf, saPrep.state, {
+            signatureValue: saSigVal,
+            certificateChain: [pki.rootCertPem],
+            level: 'B-B',
+        });
+        const saRes = verifyPdf(saPdf, { trustedCertificates: [pki.rootCertPem] });
+        expect(saRes.valid).toBe(true);
+        expect(saRes.signatures[0]!.claimedRoles).toEqual(['Director']);
+        expect(saRes.signatures[0]!.hasCertifiedAttributes).toBe(true);
+        expect(saRes.signatures[0]!.hasSignedAssertions).toBe(true);
+
+        // Non-DER certifiedAttributesDer MUST be rejected
+        await expect(
+            signPdf(classicPdf, {
+                signer: rsaSigner,
+                level: 'B-B',
+                signerAttributes: { certifiedAttributesDer: [Buffer.from([0xff, 0x01])] },
+            }),
+        ).rejects.toSatisfy((err: unknown) => err instanceof PadesError && err.code === 'CONFIGURATION_ERROR');
+
+        // 2. RFC 5280 NameConstraints (critical): permitted + excluded DNS subtrees
+        const ncCaKey = join(pki.dir, 'nc-ca.key');
+        const ncCaCsr = join(pki.dir, 'nc-ca.csr');
+        const ncCaCrt = join(pki.dir, 'nc-ca.crt');
+        const ncCnf = join(pki.dir, 'nc.cnf');
+        writeFileSync(
+            ncCnf,
+            `[v3_nc_ca]
+basicConstraints = critical, CA:true, pathlen:0
+keyUsage = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
+nameConstraints = critical, permitted;DNS:.allowed.example, excluded;DNS:blocked.allowed.example
+
+[v3_leaf_ok]
+basicConstraints = critical, CA:false
+keyUsage = critical, digitalSignature
+subjectAltName = DNS:ok.allowed.example
+
+[v3_leaf_excl]
+basicConstraints = critical, CA:false
+keyUsage = critical, digitalSignature
+subjectAltName = DNS:blocked.allowed.example
+
+[v3_leaf_out]
+basicConstraints = critical, CA:false
+keyUsage = critical, digitalSignature
+subjectAltName = DNS:evil.other.com
+`,
+        );
+        execFileSync('openssl', ['genrsa', '-out', ncCaKey, '2048'], { stdio: 'pipe' });
+        execFileSync('openssl', ['req', '-new', '-key', ncCaKey, '-subj', '/CN=NC Intermediate CA', '-out', ncCaCsr], {
+            stdio: 'pipe',
+        });
+        execFileSync(
+            'openssl',
+            [
+                'x509',
+                '-req',
+                '-in',
+                ncCaCsr,
+                '-CA',
+                join(pki.dir, 'root.crt'),
+                '-CAkey',
+                join(pki.dir, 'root.key'),
+                '-CAcreateserial',
+                '-days',
+                '365',
+                '-extfile',
+                ncCnf,
+                '-extensions',
+                'v3_nc_ca',
+                '-out',
+                ncCaCrt,
+            ],
+            { stdio: 'pipe' },
+        );
+        const ncCaCertPem = readFileSync(ncCaCrt, 'utf8');
+
+        const issueLeaf = (name: string, ext: string): { certPem: string; keyPem: string } => {
+            const k = join(pki.dir, `${name}.key`);
+            const r = join(pki.dir, `${name}.csr`);
+            const c = join(pki.dir, `${name}.crt`);
+            execFileSync('openssl', ['genrsa', '-out', k, '2048'], { stdio: 'pipe' });
+            execFileSync('openssl', ['req', '-new', '-key', k, '-subj', `/CN=${name}`, '-out', r], { stdio: 'pipe' });
+            execFileSync(
+                'openssl',
+                [
+                    'x509',
+                    '-req',
+                    '-in',
+                    r,
+                    '-CA',
+                    ncCaCrt,
+                    '-CAkey',
+                    ncCaKey,
+                    '-CAcreateserial',
+                    '-days',
+                    '365',
+                    '-extfile',
+                    ncCnf,
+                    '-extensions',
+                    ext,
+                    '-out',
+                    c,
+                ],
+                { stdio: 'pipe' },
+            );
+            return { certPem: readFileSync(c, 'utf8'), keyPem: readFileSync(k, 'utf8') };
+        };
+
+        const okLeaf = issueLeaf('nc-ok', 'v3_leaf_ok');
+        const exclLeaf = issueLeaf('nc-excl', 'v3_leaf_excl');
+        const outLeaf = issueLeaf('nc-out', 'v3_leaf_out');
+
+        const okNcPdf = await signPdf(classicPdf, {
+            signer: createAsyncTestSigner({ ...okLeaf, chainPems: [ncCaCertPem, pki.rootCertPem] }),
+            level: 'B-B',
+        });
+        expect(verifyPdf(okNcPdf, { trustedCertificates: [pki.rootCertPem] }).status).toBe('TOTAL_PASSED');
+
+        const exclNcPdf = await signPdf(classicPdf, {
+            signer: createAsyncTestSigner({ ...exclLeaf, chainPems: [ncCaCertPem, pki.rootCertPem] }),
+            level: 'B-B',
+        });
+        expect(verifyPdf(exclNcPdf, { trustedCertificates: [pki.rootCertPem] }).valid).toBe(false);
+
+        const outNcPdf = await signPdf(classicPdf, {
+            signer: createAsyncTestSigner({ ...outLeaf, chainPems: [ncCaCertPem, pki.rootCertPem] }),
+            level: 'B-B',
+        });
+        expect(verifyPdf(outNcPdf, { trustedCertificates: [pki.rootCertPem] }).valid).toBe(false);
+
+        // 3. RFC 5280 §5.2.4 Base CRL + Delta CRL (revocation + removeFromCRL + fail-closed standalone delta)
+        const rootCert = parseCertificate(pki.rootCertPem);
+        const signerCert = parseCertificate(pki.rsaSignerCertPem);
+        const t1 = new Date(Date.now() - 60_000);
+        const t2 = new Date();
+        const tNext = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+        const sigAlg = encodeAlgorithmIdentifier(OID.SHA256_WITH_RSA);
+
+        const buildCrl = (opts: {
+            crlNum: number;
+            deltaBase?: number;
+            thisUpdate: Date;
+            revokedReasonCode?: number;
+        }): Buffer => {
+            const fields: Buffer[] = [
+                encodeInteger(1),
+                sigAlg,
+                rootCert.subjectDer,
+                encodeGeneralizedTime(opts.thisUpdate),
+                encodeGeneralizedTime(tNext),
+            ];
+            if (opts.revokedReasonCode !== undefined) {
+                const reasonExt = encodeSequence([
+                    encodeOid(OID.CRL_REASON),
+                    encodeOctetString(encodeTlv(TAG.ENUMERATED, Buffer.from([opts.revokedReasonCode]))),
+                ]);
+                fields.push(
+                    encodeSequence([
+                        encodeSequence([
+                            signerCert.serialNumberDer,
+                            encodeGeneralizedTime(opts.thisUpdate),
+                            encodeSequence([reasonExt]),
+                        ]),
+                    ]),
+                );
+            }
+            const exts: Buffer[] = [
+                encodeSequence([encodeOid(OID.CRL_NUMBER), encodeOctetString(encodeInteger(opts.crlNum))]),
+            ];
+            if (opts.deltaBase !== undefined) {
+                exts.push(
+                    encodeSequence([
+                        encodeOid(OID.DELTA_CRL_INDICATOR),
+                        encodeOctetString(encodeInteger(opts.deltaBase)),
+                    ]),
+                );
+            }
+            fields.push(encodeContext(0, encodeSequence(exts), true));
+            const tbs = encodeSequence(fields);
+            const sig = cryptoSign('sha256', tbs, pki.rootKeyPem);
+            return encodeSequence([tbs, sigAlg, encodeBitString(sig)]);
+        };
+
+        const baseGoodCrl = buildCrl({ crlNum: 10, thisUpdate: t1 });
+        const deltaRevokedCrl = buildCrl({ crlNum: 11, deltaBase: 10, thisUpdate: t2, revokedReasonCode: 1 });
+        const baseHoldCrl = buildCrl({ crlNum: 10, thisUpdate: t1, revokedReasonCode: 6 }); // certificateHold
+        const deltaRemoveCrl = buildCrl({ crlNum: 11, deltaBase: 10, thisUpdate: t2, revokedReasonCode: 8 }); // removeFromCRL
+
+        // Standalone delta CRL MUST return unknown (fail-closed)
+        expect(verifyCrlForCertificate(deltaRevokedCrl, signerCert, rootCert)?.status).toBe('unknown');
+
+        // Base (good) + Delta (revoked) -> revoked
+        const combinedRevoked = verifyCrlSetForCertificate([baseGoodCrl, deltaRevokedCrl], signerCert, rootCert);
+        expect(combinedRevoked.some((r) => r.status === 'revoked' && r.revocationReason === 'keyCompromise')).toBe(
+            true,
+        );
+
+        // Base (certificateHold) + Delta (removeFromCRL) -> good
+        const combinedUnheld = verifyCrlSetForCertificate([baseHoldCrl, deltaRemoveCrl], signerCert, rootCert);
+        const freshestUnheld = [...combinedUnheld].sort(
+            (a, b) => (b.thisUpdate?.getTime() ?? 0) - (a.thisUpdate?.getTime() ?? 0),
+        )[0];
+        expect(freshestUnheld?.status).toBe('good');
+
+        // Delta with deltaCRLIndicator > base.cRLNumber MUST be ignored (base remains good)
+        const mismatchDeltaCrl = buildCrl({ crlNum: 20, deltaBase: 15, thisUpdate: t2, revokedReasonCode: 1 });
+        const ignoredDelta = verifyCrlSetForCertificate([baseGoodCrl, mismatchDeltaCrl], signerCert, rootCert);
+        expect(ignoredDelta.every((r) => r.status === 'good')).toBe(true);
+
+        // removeFromCRL on a base revoked for keyCompromise MUST remain revoked
+        const baseCompromiseCrl = buildCrl({ crlNum: 10, thisUpdate: t1, revokedReasonCode: 1 });
+        const stayRevoked = verifyCrlSetForCertificate([baseCompromiseCrl, deltaRemoveCrl], signerCert, rootCert);
+        expect(stayRevoked.every((r) => r.status === 'revoked')).toBe(true);
+
+        // End-to-end verifyPdf with Base (good) + Delta (revoked) in /DSS -> revoked
+        const bbForDelta = await signPdf(classicPdf, { signer: rsaSigner, level: 'B-B' });
+        const ltvWithDelta = await addLtv(bbForDelta, {
+            revocationProvider: {
+                async collectValidationData(certs) {
+                    return { certs: [...certs, pki.rootCertDer], ocsps: [], crls: [baseGoodCrl, deltaRevokedCrl] };
+                },
+            },
+        });
+        const deltaVerifyRes = verifyPdf(ltvWithDelta, { trustedCertificates: [pki.rootCertPem] });
+        expect(deltaVerifyRes.valid).toBe(false);
+        expect(deltaVerifyRes.signatures[0]!.revocationStatus).toBe('revoked');
+
+        // 4. ETSI TS 119 612 EU Trusted Lists (parseEtsiTrustedList & verifyPdf trustedLists)
+        const rootB64 = pki.rootCertDer.toString('base64');
+        const buildTslXml = (opts: {
+            serviceType?: string;
+            statusSuffix: string;
+            qualifierUri?: string;
+            forESig?: boolean;
+            forESeal?: boolean;
+            startingTime?: string;
+            historyXml?: string;
+            commentInjection?: string;
+        }): string => `<?xml version="1.0" encoding="UTF-8"?>
+<tsl:TrustServiceStatusList xmlns:tsl="http://uri.etsi.org/02231/v2#">
+  <tsl:SchemeInformation>
+    <tsl:TSLSequenceNumber>42</tsl:TSLSequenceNumber>
+    <tsl:SchemeTerritory>IT</tsl:SchemeTerritory>
+  </tsl:SchemeInformation>
+  <tsl:TrustServiceProviderList>
+    <tsl:TrustServiceProvider>
+      <tsl:TSPServices>
+        <tsl:TSPService>
+          <tsl:ServiceInformation>
+            ${opts.commentInjection ?? ''}
+            <tsl:ServiceTypeIdentifier>http://uri.etsi.org/TrstSvc/Svctype/${opts.serviceType ?? 'CA/QC'}</tsl:ServiceTypeIdentifier>
+            <tsl:ServiceDigitalIdentity>
+              <tsl:DigitalId><tsl:X509Certificate>${rootB64}</tsl:X509Certificate></tsl:DigitalId>
+            </tsl:ServiceDigitalIdentity>
+            <tsl:ServiceStatus>http://uri.etsi.org/TrstSvc/TrustedList/Svcstatus/${opts.statusSuffix}</tsl:ServiceStatus>
+            ${opts.startingTime ? `<tsl:StatusStartingTime>${opts.startingTime}</tsl:StatusStartingTime>` : ''}
+            <tsl:ServiceInformationExtensions>
+              ${opts.forESig ? '<tsl:Extension><tsl:AdditionalServiceInformation><tsl:URI>http://uri.etsi.org/TrstSvc/TrustedList/SvcInfoExt/ForeSignatures</tsl:URI></tsl:AdditionalServiceInformation></tsl:Extension>' : ''}
+              ${opts.forESeal ? '<tsl:Extension><tsl:AdditionalServiceInformation><tsl:URI>http://uri.etsi.org/TrstSvc/TrustedList/SvcInfoExt/ForeSeals</tsl:URI></tsl:AdditionalServiceInformation></tsl:Extension>' : ''}
+              ${opts.qualifierUri ? `<tsl:Extension><Qualifications><QualificationElement><Qualifiers><Qualifier uri="${opts.qualifierUri}"/></Qualifiers><CriteriaList assert="all"/></QualificationElement></Qualifications></tsl:Extension>` : ''}
+            </tsl:ServiceInformationExtensions>
+          </tsl:ServiceInformation>
+          ${opts.historyXml ?? ''}
+        </tsl:TSPService>
+      </tsl:TSPServices>
+    </tsl:TrustServiceProvider>
+  </tsl:TrustServiceProviderList>
+</tsl:TrustServiceStatusList>`;
+
+        const grantedTsl = parseEtsiTrustedList(
+            buildTslXml({
+                statusSuffix: 'granted',
+                qualifierUri: 'http://uri.etsi.org/TrstSvc/TrustedList/SvcInfoExt/QCWithQSCD',
+                forESig: true,
+                forESeal: true,
+            }),
+        );
+        expect(grantedTsl.schemeTerritory).toBe('IT');
+        expect(grantedTsl.sequenceNumber).toBe(42);
+        expect(grantedTsl.services[0]!.isGranted).toBe(true);
+        expect(grantedTsl.services[0]!.isQualifiedCa).toBe(true);
+
+        // Issue a QCStatements qualified certificate (QcCompliance + QcSSCD + QcType esign) and a QSeal (eseal)
+        const issueQcCert = (name: string, qcTypeOid: string): { certPem: string; keyPem: string } => {
+            const k = join(pki.dir, `${name}.key`);
+            const r = join(pki.dir, `${name}.csr`);
+            const c = join(pki.dir, `${name}.crt`);
+            const f = join(pki.dir, `${name}.cnf`);
+            const qcExtDer = encodeSequence([
+                encodeSequence([encodeOid(OID.ETSI_QCS_COMPLIANCE)]),
+                encodeSequence([encodeOid(OID.ETSI_QCS_SSCD)]),
+                encodeSequence([encodeOid(OID.ETSI_QCS_TYPE), encodeSequence([encodeOid(qcTypeOid)])]),
+            ]);
+            writeFileSync(
+                f,
+                `[v3_qc]
+basicConstraints = critical, CA:false
+keyUsage = critical, nonRepudiation
+1.3.6.1.5.5.7.1.3 = DER:${qcExtDer.toString('hex').toUpperCase()}
+`,
+            );
+            execFileSync('openssl', ['genrsa', '-out', k, '2048'], { stdio: 'pipe' });
+            execFileSync('openssl', ['req', '-new', '-key', k, '-subj', `/CN=${name}`, '-out', r], { stdio: 'pipe' });
+            execFileSync(
+                'openssl',
+                [
+                    'x509',
+                    '-req',
+                    '-in',
+                    r,
+                    '-CA',
+                    join(pki.dir, 'root.crt'),
+                    '-CAkey',
+                    join(pki.dir, 'root.key'),
+                    '-CAcreateserial',
+                    '-days',
+                    '365',
+                    '-extfile',
+                    f,
+                    '-extensions',
+                    'v3_qc',
+                    '-out',
+                    c,
+                ],
+                { stdio: 'pipe' },
+            );
+            return { certPem: readFileSync(c, 'utf8'), keyPem: readFileSync(k, 'utf8') };
+        };
+
+        const qcEsign = issueQcCert('qc-esign', OID.ETSI_QCT_ESIGN);
+        const qcEseal = issueQcCert('qc-eseal', OID.ETSI_QCT_ESEAL);
+
+        const qcPdf = await signPdf(classicPdf, {
+            signer: createAsyncTestSigner({ ...qcEsign, chainPems: [pki.rootCertPem] }),
+            level: 'B-B',
+        });
+        const qsealPdf = await signPdf(classicPdf, {
+            signer: createAsyncTestSigner({ ...qcEseal, chainPems: [pki.rootCertPem] }),
+            level: 'B-B',
+        });
+
+        // Trusted via TSL alone -> TOTAL_PASSED + QES for esign, QSeal for eseal (NOT corrupted to QES!)
+        const tslQesRes = verifyPdf(qcPdf, { trustedLists: [grantedTsl] });
+        expect(tslQesRes.status).toBe('TOTAL_PASSED');
+        expect(tslQesRes.signatures[0]!.signerCertificate?.eidasQualification).toBe('QES');
+
+        const tslQsealRes = verifyPdf(qsealPdf, { trustedLists: [grantedTsl] });
+        expect(tslQsealRes.status).toBe('TOTAL_PASSED');
+        expect(tslQsealRes.signatures[0]!.signerCertificate?.eidasQualification).toBe('QSeal');
+
+        // TSL with QCNoQSCD qualifier MUST downgrade QES -> AdES-QC
+        const noQscdTslXml = buildTslXml({
+            statusSuffix: 'granted',
+            qualifierUri: 'http://uri.etsi.org/TrstSvc/TrustedList/SvcInfoExt/QCNoQSCD',
+        });
+        const tslDowngradeRes = verifyPdf(qcPdf, { trustedLists: [noQscdTslXml] });
+        expect(tslDowngradeRes.status).toBe('TOTAL_PASSED');
+        expect(tslDowngradeRes.signatures[0]!.signerCertificate?.eidasQualification).toBe('AdES-QC');
+
+        // TSL with NotQualified MUST downgrade QES -> AdES
+        const notQualTslXml = buildTslXml({
+            statusSuffix: 'granted',
+            qualifierUri: 'http://uri.etsi.org/TrstSvc/TrustedList/SvcInfoExt/NotQualified',
+        });
+        expect(verifyPdf(qcPdf, { trustedLists: [notQualTslXml] }).signatures[0]!.signerCertificate?.eidasQualification).toBe(
+            'AdES',
+        );
+
+        // Withdrawn TSL service (even with spoofed XML comment) MUST NOT be trusted at current date
+        const withdrawnTslXml = buildTslXml({
+            statusSuffix: 'withdrawn',
+            startingTime: new Date(Date.now() - 1000).toISOString(),
+            commentInjection: '<!-- <tsl:ServiceStatus>http://uri.etsi.org/TrstSvc/TrustedList/Svcstatus/granted</tsl:ServiceStatus> -->',
+            historyXml: `<tsl:ServiceHistory><tsl:ServiceHistoryInstance>
+              <tsl:ServiceStatus>http://uri.etsi.org/TrstSvc/TrustedList/Svcstatus/granted</tsl:ServiceStatus>
+              <tsl:StatusStartingTime>2020-01-01T00:00:00Z</tsl:StatusStartingTime>
+            </tsl:ServiceHistoryInstance></tsl:ServiceHistory>`,
+        });
+        expect(verifyPdf(qcPdf, { trustedLists: [withdrawnTslXml] }).valid).toBe(false);
+        // Historical validationDate when service WAS granted -> trusted!
+        const historicalDate = new Date(Date.now() - 5 * 60 * 1000);
+        expect(
+            verifyPdf(qcPdf, {
+                trustedLists: [withdrawnTslXml],
+                validationDate: historicalDate,
+                allowExpiredCertificates: true,
+            }).valid,
+        ).toBe(true);
+
+        // Role separation: TSA/QTST service MUST NOT act as signer CA trust anchor
+        const tsaOnlyTslXml = buildTslXml({ serviceType: 'TSA/QTST', statusSuffix: 'granted' });
+        expect(verifyPdf(qcPdf, { trustedLists: [tsaOnlyTslXml] }).valid).toBe(false);
+
+        // 5. /VRI /TS optional handling: garbage /VRI /TS in DSS update produces a warning without invalidating a valid B-B signature
+        const { extractDssInfo } = await import('../src/pdf/parser.js');
+        const bbForVri = await signPdf(classicPdf, { signer: rsaSigner, level: 'B-B' });
+        const bbWithLtv = await addLtv(bbForVri, { revocationProvider });
+        const vriDoc = parsePdfDocument(bbWithLtv);
+        const vriDss = extractDssInfo(vriDoc);
+        expect(vriDss.vriKeys.length).toBeGreaterThan(0);
+        // Inject a /TS reference pointing to a non-timestamp stream into the existing VRI entry via string replacement on the tail
+        const vriEntryRef = parseRef(extractDictEntry(vriDss.vriDictRaw!, vriDss.vriKeys[0]!) ?? '');
+        expect(vriEntryRef).toBeDefined();
+        const certStreamRef = vriDss.certsRefs[0]!;
+        const vriObjMarker = Buffer.from(`${vriEntryRef!.objNum} 0 obj\n`, 'latin1');
+        const vriPos = bbWithLtv.lastIndexOf(vriObjMarker);
+        const tuIdx = bbWithLtv.indexOf(Buffer.from('/TU ', 'latin1'), vriPos);
+        // Append a proper incremental update that updates only the VRI entry object with /TS
+        const origTailDoc = parsePdfDocument(bbWithLtv);
+        const origVriBody = bbWithLtv
+            .subarray(vriPos + vriObjMarker.length, bbWithLtv.indexOf(Buffer.from('\nendobj', 'latin1'), tuIdx))
+            .toString('latin1');
+        const updatedVriBody = setDictEntry(origVriBody, 'TS', `${certStreamRef.objNum} 0 R`);
+        const newObjOffset = bbWithLtv.length + 1;
+        const incBody = `\n${vriEntryRef!.objNum} 0 obj\n${updatedVriBody}\nendobj\n`;
+        const xrefOff = bbWithLtv.length + incBody.length;
+        const incTail =
+            incBody +
+            `xref\n${vriEntryRef!.objNum} 1\n${String(newObjOffset).padStart(10, '0')} 00000 n \n` +
+            `trailer\n<<\n/Size ${origTailDoc.maxObjNum + 1}\n/Root ${origTailDoc.rootRef.objNum} 0 R\n/Prev ${origTailDoc.lastStartXref}\n>>\nstartxref\n${xrefOff}\n%%EOF\n`;
+        const pdfWithBadVriTs = Buffer.concat([bbWithLtv, Buffer.from(incTail, 'latin1')]);
+        const badVriTsRes = verifyPdf(pdfWithBadVriTs, { trustedCertificates: [pki.rootCertPem] });
+        expect(badVriTsRes.valid).toBe(true);
+        expect(badVriTsRes.signatures[0]!.detectedLevel).toBe('B-B');
+        expect(badVriTsRes.signatures[0]!.warnings.some((w) => w.includes('Optional /VRI /TS ignored'))).toBe(true);
+    });
 });
 
 /** Builds a valid 2x2 RGBA 8-bit PNG in memory for visible signature image testing. */

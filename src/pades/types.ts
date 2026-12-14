@@ -1,7 +1,8 @@
 import type { CmsHashAlgorithmName, HashAlgorithmName } from '../asn1/oids.js';
 import type { ParsedQcStatements } from '../asn1/x509.js';
+import type { ParsedTrustedList } from '../eidas/tsl.js';
 
-export type { CmsHashAlgorithmName, HashAlgorithmName, ParsedQcStatements };
+export type { CmsHashAlgorithmName, HashAlgorithmName, ParsedQcStatements, ParsedTrustedList };
 
 /** PAdES conformance levels according to ETSI EN 319 142-1 */
 export type PadesLevel = 'B-B' | 'B-T' | 'B-LT' | 'B-LTA';
@@ -59,10 +60,14 @@ export interface SignaturePolicyStoreOptions {
     document: Buffer;
 }
 
-/** ETSI EN 319 122-1 §5.2.6.1 signer-attributes-v2 (claimed roles) */
+/** ETSI EN 319 122-1 §5.2.6.1 signer-attributes-v2 (claimed roles, certified attributes, signed assertions) */
 export interface SignerAttributesOptions {
-    /** Claimed signer roles (e.g. ['CEO', 'Legal Representative']) encoded under OID 2.5.4.72 */
+    /** Claimed signer roles (e.g. ['CEO', 'Legal Representative']) encoded under claimedAttributes [0] */
     claimedRoles?: string[];
+    /** DER-encoded CertifiedAttributeChoice elements (e.g. X.509 AttributeCertificate [0] IMPLICIT) for certifiedAttributesV2 [1] */
+    certifiedAttributesDer?: Buffer[];
+    /** DER-encoded SignedAssertion elements for signedAssertions [2] */
+    signedAssertionsDer?: Buffer[];
 }
 
 /** ETSI EN 319 122-1 / RFC 5126 commitment-type-indication presets or custom OID */
@@ -404,8 +409,12 @@ export interface PreparedSignatureState {
     };
     /** Optional commitmentType for deterministic re-binding in finalizeSignature */
     readonly commitmentType?: CommitmentType;
-    /** Optional signerAttributes (claimedRoles) for deterministic re-binding in finalizeSignature */
-    readonly signerAttributes?: SignerAttributesOptions;
+    /** Optional signerAttributes (claimedRoles / certifiedAttributes / signedAssertions) for deterministic re-binding */
+    readonly signerAttributes?: {
+        claimedRoles?: string[];
+        certifiedAttributesDerBase64?: string[];
+        signedAssertionsDerBase64?: string[];
+    };
     /** Optional base64-encoded content-time-stamp token DER for deterministic re-binding */
     readonly contentTimestampTokenDerBase64?: string;
     /** Base64-encoded signer leaf certificate DER */
@@ -494,9 +503,16 @@ export interface FinalizeSignatureOptions {
 export interface VerifyPdfOptions {
     /**
      * List of trusted root/CA certificates (DER Buffer or PEM string).
-     * Required for `valid: true` unless `allowUntrusted: true` is explicitly set.
+     * Required for `valid: true` unless `allowUntrusted: true` or `trustedLists` is provided.
      */
     trustedCertificates?: Array<Buffer | string>;
+    /**
+     * Optional ETSI TS 119 612 EU/National Trusted Lists (raw XML Buffer/string or pre-parsed `ParsedTrustedList`).
+     * Active granted `CA/QC` certificates are added as signer trust anchors and `TSA/QTST` as timestamp trust anchors,
+     * evaluated at the signature validation date (`ServiceHistory` + `StatusStartingTime`).
+     * Callers MUST verify the XMLDSig authenticity of raw TSL XML against the EU LOTL before trusting it.
+     */
+    trustedLists?: Array<Buffer | string | ParsedTrustedList>;
     /** Reference date for certificate validity checks (default: trusted timestamp time if present, else now) */
     validationDate?: Date;
     /**
@@ -580,6 +596,10 @@ export interface SignatureVerificationDetail {
     commitmentTypeOid?: string;
     /** Claimed signer roles from signer-attributes-v2, if present */
     claimedRoles?: string[];
+    /** True if signer-attributes-v2 contains certifiedAttributesV2 [1] */
+    hasCertifiedAttributes?: boolean;
+    /** True if signer-attributes-v2 contains signedAssertions [2] */
+    hasSignedAssertions?: boolean;
     /** True if CMS SignedAttributes contains id-aa-ets-contentTimestamp */
     hasContentTimestamp?: boolean;
     /** True if CMS UnsignedAttributes contains id-aa-ets-sigPolicyStore */
