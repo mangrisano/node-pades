@@ -51,9 +51,9 @@ The [CI workflow](.github/workflows/ci.yml) uses synthetic documents and an ephe
 
 | Suite | Minimum | Positive evidence | Negative control or limit |
 | --- | ---: | --- | --- |
-| [Core](tests/pades.test.ts), Node 20/22/24 | 58 | Signing, verification, incremental updates, VRI keys, PDF extensions | Modified content, invalid certificates and mixed Adobe/Baseline classifications |
+| [Core](tests/pades.test.ts), Node 20/22/24 | 59 | Signing, verification, incremental updates, VRI keys, PDF extensions | Modified content, invalid certificates and mixed Adobe/Baseline classifications |
 | [Poppler / OpenSSL](tests/interop.ts) | 4 | Approval signatures at four levels and RFC 3161 archive token | Poppler does not establish trust; modified approval covered separately by DSS |
-| [EU DSS](tests/dss.ts) | 29 | RSA and EC, OCSP and CRL, intermediate issuing CA, multiple signatures, renewal and reverse signing | Missing trust or evidence, revocation boundaries, modified approval under a valid timestamp |
+| [EU DSS](tests/dss.ts) | 39 | RSA and EC, OCSP and CRL, signer and TSA intermediates, multiple signatures, renewal and reverse signing | Missing trust or evidence, revocation boundaries, modified approval under a valid timestamp |
 | [veraPDF](tests/verapdf.ts) | 12 | Same-profile preservation across 11 PDF/A profiles | Missing catalog metadata must fail the expected PDF/A-2 rule |
 | [ETSI XML](tests/xml.ts) | 10 | Official TS 119 102-2 V1.4.1 XSD, digest and reference checks | Missing verdict, contradictory status and rejected certificate bindings |
 
@@ -270,5 +270,9 @@ For positive B-B/B-T samples DSS receives a local CRL; node-pades does not requi
 For a revoked signer, a trusted signature or document timestamp proves the signature existed **by** that time, not when it was created. At or after revocation this alone yields `INDETERMINATE / REVOKED_NO_POE`. A validated signed content timestamp strictly after revocation proves `TOTAL_FAILED / REVOKED`. A trusted proof strictly before revocation can preserve validity for non-compromise revocations, subject to the remaining checks ([ETSI EN 319 102-1 V1.4.1](https://www.etsi.org/deliver/etsi_en/319100_319199/31910201/01.04.01_60/en_31910201v010401p.pdf), §§5.3.4 and 5.5.4).
 
 **Unreleased changes after 0.8.0:** with an explicit `validationDate`, an earlier trusted proof can also resolve ordinary revocation of an intermediate in the verified signer chain (§5.5.4 step 4(a)). The proof interval must fall within the non-root certificates' validity periods and end strictly before revocation. This does not establish a separate proof of existence for revocation data in past signature validation. Handle the new `TOTAL_FAILED / NOT_YET_VALID` verdict when a trusted proof conclusively predates signer certificate issuance.
+
+With `requireRevocationData: true`, missing or `unknown` OCSP evidence without a usable alternative for a content or signature timestamp's TSA or intermediate now prevents `TOTAL_PASSED` (`INDETERMINATE / TRY_LATER`). Check `status`, not just `valid`: cryptographic integrity can still hold. A document timestamp exposes `bestSignatureTime` only when it passes validation; `timestamp.genTime` remains the reported token time.
+
+The TSA tests compare the approval verdict and individual timestamp verdicts separately, before and after adding a document timestamp from the same TSA. DSS 6.5.1 can accept the approval while reporting an indeterminate timestamp. With OCSP expiring at T+20 seconds, DSS accepts timestamps at T and T+10 in these samples, whereas strict node-pades reports `REVOCATION_OUT_OF_BOUNDS_NO_POE` at the explicit validation date T+60.
 
 With a signature timestamp at T and validation at T+60 seconds, both validators accept the test case revoked at T+1 second (CRL or OCSP) and return `INDETERMINATE / REVOKED_CA_NO_POE` at T. For the same T+1 case with ±2 seconds of uncertainty or `cACompromise`, node-pades remains indeterminate even though DSS 6.5.1 accepts these samples. Missing CA evidence in strict mode gives `TRY_LATER` vs DSS `CERTIFICATE_CHAIN_GENERAL_FAILURE`.

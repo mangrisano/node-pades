@@ -588,6 +588,29 @@ describe('node-pades', () => {
         });
     });
 
+    it('requires revocation evidence for a content timestamp in strict mode only', async () => {
+        const signed = await signPdf(classicPdf, {
+            signer: createAsyncTestSigner({
+                certPem: pki.rsaSignerCertPem, keyPem: pki.rsaSignerKeyPem, chainPems: [pki.rootCertPem],
+            }),
+            level: 'B-B', includeContentTimestamp: true, tsa: createMockTsaClient(pki),
+        });
+        const pdf = await addLtv(signed, {
+            strictLtv: false,
+            revocationProvider: {
+                async collectValidationData(certs) {
+                    return { certs, crls: [], ocsps: [createSignedOcspResponse(pki, pki.rsaSignerCertPem, 'good')] };
+                },
+            },
+        });
+        const trust = { trustedCertificates: [pki.rootCertPem] };
+        expect(verifyPdf(pdf, trust).status).toBe('TOTAL_PASSED');
+        expect(verifyPdf(pdf, { ...trust, requireRevocationData: true })).toMatchObject({
+            status: 'INDETERMINATE',
+            signatures: [{ subIndication: 'TRY_LATER', contentTimestamp: { valid: true }, revocationStatus: 'good' }],
+        });
+    });
+
     it('retains document proof accuracy for earlier TSA revocation checks', async () => {
         const time = new Date(Math.ceil(Date.now() / 1000) * 1000 + 60000);
         const signed = await signPdf(classicPdf, {
