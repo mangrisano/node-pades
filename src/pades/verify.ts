@@ -442,7 +442,9 @@ function checkCertificateTimeWindow(
     return allowExpired || (!certInfo.expiredAtValidationTime && !certInfo.notYetValidAtValidationTime);
 }
 
-function cmsReportEvidence(cms: ParsedCmsSignedData): NonNullable<SignatureVerificationDetail['reportEvidence']> {
+type ReportEvidence = NonNullable<SignatureVerificationDetail['reportEvidence']>;
+
+function cmsReportEvidence(cms: ParsedCmsSignedData): ReportEvidence {
     const { signedAttrsRawSet, digestAlgorithm, messageDigest } = cms.signerInfo;
     const data = signedAttrsRawSet ?? cms.encapContent;
     return {
@@ -450,7 +452,9 @@ function cmsReportEvidence(cms: ParsedCmsSignedData): NonNullable<SignatureVerif
             ? { algorithm: digestAlgorithm, value: computeCmsDigest(digestAlgorithm, data).toString('base64') }
             : undefined,
         messageDigest: messageDigest?.toString('base64'),
-        hasSigningCertificate: cms.signerInfo.essCertIdV2Hashes.length > 0 || cms.signerInfo.essCertIdV1Hashes.length > 0,
+        certificateRefs: [...cms.signerInfo.essCertIdV2Hashes, ...cms.signerInfo.essCertIdV1Hashes]
+            .flatMap(({ hashAlg, certHash }) => hashAlg ? [{ algorithm: hashAlg, value: certHash.toString('base64') }] : []),
+        revocations: [],
     };
 }
 
@@ -502,6 +506,7 @@ function verifyDocTimestampSignature(
     let reportEvidence: SignatureVerificationDetail['reportEvidence'];
     let tsaHasStaleRevocation = false;
     let tsaCaRevoked = false;
+    let essCertIdValid = false;
     if (tsRes.tsaCert) {
         // Verify both that tstInfo.genTime falls within the TSA cert validity window AND that the TSA cert
         // is valid at validationDate / subsequent DocTimeStamp POE / now (ETSI EN 319 102-1 §5.5.4)
@@ -529,6 +534,7 @@ function verifyDocTimestampSignature(
         }
         const cms = parseCmsSignedData(sig.contentsDer);
         reportEvidence = cmsReportEvidence(cms);
+        essCertIdValid = verifyEssCertId(cms, { allowWeakAlgorithms: true });
         if (tsRes.tstInfo?.hashAlgorithm) {
             const algorithm = tsRes.tstInfo.hashAlgorithm;
             const digest = tsRes.valid ? tsRes.tstInfo.hashedMessage : computeCmsDigest(algorithm, coverage.signedBytes);
@@ -568,7 +574,7 @@ function verifyDocTimestampSignature(
                 ctx.options.validationDate ? undefined : subsequentDocTsPoe,
             );
             tsaAllChainRevocationCovered = tsaRev.allChainCovered;
-            reportEvidence.revocationTime = tsaRev.leafRevocation?.revocationTime;
+            reportEvidence.revocations.push(...tsaRev.revocations);
             tsaHasStaleRevocation = tsaRev.hasStaleEvidence;
             tsaCaRevoked = tsaRev.caRevoked;
         }
@@ -609,7 +615,7 @@ function verifyDocTimestampSignature(
         integrityValid: coverage.byteRangeGapValid && tsRes.valid,
         cryptoValid: tsRes.valid,
         coversWholeDocument: coverage.coversWholeDocument,
-        essCertIdValid: true,
+        essCertIdValid,
         signerCertificate: signerCertInfo,
         chainTrusted,
         timestamp: tsDetail,
@@ -759,6 +765,7 @@ function verifyCmsPadesSignature(
                 trustedContentTime = contentProof?.info;
             }
             if (contentTsCheck.caRevoked) caRevoked = true;
+            reportEvidence.revocations.push(...contentTsCheck.revocations);
             if (contentTsCheck.hasStaleEvidence) hasStaleRevocation = true;
         }
 
@@ -813,6 +820,7 @@ function verifyCmsPadesSignature(
         cryptoValid = verifyCmsCrypto(cms, coverage.signedBytes, {
             allowWeakAlgorithms: ctx.options.allowWeakAlgorithms,
         });
+        reportEvidence.cryptoChecked = true;
         if (!cryptoValid) {
             errors.push('Cryptographic signature verification failed');
         }
@@ -847,6 +855,7 @@ function verifyCmsPadesSignature(
             }
             if (tsCheck.trusted) embeddedProof = tsCheck.proof?.info;
             if (tsCheck.caRevoked) caRevoked = true;
+            reportEvidence.revocations.push(...tsCheck.revocations);
             if (tsCheck.hasStaleEvidence) hasStaleRevocation = true;
         } else if (ctx.dss.vriDictRaw) {
             // ISO 32000-2 §12.8.4.3 optional /VRI /TS: supplementary only (never invalidates a valid signature or promotes to B-T)
@@ -959,7 +968,7 @@ function verifyCmsPadesSignature(
                     ctx.options.validationDate ? bestProof : undefined,
                 );
                 revocationCheck = chainRev.leafRevocation;
-                reportEvidence.revocationTime = revocationCheck?.revocationTime;
+                reportEvidence.revocations.push(...chainRev.revocations);
                 allChainRevocationCovered = chainRev.allChainCovered;
                 if (chainRev.hasStaleEvidence) hasStaleRevocation = true;
                 if (chainRev.caRevoked) caRevoked = true;
@@ -1107,6 +1116,7 @@ function verifyEmbeddedSignatureTimestamp(
     label = 'Signature timestamp',
 ): {
     detail: TimestampVerificationDetail;
+    revocations: ReportEvidence['revocations'];
     proof?: TimestampProof;
     trusted: boolean;
     caRevoked: boolean;
@@ -1116,6 +1126,7 @@ function verifyEmbeddedSignatureTimestamp(
         allowWeakAlgorithms: ctx.options.allowWeakAlgorithms,
     });
     let tsValid = tsRes.valid;
+    const revocations: ReportEvidence['revocations'] = [];
     let tsError = tsRes.error;
     let trusted = false;
     let tsaRevocationCovered = false;
@@ -1195,6 +1206,7 @@ function verifyEmbeddedSignatureTimestamp(
                 ctx.options.validationDate ? undefined : subsequentDocTsPoe,
             );
             caRevoked = tsaRev.caRevoked;
+            revocations.push(...tsaRev.revocations);
             tsaRevocationCovered = tsaRev.allChainCovered;
             hasStaleEvidence = tsaRev.hasStaleEvidence;
             if (errors.length > beforeErrCount) {
@@ -1218,6 +1230,7 @@ function verifyEmbeddedSignatureTimestamp(
         proof: tsValid && tsRes.tstInfo && tsRes.tsaCert
             ? { info: tsRes.tstInfo, tsaFingerprint: tsRes.tsaCert.fingerprint256 } : undefined,
         trusted: trusted && (!ctx.options.requireRevocationData || (tsaRevocationCovered && !hasStaleEvidence)),
+        revocations,
         caRevoked,
         hasStaleEvidence,
     };
@@ -1237,6 +1250,7 @@ function verifyRevocationAcrossChain(
     earlierSignerProof?: ParsedTstInfo,
 ): {
     leafRevocation?: RevocationCheckResult;
+    revocations: ReportEvidence['revocations'];
     allChainCovered: boolean;
     hasStaleEvidence: boolean;
     caRevoked: boolean;
@@ -1245,6 +1259,7 @@ function verifyRevocationAcrossChain(
         ? verifiedChain.filter((c) => !c.subjectDer.equals(c.issuerDer))
         : collectNonRootChain(leaf, combinedPool);
     let leafRevocation: RevocationCheckResult | undefined;
+    const revocations: ReportEvidence['revocations'] = [];
     let allChainCovered = chainCerts.length > 0;
     let hasStaleEvidence = false;
     let caRevoked = false;
@@ -1271,6 +1286,7 @@ function verifyRevocationAcrossChain(
             );
         }
         if (rev?.status === 'revoked') {
+            if (rev.revocationTime) revocations.push({ fingerprint256: targetCert.fingerprint256, time: rev.revocationTime });
             const label = cIdx === 0 ? leafLabel : `Chain certificate (${targetCert.subject})`;
             const isCompromiseReason =
                 rev.revocationReason === 'keyCompromise' ||
@@ -1310,7 +1326,7 @@ function verifyRevocationAcrossChain(
             }
         }
     }
-    return { leafRevocation, allChainCovered, hasStaleEvidence, caRevoked };
+    return { leafRevocation, revocations, allChainCovered, hasStaleEvidence, caRevoked };
 }
 
 function classifyPadesLevels(

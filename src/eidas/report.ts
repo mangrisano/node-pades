@@ -100,8 +100,18 @@ function formatConstraint(name: string, passed: boolean): string {
 
 function formatAttributes(sig: SignatureVerificationDetail, objects: Map<string, string>, certId?: string): string {
     const lines = ['    <vr:SignatureAttributes>'];
-    if (certId && sig.essCertIdValid && sig.reportEvidence?.hasSigningCertificate) {
-        lines.push(`      <vr:SigningCertificate Signed="true"><vr:AttributeObject VOReference="${certId}"/></vr:SigningCertificate>`);
+    const refs = sig.reportEvidence?.certificateRefs;
+    if (refs?.length) {
+        lines.push('      <vr:SigningCertificate Signed="true">');
+        for (const [index, ref] of refs.entries()) {
+            if (index === 0 && certId && sig.essCertIdValid) {
+                lines.push(`        <vr:AttributeObject VOReference="${certId}"/>`);
+            } else {
+                lines.push(`        <vr:CertID><ds:DigestMethod Algorithm="urn:oid:${hashNameToOid(ref.algorithm)}"/>` +
+                    `<ds:DigestValue>${escapeXml(ref.value)}</ds:DigestValue></vr:CertID>`);
+            }
+        }
+        lines.push('      </vr:SigningCertificate>');
     }
     const time = /^D:(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)Z$/.exec(sig.signingDate ?? '');
     if (time) {
@@ -157,11 +167,17 @@ function formatSignatureReport(
     lines.push(`      <vr:DocHashOnly>false</vr:DocHashOnly>`);
     lines.push(`      <vr:DAIdentifier>${escapeXml(sig.fieldName)}</vr:DAIdentifier>`);
     lines.push(`    </vr:SignatureIdentifier>`);
-    lines.push(`    <vr:ValidationConstraintsEvaluationReport>`);
-    lines.push(formatConstraint('integrity', sig.integrityValid));
-    lines.push(formatConstraint('cryptographic-verification', sig.cryptoValid));
-    if (sig.chainTrusted !== undefined) lines.push(formatConstraint('trusted-chain', sig.chainTrusted));
-    lines.push(`    </vr:ValidationConstraintsEvaluationReport>`);
+    const constraints: string[] = [];
+    if (sig.isDocTimestamp && evidence && sig.timestamp) {
+        constraints.push(formatConstraint('timestamp-token', sig.timestamp.valid));
+    } else {
+        if (evidence?.document) constraints.push(formatConstraint('integrity', sig.integrityValid));
+        if (evidence?.cryptoChecked) constraints.push(formatConstraint('cryptographic-verification', sig.cryptoValid));
+    }
+    if (sig.chainTrusted !== undefined) constraints.push(formatConstraint('trusted-chain', sig.chainTrusted));
+    if (constraints.length) {
+        lines.push('    <vr:ValidationConstraintsEvaluationReport>', ...constraints, '    </vr:ValidationConstraintsEvaluationReport>');
+    }
 
     const bestTimeIso = sig.isDocTimestamp && sig.status !== 'TOTAL_PASSED'
         ? validationTimeIso : sig.bestSignatureTime?.toISOString() ?? validationTimeIso;
@@ -231,10 +247,11 @@ function formatSignatureReport(
         reportDataItems.push(formatReportDataItem('urn:node-pades:validation:warning', warn));
     }
 
-    if (certId && evidence?.revocationTime) {
+    for (const rev of evidence?.revocations ?? []) {
+        const revokedId = validationObject(objects, 'certificate', Buffer.from(rev.fingerprint256, 'hex').toString('base64'));
         lines.push(`      <vr:AssociatedValidationReportData><vr:RevocationStatusInformation>`);
-        lines.push(`        <vr:ValidationObjectId VOReference="${certId}"/>`);
-        lines.push(`        <vr:RevocationTime>${evidence.revocationTime.toISOString()}</vr:RevocationTime>`);
+        lines.push(`        <vr:ValidationObjectId VOReference="${revokedId}"/>`);
+        lines.push(`        <vr:RevocationTime>${rev.time.toISOString()}</vr:RevocationTime>`);
         lines.push(`      </vr:RevocationStatusInformation></vr:AssociatedValidationReportData>`);
     }
     if (reportDataItems.length > 0) {

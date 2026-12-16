@@ -555,8 +555,9 @@ export interface SignatureVerificationDetail {
         signature?: { algorithm: CmsHashAlgorithmName; value: string };
         document?: { algorithm: CmsHashAlgorithmName; value: string };
         messageDigest?: string;
-        hasSigningCertificate?: boolean;
-        revocationTime?: Date;
+        certificateRefs: { algorithm: CmsHashAlgorithmName; value: string }[];
+        revocations: { fingerprint256: string; time: Date }[];
+        cryptoChecked?: boolean;
     };
     subFilter: string;
     isDocTimestamp: boolean;

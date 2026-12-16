@@ -133,7 +133,8 @@ describe('ETSI TS 119 102-2 V1.4.1', () => {
             expect(xpath(xml, `${path}//*[local-name()="SigningCertificate"]/*/@VOReference`)).toBe(xpath(xml, ref));
         }
         for (const tag of ['SignatureTimeStamp', 'DocTimeStamp']) {
-            const stamp = `//*[local-name()="${tag}"]`;
+            const stamp = `${signatures}[${tag === 'DocTimeStamp' ? 3 : 2}]//*[local-name()="${tag}"]`;
+            expect(xpath(xml, `count(${stamp})`)).toBe('1');
             const ref = `${stamp}/*[local-name()="AttributeObject"]/@VOReference`;
             expect(xpath(xml, `//*[local-name()="ValidationObject"][@id=${ref}]/*[local-name()="ObjectType"]`))
                 .toBe('urn:etsi:019102:validationObject:timestamp');
@@ -144,6 +145,33 @@ describe('ETSI TS 119 102-2 V1.4.1', () => {
             expect(xpath(xml, `${stamp}/*[local-name()="TimeStampValue"]`))
                 .toBe(report.signatures[tag === 'DocTimeStamp' ? 2 : 1]!.timestamp!.genTime!.toISOString());
         }
+    });
+
+    it('reports a mismatched TSA certificate digest without claiming a binding or a crypto check', async () => {
+        const pdf = await signPdf(signed, {
+            level: 'B-LTA', tsa: createMockTsaClient(pki), revocationProvider: createMockRevocationProvider(pki),
+            signer: createPemSigner({
+                certificate: pki.ecSignerCertPem, privateKey: pki.ecSignerKeyPem, certificateChain: [pki.rootCertPem],
+            }),
+        });
+        const stamp = extractExistingSignatures(parsePdfDocument(pdf))[2]!;
+        const cms = parseCmsSignedData(stamp.contentsDer);
+        const hash = cms.signerInfo.essCertIdV2Hashes[0]!.certHash;
+        const offset = stamp.contentsDer.indexOf(hash);
+        expect(offset).toBeGreaterThan(0);
+        const changed = Buffer.from(hash);
+        changed[0] = changed[0]! ^ 1;
+        pdf.write(changed.toString('hex'), stamp.contentsSpan![0] + 1 + offset * 2);
+        const report = verifyPdf(pdf, { trustedCertificates: [pki.rootCertPem] });
+        expect(report.signatures[2]!.timestamp?.error).toContain('does not match TSA certificate');
+        expect(report.signatures[2]!.essCertIdValid).toBe(false);
+        const xml = formatValidationReportXml(report);
+        validate(xml);
+        const path = `${signatures}[3]`;
+        const attr = `${path}//*[local-name()="SigningCertificate"]`;
+        expect(xpath(xml, `count(${attr}/*[local-name()="AttributeObject"])`)).toBe('0');
+        expect(xpath(xml, `${attr}//*[local-name()="DigestValue"]`)).toBe(changed.toString('base64'));
+        expect(xpath(xml, `count(${path}//*[text()="urn:node-pades:constraint:cryptographic-verification"])`)).toBe('0');
     });
 
     it('identifies the revoked certificate, revocation time and SHA-384 document digest', async () => {
