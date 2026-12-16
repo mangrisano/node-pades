@@ -167,12 +167,12 @@ export function verifyPdf(pdf: Buffer, options: VerifyPdfOptions = {}): Verifica
     // Pass 1 (newest -> oldest): validate all DocTimeStamps first so ONLY fully verified & trusted
     // DocTimeStamps provide POE (Proof of Existence) to earlier revisions (ETSI EN 319 102-1 §5.6)
     const details = new Array<SignatureVerificationDetail>(extracted.length);
-    const trustedDocTsPoes: Array<{ brEnd: number; info: ParsedTstInfo }> = [];
+    const trustedDocTsPoes: Array<{ coveredPrefix: number; info: ParsedTstInfo }> = [];
 
     const findEarliestTrustedPoeAfter = (sigBrEnd: number): ParsedTstInfo | undefined => {
         let earliest: ParsedTstInfo | undefined;
         for (const poe of trustedDocTsPoes) {
-            if (poe.brEnd > sigBrEnd) {
+            if (poe.coveredPrefix >= sigBrEnd) {
                 earliest = earliestProof(earliest, poe.info);
             }
         }
@@ -196,7 +196,7 @@ export function verifyPdf(pdf: Buffer, options: VerifyPdfOptions = {}): Verifica
 
         // Untrusted DocTimeStamps MUST NEVER grant POE (even when allowUntrusted is set)
         if (detail.status === 'TOTAL_PASSED' && info) {
-            trustedDocTsPoes.push({ brEnd: sigBrEnd, info });
+            trustedDocTsPoes.push({ coveredPrefix: item.sig.byteRange[1], info });
         }
     }
 
@@ -442,6 +442,38 @@ function checkCertificateTimeWindow(
     return allowExpired || (!certInfo.expiredAtValidationTime && !certInfo.notYetValidAtValidationTime);
 }
 
+// EN 319 102-1 §5.6: the covering proof dates the token, not the OCSP response.
+// Limit recovery to a direct trust path with issuer-signed evidence at the explicit control time.
+function canRecoverTsaExpiry(
+    ctx: VerificationContext,
+    cert: ParsedCertificate,
+    token: ParsedTstInfo | undefined,
+    proof: ParsedTstInfo | undefined,
+): boolean {
+    const { validationDate, requireRevocationData, allowExpiredCertificates, allowWeakAlgorithms } = ctx.options;
+    if (!validationDate || !requireRevocationData || allowExpiredCertificates || allowWeakAlgorithms ||
+        !token || !proof || validationDate <= cert.validTo) return false;
+
+    const accuracy = token.accuracyMicros ?? 0n;
+    const margin = proof.accuracyMicros ?? 0n;
+    if (compareTimes(token, { genTime: cert.validFrom }, -accuracy) < 0 ||
+        compareTimes(token, proof, accuracy + margin) >= 0 ||
+        compareTimes(proof, { genTime: cert.validTo }, margin) >= 0) return false;
+
+    const issuer = ctx.explicitTrustAnchors.find(anchor =>
+        anchor.fingerprint256 !== cert.fingerprint256 &&
+        cert.x509.checkIssued(anchor.x509) && cert.x509.verify(anchor.x509.publicKey));
+    if (!issuer || compareTimes(token, { genTime: issuer.validFrom }, -accuracy) < 0 ||
+        issuer.validTo < validationDate ||
+        !verifyCertChain(cert, [], [issuer], proof.genTime)) return false;
+
+    const rev = checkCertificateRevocation(cert, [issuer], ctx.dssStreams.ocsps, ctx.dssStreams.crls);
+    return rev?.source === 'ocsp' && rev.status === 'good' && !rev.responderCert &&
+        !!rev.thisUpdate && !!rev.producedAt && !!rev.nextUpdate &&
+        rev.thisUpdate >= issuer.validFrom && rev.thisUpdate >= cert.validFrom && rev.thisUpdate <= cert.validTo &&
+        rev.thisUpdate <= rev.producedAt && rev.producedAt < validationDate && validationDate < rev.nextUpdate;
+}
+
 type ReportEvidence = NonNullable<SignatureVerificationDetail['reportEvidence']>;
 
 function cmsReportEvidence(cms: ParsedCmsSignedData): ReportEvidence {
@@ -508,14 +540,13 @@ function verifyDocTimestampSignature(
     let tsaCaRevoked = false;
     let essCertIdValid = false;
     if (tsRes.tsaCert) {
-        // Verify both that tstInfo.genTime falls within the TSA cert validity window AND that the TSA cert
-        // is valid at validationDate / subsequent DocTimeStamp POE / now (ETSI EN 319 102-1 §5.5.4)
         const refDate = ctx.options.validationDate ?? subsequentDocTsPoe?.genTime ?? ctx.now;
         signerCertInfo = buildCertInfo(tsRes.tsaCert, refDate);
         checkCertificateTimeWindow(
             signerCertInfo,
             'TSA',
-            Boolean(ctx.options.allowExpiredCertificates),
+            Boolean(ctx.options.allowExpiredCertificates) ||
+                (tsRes.valid && canRecoverTsaExpiry(ctx, tsRes.tsaCert, tsRes.tstInfo, subsequentDocTsPoe)),
             errors,
             warnings,
         );
@@ -1172,13 +1203,13 @@ function verifyEmbeddedSignatureTimestamp(
         }
     }
     if (tsValid && tsRes.tsaCert) {
-        // ETSI EN 319 102-1 §5.5.4: verify both genTime inside TSA cert window AND validity at validationDate/POE/now
         const tsRefDate = ctx.options.validationDate ?? subsequentDocTsPoe?.genTime ?? ctx.now;
         const tsaInfo = buildCertInfo(tsRes.tsaCert, tsRefDate);
         const tsaWindowOk = checkCertificateTimeWindow(
             tsaInfo,
             `${label} TSA`,
-            Boolean(ctx.options.allowExpiredCertificates),
+            Boolean(ctx.options.allowExpiredCertificates) ||
+                canRecoverTsaExpiry(ctx, tsRes.tsaCert, tsRes.tstInfo, subsequentDocTsPoe),
             errors,
             warnings,
         );

@@ -625,13 +625,13 @@ describe('node-pades', () => {
             }),
             level: 'B-T', tsa: createMockTsaClient(first, { genTime: start }),
         });
-        const renew = async (time: number, old: Buffer) => extendLta(signed, {
+        const renew = async (time: number, old: Buffer, renewalExpiry = nextUpdate) => extendLta(signed, {
             tsa: createMockTsaClient(pki, { genTime: new Date(time), accuracySeconds: 1 }),
             revocationProvider: {
                 async collectValidationData(certs) {
                     return { certs, crls: [], ocsps: [
                         createSignedOcspResponse(pki, pki.rsaSignerCertPem, 'good', start, nextUpdate),
-                        createSignedOcspResponse(pki, pki.tsaCertPem, 'good', start, nextUpdate),
+                        createSignedOcspResponse(pki, pki.tsaCertPem, 'good', start, renewalExpiry),
                         old,
                     ] };
                 },
@@ -642,9 +642,14 @@ describe('node-pades', () => {
         expect(recovered.status).toBe('TOTAL_PASSED');
         expect(recovered.signatures[0]?.bestSignatureTime).toEqual(start);
         expect(formatValidationReportXml(recovered)).toContain(`<vr:POETime>${start.toISOString()}</vr:POETime>`);
+        const staleRenewal = verifyPdf(await renew(expiry - 2000, good, validationDate), options);
+        expect(staleRenewal.signatures[1]?.subIndication).toBe('REVOCATION_OUT_OF_BOUNDS_NO_POE');
+        expect(staleRenewal.signatures[0]?.bestSignatureTime).toBeUndefined();
+        expect(staleRenewal.signatures[0]?.timestamp?.valid).toBe(false);
         for (const [time, response] of [
             [expiry - 1000, good],
             [start.getTime() - 2000, good],
+            [expiry - 2000, createSignedOcspResponse(pki, first.tsaCertPem, 'revoked', start, nextUpdate)],
             [expiry - 2000, createSignedOcspResponse(pki, first.tsaCertPem, 'good', start)],
             [expiry - 2000, createSignedOcspResponse(pki, first.tsaCertPem, 'good', new Date(expiry + 61000), nextUpdate)],
         ] as const) {
