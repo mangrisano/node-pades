@@ -534,7 +534,8 @@ export interface VerifyPdfOptions {
     allowWeakAlgorithms?: boolean;
     /**
      * When true (strict ETSI EN 319 102-1 mode), missing OCSP/CRL revocation evidence for any
-     * non-root certificate in the chain yields `INDETERMINATE` / `TRY_LATER` instead of `TOTAL_PASSED`.
+     * non-root certificate in the signer, content timestamp, signature timestamp or document timestamp
+     * chain yields `INDETERMINATE` / `TRY_LATER` instead of `TOTAL_PASSED`.
      */
     requireRevocationData?: boolean;
 }

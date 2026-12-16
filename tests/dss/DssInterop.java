@@ -29,7 +29,8 @@ public class DssInterop {
         var roots = new CommonTrustedCertificateSource();
         roots.addCertificate(DSSUtils.loadCertificate(new File(args[1])));
         verifier.setTrustedCertSources(roots);
-        boolean inspectChain = args.length == 4 && args[3].equals("--chain");
+        boolean inspectTsa = args.length == 4 && args[3].equals("--tsa");
+        boolean inspectChain = inspectTsa || (args.length == 4 && args[3].equals("--chain"));
         if (args.length == 4 && !inspectChain) {
             verifier.setCrlSource(new ExternalResourcesCRLSource(new FileDocument(args[3])));
         }
@@ -50,11 +51,20 @@ public class DssInterop {
         }
         for (var id : simple.getSignatureIdList()) {
             var sig = diagnostic.getSignatureById(id);
+            if (inspectTsa) {
+                System.out.printf(Locale.ROOT, "best %s %d%n", sig.getFirstFieldName(), simple.getBestSignatureTime(id).getTime());
+            }
             System.out.printf("signature %s %s %s %s %s %s%n", sig.getFirstFieldName(),
                 simple.getSignatureFormat(id).name(), simple.getIndication(id), simple.getSubIndication(id),
                 sig.isSignatureIntact(), sig.isTrustedChain());
         }
         for (var ts : diagnostic.getTimestampList()) {
+            if (inspectTsa) {
+                var detailed = reports.getDetailedReport();
+                System.out.printf("validation %s %s %s%n", ts.getType(),
+                    detailed.getBasicTimestampValidationIndication(ts.getId()),
+                    detailed.getBasicTimestampValidationSubIndication(ts.getId()));
+            }
             System.out.printf(Locale.ROOT, "timestamp %s %s %s %s %d %d %d %d%n", ts.getType(), ts.isMessageImprintDataIntact(),
                 ts.isSignatureValid(), ts.isTrustedChain(), ts.getTimestampedSignatures().size(),
                 ts.getTimestampedTimestamps().size(), ts.getTimestampedRevocations().size(),

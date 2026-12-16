@@ -613,7 +613,7 @@ function verifyDocTimestampSignature(
         valid: isValid,
         status: etsi.status,
         subIndication: etsi.subIndication,
-        bestSignatureTime: tsRes.tstInfo?.genTime,
+        bestSignatureTime: etsi.status === 'TOTAL_PASSED' ? tsRes.tstInfo?.genTime : undefined,
         integrityValid: tsRes.valid || tsRes.failedCheck === 'signature' || tsRes.failedCheck === 'policy',
         cryptoValid: tsRes.valid,
         coversWholeDocument: coverage.coversWholeDocument,
@@ -648,6 +648,7 @@ function verifyCmsPadesSignature(
     let revocationCheck: RevocationCheckResult | undefined;
     let reportEvidence: SignatureVerificationDetail['reportEvidence'];
     let allChainRevocationCovered = false;
+    let timestampChainsCovered = true;
     let timestampDetail: TimestampVerificationDetail | undefined;
     let contentTimestampDetail: TimestampVerificationDetail | undefined;
     let trustedContentTime: ParsedTstInfo | undefined;
@@ -767,6 +768,7 @@ function verifyCmsPadesSignature(
                 'Content timestamp',
             );
             contentTimestampDetail = contentTsCheck.detail;
+            timestampChainsCovered &&= contentTsCheck.revocationCovered;
             contentProof = contentTsCheck.proof;
             if (contentTsCheck.trusted && contentTimestampDetail.valid) {
                 trustedContentTime = contentProof?.info;
@@ -862,6 +864,7 @@ function verifyCmsPadesSignature(
                 warnings,
             );
             timestampDetail = tsCheck.detail;
+            timestampChainsCovered &&= tsCheck.revocationCovered;
             if (contentProof && tsCheck.proof && !isStrictlyEarlier(contentProof, tsCheck.proof)) {
                 timestampOrderFailure = true;
                 errors.push('Content timestamp is not demonstrably earlier than signature timestamp');
@@ -1047,7 +1050,7 @@ function verifyCmsPadesSignature(
         coversWholeDocument: coverage.coversWholeDocument,
         chainTrusted,
         signerCertInfo,
-        allChainRevocationCovered,
+        allChainRevocationCovered: allChainRevocationCovered && timestampChainsCovered,
         hasStaleRevocation,
         caRevoked,
         provenAfterRevocation,
@@ -1141,6 +1144,7 @@ function verifyEmbeddedSignatureTimestamp(
     revocations: ReportEvidence['revocations'];
     proof?: TimestampProof;
     trusted: boolean;
+    revocationCovered: boolean;
     caRevoked: boolean;
     hasStaleEvidence: boolean;
 } {
@@ -1239,6 +1243,8 @@ function verifyEmbeddedSignatureTimestamp(
     }
     if (!tsValid) {
         errors.push(`${label} invalid: ${tsError ?? 'unknown error'}`);
+    } else if (ctx.options.requireRevocationData && !tsaRevocationCovered) {
+        warnings.push(`${label}: incomplete OCSP/CRL revocation data for TSA certificate chain`);
     }
     return {
         detail: {
@@ -1252,6 +1258,7 @@ function verifyEmbeddedSignatureTimestamp(
         proof: tsValid && tsRes.tstInfo && tsRes.tsaCert
             ? { info: tsRes.tstInfo, tsaFingerprint: tsRes.tsaCert.fingerprint256 } : undefined,
         trusted: trusted && (!ctx.options.requireRevocationData || (tsaRevocationCovered && !hasStaleEvidence)),
+        revocationCovered: tsaRevocationCovered,
         revocations,
         caRevoked,
         hasStaleEvidence,

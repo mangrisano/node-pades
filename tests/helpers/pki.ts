@@ -235,16 +235,32 @@ extendedKeyUsage = critical, timeStamping
     };
 }
 
+function createIntermediateCa(pki: TestPki, name: 'issuer' | 'tsa-issuer') {
+    const run = (...args: string[]) => execFileSync('openssl', args, { cwd: pki.dir, stdio: 'pipe' });
+    run('req', '-new', '-newkey', 'rsa:2048', '-nodes', '-keyout', `${name}.key`,
+        '-subj', `/CN=${name === 'issuer' ? 'Test Issuing CA' : 'Test TSA CA'}`, '-out', `${name}.csr`);
+    run('x509', '-req', '-in', `${name}.csr`, '-CA', 'root.crt', '-CAkey', 'root.key',
+        '-set_serial', name === 'issuer' ? '0x2001' : '0x3001', '-extfile', 'ca.cnf', '-extensions', 'v3_ca',
+        '-out', `${name}.crt`);
+    return { run, issuer: readFileSync(join(pki.dir, `${name}.crt`), 'utf8') };
+}
+
+export function createIntermediateTsa(pki: TestPki) {
+    const { run, issuer } = createIntermediateCa(pki, 'tsa-issuer');
+    run('x509', '-req', '-in', 'tsa.csr', '-CA', 'tsa-issuer.crt', '-CAkey', 'tsa-issuer.key',
+        '-set_serial', '0x3002', '-extfile', 'ca.cnf', '-extensions', 'v3_tsa', '-out', 'chained-tsa.crt');
+    return {
+        issuer,
+        issuerKey: readFileSync(join(pki.dir, 'tsa-issuer.key'), 'utf8'),
+        certificate: readFileSync(join(pki.dir, 'chained-tsa.crt'), 'utf8'),
+    };
+}
+
 /** Keep the TSA directly under the root while adding a separate issuing CA for the signer. */
 export function createIntermediateSigner(pki: TestPki) {
-    const run = (...args: string[]) => execFileSync('openssl', args, { cwd: pki.dir, stdio: 'pipe' });
-    run('req', '-new', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'issuer.key',
-        '-subj', '/CN=Test Issuing CA', '-out', 'issuer.csr');
-    run('x509', '-req', '-in', 'issuer.csr', '-CA', 'root.crt', '-CAkey', 'root.key',
-        '-set_serial', '0x2001', '-extfile', 'ca.cnf', '-extensions', 'v3_ca', '-out', 'issuer.crt');
+    const { run, issuer } = createIntermediateCa(pki, 'issuer');
     run('x509', '-req', '-in', 'rsa.csr', '-CA', 'issuer.crt', '-CAkey', 'issuer.key',
         '-set_serial', '0x2002', '-extfile', 'ca.cnf', '-extensions', 'v3_signer', '-out', 'leaf.crt');
-    const issuer = readFileSync(join(pki.dir, 'issuer.crt'), 'utf8');
     const certificate = readFileSync(join(pki.dir, 'leaf.crt'), 'utf8');
     const time = new Date(Math.ceil(Date.now() / 1000) * 1000 + 5000);
     const utc = (date: Date) => date.toISOString().slice(2, 19).replace(/\D/g, '') + 'Z';
@@ -310,6 +326,7 @@ export function createAsyncTestSigner(options: {
  * DER-encoded TimeStampTokens signed by the test TSA certificate.
  */
 export function createMockTsaClient(pki: TestPki, options?: {
+    intermediate?: string;
     genTime?: Date;
     stepSeconds?: number;
     accuracySeconds?: number;
@@ -318,6 +335,7 @@ export function createMockTsaClient(pki: TestPki, options?: {
 }): TsaClient {
     const tsaCert = parseCertificate(pki.tsaCertPem);
     const rootCert = parseCertificate(pki.rootCertPem);
+    const chain = options?.intermediate ? [parseCertificate(options.intermediate).rawDer] : [];
     let count = 0;
 
     return {
@@ -385,7 +403,7 @@ export function createMockTsaClient(pki: TestPki, options?: {
                 encodeInteger(3),
                 encodeSet([hashAlgId]),
                 encapContentInfo,
-                encodeContext(0, Buffer.concat([tsaCert.rawDer, rootCert.rawDer]), true),
+                encodeContext(0, Buffer.concat([tsaCert.rawDer, ...chain, rootCert.rawDer]), true),
                 encodeSet([signerInfo]),
             ]);
 
@@ -399,13 +417,14 @@ export function createMockTsaClient(pki: TestPki, options?: {
 
 /**
  * Builds a real, cryptographically signed RFC 6960 OCSPResponse (BasicOCSPResponse)
- * signed directly by the Root CA for testing OCSP verification ('good' or 'revoked').
+ * signed directly by the issuing CA.
  */
 export function createSignedOcspResponse(
-    pki: TestPki,
+    pki: Pick<TestPki, 'rootCertPem' | 'rootKeyPem'>,
     subjectCertPem: string,
-    status: 'good' | 'revoked',
+    status: 'good' | 'revoked' | 'unknown',
     now = new Date(),
+    nextUpdate?: Date,
 ): Buffer {
     const subjectCert = parseCertificate(subjectCertPem);
     const issuerCert = parseCertificate(pki.rootCertPem);
@@ -421,12 +440,14 @@ export function createSignedOcspResponse(
         subjectCert.serialNumberDer,
     ]);
 
-    const certStatus =
-        status === 'good'
-            ? Buffer.from([0x80, 0x00]) // [0] IMPLICIT NULL
-            : encodeContext(1, encodeGeneralizedTime(now), true); // [1] IMPLICIT RevokedInfo
+    const certStatus = status === 'revoked'
+        ? encodeContext(1, encodeGeneralizedTime(now), true)
+        : Buffer.from([status === 'good' ? 0x80 : 0x82, 0x00]);
 
-    const singleResponse = encodeSequence([certId, certStatus, encodeGeneralizedTime(now)]);
+    const singleResponse = encodeSequence([
+        certId, certStatus, encodeGeneralizedTime(now),
+        ...(nextUpdate ? [encodeContext(0, encodeGeneralizedTime(nextUpdate), true)] : []),
+    ]);
     const responderIdByName = encodeContext(1, issuerCert.subjectDer, true);
     const tbsResponseData = encodeSequence([
         responderIdByName,

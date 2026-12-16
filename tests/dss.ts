@@ -9,7 +9,7 @@ import { addDocTimestamp, createPemSigner, extendLta, formatValidationReportXml,
 import { extractExistingSignatures, parsePdfDocument } from '../src/pdf/parser.js';
 import {
     createClassicPdf, createMockRevocationProvider, createMockTsaClient, createSignedOcspResponse,
-    createIntermediateSigner, createTestPki, type TestPki,
+    createIntermediateSigner, createIntermediateTsa, createTestPki, type TestPki,
 } from './helpers/pki.js';
 
 const classpath = ['tests/dss/target/classes', 'tests/dss/target/dependency/*'].join(delimiter);
@@ -45,13 +45,14 @@ describe('EU DSS offline validation', () => {
     });
     afterAll(() => pki?.cleanup());
 
-    async function validate(pdf: Buffer, externalCrl: boolean, trusted = true, chainTime?: Date) {
+    async function validate(pdf: Buffer, externalCrl: boolean, trusted = true,
+        inspect?: { chain: 'chain' | 'tsa'; validationDate: Date }) {
         const file = join(pki.dir, 'sample.pdf');
         writeFileSync(file, pdf);
         const root = trusted ? 'root.crt' : 'untrusted.crt';
-        const validationDate = chainTime ?? new Date(date.getTime() + 2000);
+        const validationDate = inspect?.validationDate ?? new Date(date.getTime() + 2000);
         const output = await dss(file, join(pki.dir, root), String(validationDate.getTime()),
-            ...(externalCrl ? [join(pki.dir, 'root.crl.der')] : chainTime ? ['--chain'] : []),
+            ...(externalCrl ? [join(pki.dir, 'root.crl.der')] : inspect ? [`--${inspect.chain}`] : []),
         );
         const report = verifyPdf(pdf, {
             validationDate,
@@ -157,7 +158,7 @@ describe('EU DSS offline validation', () => {
                 },
             });
             const validationDate = new Date(chain.time.getTime() + 60000);
-            const { report, lines } = await validate(pdf, false, trusted, validationDate);
+            const { report, lines } = await validate(pdf, false, trusted, { chain: 'chain', validationDate });
             const id = createHash('sha256').update(pdf).digest('hex');
             const outcome = (reason?: string) => reason === 'NOT_YET_VALID' ? 'TOTAL_FAILED'
                 : reason ? 'INDETERMINATE' : 'TOTAL_PASSED';
@@ -181,6 +182,92 @@ describe('EU DSS offline validation', () => {
                 if (expected) expect(xml).toContain(`<vr:SubIndication>urn:etsi:019102:subindication:${expected}</vr:SubIndication>`);
                 expect(xml).toContain(`<vr:ValidationObjectId VOReference="certificate-${chain.fingerprint256.toLowerCase()}"/>`);
                 expect(xml).toContain(`<vr:RevocationTime>${revokedAt.toISOString()}</vr:RevocationTime>`);
+            }
+        });
+    });
+
+    describe('TSA chain', () => {
+        let chain: ReturnType<typeof createIntermediateTsa>;
+        let time: Date;
+        beforeAll(() => {
+            chain = createIntermediateTsa(pki);
+            time = new Date(Math.ceil(Date.now() / 1000) * 1000 + 5000);
+        });
+
+        it.each([
+            { role: 'none', state: 'good' },
+            { role: 'signer', state: 'missing' },
+            ...(['tsa', 'issuer'] as const).flatMap(role =>
+                (['missing', 'unknown', 'stale', 'revoked'] as const).map(state => ({ role, state }))),
+        ] as const)('checks $role $state', async ({ role, state }) => {
+            const tsa = createMockTsaClient({ ...pki, tsaCertPem: chain.certificate }, {
+                genTime: time, stepSeconds: 10, intermediate: chain.issuer,
+            });
+            const issuer = { rootCertPem: chain.issuer, rootKeyPem: chain.issuerKey };
+            const certificates = [
+                ['signer', 'Mario Rossi RSA', pki.rsaSignerCertPem, pki],
+                ['issuer', 'Test TSA CA', chain.issuer, pki],
+                ['tsa', 'NodePades Test TSA', chain.certificate, issuer],
+            ] as const;
+            const evidence: string[] = [];
+            const responses = certificates.flatMap(([target, name, certificate, ca]) => {
+                const value = role === target ? state : 'good';
+                if (value === 'missing') return [];
+                const detail = value === 'revoked' ? `REVOKED ${time.getTime()}` : value === 'unknown' ? 'UNKNOWN -' : 'GOOD -';
+                evidence.push(`evidence ${name} OCSP ${detail}`, 'revocation OCSP true');
+                return [createSignedOcspResponse(ca, certificate, value === 'stale' ? 'good' : value,
+                    time, value === 'stale' ? new Date(time.getTime() + 20000) : undefined)];
+            });
+            const signed = await signPdf(createClassicPdf(), {
+                ...options(), signingDate: time, level: 'B-LT', tsa,
+                strictLtv: state !== 'missing' && state !== 'unknown',
+                revocationProvider: {
+                    async collectValidationData(certs) {
+                        return { certs, crls: [], ocsps: responses };
+                    },
+                },
+            });
+            const stamped = await addDocTimestamp(signed, { tsa });
+            const validationDate = new Date(time.getTime() + 60000);
+            const signerMissing = role === 'signer';
+            const tsaCovered = signerMissing || state === 'good';
+            const timestampReason = state === 'revoked' ? (role === 'issuer' ? 'REVOKED_CA_NO_POE' : 'REVOKED_NO_POE')
+                : 'CERTIFICATE_CHAIN_GENERAL_FAILURE';
+            const timestampVerdict = tsaCovered || state === 'stale' ? 'PASSED null' : `INDETERMINATE ${timestampReason}`;
+            const reason = state === 'revoked' ? 'REVOKED_CA_NO_POE'
+                : state === 'stale' ? 'REVOCATION_OUT_OF_BOUNDS_NO_POE' : 'TRY_LATER';
+            for (const pdf of [signed, stamped]) {
+                const { lines, report } = await validate(pdf, false, true, { chain: 'tsa', validationDate });
+                const archive = pdf === stamped;
+                const level = state === 'missing' ? 'T' : archive ? 'LTA' : 'LT';
+                const signature = signerMissing ? 'INDETERMINATE CERTIFICATE_CHAIN_GENERAL_FAILURE' : 'TOTAL_PASSED null';
+                const best = state === 'good' || state === 'stale' ? time : validationDate;
+                expect(lines, createHash('sha256').update(pdf).digest('hex')).toEqual([
+                    ...evidence,
+                    `signature Signature1 PAdES_BASELINE_${level} ${signature} true true`,
+                    `best Signature1 ${best.getTime()}`,
+                    `timestamp SIGNATURE_TIMESTAMP true true true 1 0 0 ${time.getTime()}`,
+                    `validation SIGNATURE_TIMESTAMP ${timestampVerdict}`,
+                    ...(archive ? [
+                        `timestamp DOCUMENT_TIMESTAMP true true true 1 1 ${responses.length} ${time.getTime() + 10000}`,
+                        `validation DOCUMENT_TIMESTAMP ${timestampVerdict}`,
+                    ] : []),
+                ].sort());
+                const status = state === 'good' ? 'TOTAL_PASSED' : 'INDETERMINATE';
+                expect(report.status).toBe(status);
+                expect(report.signatures).toHaveLength(archive ? 2 : 1);
+                expect(report.signatures[0]).toMatchObject({
+                    status, subIndication: state === 'good' ? undefined : reason,
+                    bestSignatureTime: tsaCovered ? time : undefined,
+                });
+                if (archive) {
+                    expect(report.signatures[1]).toMatchObject({
+                        isDocTimestamp: true, status: tsaCovered ? 'TOTAL_PASSED' : 'INDETERMINATE',
+                        subIndication: tsaCovered ? undefined : reason,
+                        bestSignatureTime: tsaCovered ? new Date(time.getTime() + 10000) : undefined,
+                        timestamp: { genTime: new Date(time.getTime() + 10000) },
+                    });
+                }
             }
         });
     });
