@@ -1,6 +1,9 @@
+import eu.europa.esig.dss.enumerations.Context;
 import eu.europa.esig.dss.enumerations.DigestAlgorithm;
 import eu.europa.esig.dss.enumerations.SignatureAlgorithm;
 import eu.europa.esig.dss.enumerations.SignatureLevel;
+import eu.europa.esig.dss.enumerations.SubContext;
+import eu.europa.esig.dss.i18n.I18nProvider;
 import eu.europa.esig.dss.model.FileDocument;
 import eu.europa.esig.dss.model.SignatureValue;
 import eu.europa.esig.dss.pades.PAdESSignatureParameters;
@@ -10,6 +13,8 @@ import eu.europa.esig.dss.spi.validation.CommonCertificateVerifier;
 import eu.europa.esig.dss.spi.x509.CommonTrustedCertificateSource;
 import eu.europa.esig.dss.spi.x509.revocation.crl.ExternalResourcesCRLSource;
 import eu.europa.esig.dss.validation.SignedDocumentValidator;
+import eu.europa.esig.dss.validation.policy.ValidationPolicyLoader;
+import eu.europa.esig.dss.validation.process.bbb.xcv.rfc.RevocationFreshnessChecker;
 import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -29,17 +34,37 @@ public class DssInterop {
         var roots = new CommonTrustedCertificateSource();
         roots.addCertificate(DSSUtils.loadCertificate(new File(args[1])));
         verifier.setTrustedCertSources(roots);
-        boolean inspectTsa = args.length == 4 && args[3].equals("--tsa");
+        boolean history = args.length == 4 && args[3].equals("--history");
+        boolean inspectTsa = history || (args.length == 4 && args[3].equals("--tsa"));
         boolean inspectChain = inspectTsa || (args.length == 4 && args[3].equals("--chain"));
         if (args.length == 4 && !inspectChain) {
             verifier.setCrlSource(new ExternalResourcesCRLSource(new FileDocument(args[3])));
         }
         var validator = SignedDocumentValidator.fromDocument(new FileDocument(args[0]));
         validator.setCertificateVerifier(verifier);
-        validator.setValidationTime(new Date(Long.parseLong(args[2])));
+        var validationTime = new Date(Long.parseLong(args[2]));
+        validator.setValidationTime(validationTime);
         var reports = validator.validateDocument();
         var simple = reports.getSimpleReport();
         var diagnostic = reports.getDiagnosticData();
+        if (history) {
+            var policy = ValidationPolicyLoader.fromDefaultValidationPolicy().create();
+            var age = policy.getRevocationFreshnessConstraint(Context.TIMESTAMP, SubContext.SIGNING_CERT);
+            var next = policy.getRevocationFreshnessNextUpdateConstraint(Context.TIMESTAMP, SubContext.SIGNING_CERT);
+            System.out.printf("policy %s %s%n", age == null ? "-" : age.getLevel(), next == null ? "-" : next.getLevel());
+            var i18n = new I18nProvider(Locale.ROOT);
+            for (var cert : diagnostic.getUsedCertificates()) {
+                if (diagnostic.getTimestampList().stream()
+                        .noneMatch(ts -> cert.getId().equals(ts.getSigningCertificate().getId()))) continue;
+                for (var evidence : cert.getCertificateRevocationData()) {
+                    var result = new RevocationFreshnessChecker(i18n, evidence, validationTime,
+                        Context.TIMESTAMP, SubContext.SIGNING_CERT, policy).execute().getConclusion();
+                    System.out.printf(Locale.ROOT, "freshness %s %d %d %s %s%n", cert.getCommonName(),
+                        evidence.getThisUpdate().getTime(), evidence.getNextUpdate().getTime(),
+                        result.getIndication(), result.getSubIndication());
+                }
+            }
+        }
         if (inspectChain) {
             for (var cert : diagnostic.getUsedCertificates()) {
                 for (var evidence : cert.getCertificateRevocationData()) {
@@ -64,6 +89,14 @@ public class DssInterop {
                 System.out.printf(Locale.ROOT, "validation %s %d %s %s%n", ts.getType(), ts.getProductionTime().getTime(),
                     detailed.getBasicTimestampValidationIndication(ts.getId()),
                     detailed.getBasicTimestampValidationSubIndication(ts.getId()));
+                if (history) {
+                    var sliding = detailed.getBasicBuildingBlockById(ts.getId()).getVTS();
+                    var control = sliding == null ? null : sliding.getControlTime();
+                    System.out.printf(Locale.ROOT, "archive %d %s %s %s%n", ts.getProductionTime().getTime(),
+                        detailed.getArchiveDataTimestampValidationIndication(ts.getId()),
+                        detailed.getArchiveDataTimestampValidationSubIndication(ts.getId()),
+                        control == null ? "-" : control.getTime());
+                }
             }
             System.out.printf(Locale.ROOT, "timestamp %s %s %s %s %d %d %d %d%n", ts.getType(), ts.isMessageImprintDataIntact(),
                 ts.isSignatureValid(), ts.isTrustedChain(), ts.getTimestampedSignatures().size(),
