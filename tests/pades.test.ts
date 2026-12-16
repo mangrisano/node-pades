@@ -1146,7 +1146,8 @@ describe('node-pades', () => {
         const doc = await PDFDocument.create();
         doc.addPage();
         const vendor = { BaseVersion: '1.7', ExtensionLevel: 3 };
-        doc.catalog.set(PDFName.of('Extensions'), doc.context.register(doc.context.obj({ TEST: vendor })));
+        const existing = doc.context.obj({ TEST: vendor, ADBE: doc.context.register(doc.context.obj(vendor)) });
+        doc.catalog.set(PDFName.of('Extensions'), doc.context.register(existing));
         const bt = await signPdf(Buffer.from(await doc.save()), { signer: baselineSigner(), level: 'B-T', tsa });
         expect(extractDictEntry(extensions(bt)!, 'ESIC')).toContain('/ExtensionLevel 2');
         const lt = await addLtv(bt, { revocationProvider });
@@ -1159,14 +1160,26 @@ describe('node-pades', () => {
         }
     });
 
-    it('does not add PAdES extensions when the catalog sets PDF 2.0', async () => {
+    it('rejects malformed extension data instead of discarding existing declarations', async () => {
+        const doc = await PDFDocument.create();
+        doc.addPage();
+        doc.catalog.set(PDFName.of('Extensions'), doc.context.obj({ ESIC: 2 }));
+        await expect(signPdf(Buffer.from(await doc.save()), { signer: baselineSigner() }))
+            .rejects.toMatchObject({ code: 'INVALID_PDF' });
+    });
+
+    it('preserves native timestamp indexing and extensions when the catalog sets PDF 2.0', async () => {
         const doc = await PDFDocument.create();
         doc.addPage();
         doc.catalog.set(PDFName.of('Version'), PDFName.of('2.0'));
         const pdf = await signPdf(Buffer.from(await doc.save()), {
             signer: baselineSigner(), level: 'B-LTA', tsa, revocationProvider,
         });
-        expect(extensions(pdf)).toBeUndefined();
+        const renewed = await extendLta(pdf, { tsa, revocationProvider });
+        expect(extensions(renewed)).toBeUndefined();
+        const timestamp = extractExistingSignatures(parsePdfDocument(pdf))[1]!;
+        const key = createHash('sha1').update(timestamp.contentsDer).digest('hex').toUpperCase();
+        expect(extractDssInfo(parsePdfDocument(renewed)).vriKeys).toContain(key);
     });
 
     it('enforces ETSI EN 319 142-1 Milestone 1: strict per-cert LTV, rejectRevoked, extendLta, /ESIC vs PDF 2.0, /VRI /TU, and RFC 5754', async () => {

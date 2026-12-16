@@ -26,6 +26,7 @@ import {
     type PdfRef,
 } from './parser.js';
 import { detectPdfAInfo } from './pdfa.js';
+import { decodePdfName, hasDuplicateDictKeys } from './dict.js';
 
 const BYTERANGE_PLACEHOLDER = '[0 0000000000 0000000000 0000000000]';
 
@@ -188,6 +189,7 @@ export function prepareIncrementalSignature(
     const pdfAInfo = detectPdfAInfo(doc);
     const detectedPdfA = options.pdfA !== undefined ? options.pdfA : pdfAInfo.isPdfA;
     const isPdfA1 = pdfAInfo.isPdfA && pdfAInfo.part === 1;
+    const declareExtension = !isPdfA1 && options.subFilter !== 'adbe.pkcs7.detached';
 
     // 1. Appearance stream (/AP /N) — visible appearance or empty Form XObject (ISO 19005 PDF/A compliance)
     let appearanceObjNum: number;
@@ -314,8 +316,8 @@ export function prepareIncrementalSignature(
                 }
             }
 
-            if (!isPdfA1) {
-                const withExt = mergeEsicExtension(doc, updatedCatalogBody, 2);
+            if (declareExtension) {
+                const withExt = mergePadesExtension(doc, updatedCatalogBody, options.type);
                 if (withExt !== updatedCatalogBody) {
                     updatedCatalogBody = withExt;
                     catalogModified = true;
@@ -426,9 +428,8 @@ export function prepareIncrementalSignature(
                     catalogModified = true;
                 }
             }
-            if (!isPdfA1) {
-                const extLevel = options.type === 'DocTimeStamp' ? 5 : 2;
-                const withExt = mergeEsicExtension(doc, updatedCatalogBody, extLevel);
+            if (declareExtension) {
+                const withExt = mergePadesExtension(doc, updatedCatalogBody, options.type);
                 if (withExt !== updatedCatalogBody) {
                     updatedCatalogBody = withExt;
                     catalogModified = true;
@@ -456,9 +457,8 @@ export function prepareIncrementalSignature(
                 content: Buffer.from(`<<\n/Fields [${widgetObjNum} 0 R]\n/SigFlags 3\n>>`, 'latin1'),
             });
             updatedCatalogBody = setDictEntry(updatedCatalogBody, 'AcroForm', `${acroObjNum} 0 R`);
-            if (!isPdfA1) {
-                const extLevel = options.type === 'DocTimeStamp' ? 5 : 2;
-                updatedCatalogBody = mergeEsicExtension(doc, updatedCatalogBody, extLevel);
+            if (declareExtension) {
+                updatedCatalogBody = mergePadesExtension(doc, updatedCatalogBody, options.type);
             }
             if (options.docMdpPermission !== undefined) {
                 const existingPerms = resolveValue(doc, extractDictEntry(updatedCatalogBody, 'Perms'));
@@ -557,7 +557,7 @@ export function injectSignatureIntoPreparedPdf(
 }
 
 export interface VriEntryInput {
-    /** Uppercase SHA-1 hex of the signature's /Contents DER bytes */
+    /** Uppercase SHA-1 hex of the version-specific /Contents input */
     vriKey: string;
     certs: Buffer[];
     ocsps: Buffer[];
@@ -705,7 +705,7 @@ export function appendDssIncrementalUpdate(
         content: Buffer.from(`<<\n${dssFields.join('\n')}\n>>`, 'latin1'),
     });
 
-    // Update Catalog to reference /DSS and declare ADBE ExtensionLevel 5 (ISO 32000-1 + PAdES LTV)
+    // Update the catalog to reference /DSS and declare the validation extensions.
     const catalogBody = getObjectBody(doc, doc.rootRef.objNum);
     if (!catalogBody) {
         throw new Error('Could not resolve PDF Catalog for DSS update');
@@ -719,7 +719,7 @@ export function appendDssIncrementalUpdate(
     const dssPdfAInfo = detectPdfAInfo(doc);
     const isDssPdfA1 = dssPdfAInfo.isPdfA && dssPdfAInfo.part === 1;
     if (!isDssPdfA1) {
-        const mergedCatalog = mergeEsicExtension(doc, updatedCatalog, 5);
+        const mergedCatalog = mergePadesExtension(doc, updatedCatalog, 'DSS');
         if (mergedCatalog !== updatedCatalog) {
             updatedCatalog = mergedCatalog;
             catalogChanged = true;
@@ -735,47 +735,38 @@ export function appendDssIncrementalUpdate(
     return appendIncrementalUpdate(doc, newObjects, allocateObjNum);
 }
 
-function isPdf20Document(doc: ParsedPdfDocument, catalogBody: string): boolean {
+export function isPdf20Document(doc: ParsedPdfDocument, catalogBody = getObjectBody(doc, doc.rootRef.objNum)): boolean {
     const head = doc.pdf.subarray(0, Math.min(doc.pdf.length, 32)).toString('latin1');
     if (/%PDF-2\.\d/.test(head)) return true;
-    const catVersion = extractDictEntry(catalogBody, 'Version')?.trim();
-    return Boolean(catVersion && /^\/2\.\d/.test(catVersion));
+    const catVersion = catalogBody && resolveValue(doc, extractDictEntry(catalogBody, 'Version'))?.trim();
+    return Boolean(catVersion && /^\/2\.\d$/.test(decodePdfName(catVersion)));
 }
 
-/**
- * Declares ETSI-registered `/ESIC` developer extension level (ISO 32000-1 + ETSI EN 319 142-1)
- * on PDF 1.x documents. Omitted on PDF 2.0 where CAdES, /DSS, and /DocTimeStamp are native.
- */
-function mergeEsicExtension(doc: ParsedPdfDocument, catalogBody: string, level: number): string {
+function mergePadesExtension(doc: ParsedPdfDocument, catalogBody: string, feature: 'Sig' | 'DSS' | 'DocTimeStamp'): string {
     if (isPdf20Document(doc, catalogBody)) {
         return catalogBody;
     }
-    const existingExtRaw = extractDictEntry(catalogBody, 'Extensions');
-    let existingExtDict: string | undefined;
-    if (existingExtRaw) {
-        const extRef = parseRef(existingExtRaw);
-        const resolved = extRef ? getObjectBody(doc, extRef.objNum) : existingExtRaw;
-        if (resolved && resolved.trim().startsWith('<<')) {
-            existingExtDict = resolved;
+    // EN 319 142-1 §5.6.1: ADBE 8 covers both validation data and CAdES without duplicate ESIC keys.
+    const raw = extractDictEntry(catalogBody, 'Extensions');
+    const extensions = raw ? resolveValue(doc, raw) : '<< >>';
+    if (!extensions?.startsWith('<<') || hasDuplicateDictKeys(extensions)) {
+        throw new PadesError('Invalid PDF /Extensions dictionary', { code: 'INVALID_PDF' });
+    }
+    const key = feature === 'Sig' ? 'ESIC' : 'ADBE';
+    const level = feature === 'Sig' ? 2 : 8;
+    const current = extractDictEntry(extensions, key);
+    if (current) {
+        const existing = resolveValue(doc, current);
+        const base = existing && resolveValue(doc, extractDictEntry(existing, 'BaseVersion'));
+        const value = existing && resolveValue(doc, extractDictEntry(existing, 'ExtensionLevel'));
+        if (!existing?.startsWith('<<') || hasDuplicateDictKeys(existing) ||
+            !base || decodePdfName(base) !== '/1.7' || !value || !/^\+?\d+$/.test(value)) {
+            throw new PadesError(`Invalid or incompatible /${key} extension`, { code: 'INVALID_PDF' });
         }
+        if (Number(value) >= level) return catalogBody;
     }
-
-    if (existingExtDict) {
-        const existingEsic = extractDictEntry(existingExtDict, 'ESIC');
-        if (existingEsic) {
-            const lvlMatch = /\/ExtensionLevel\s+(\d+)\b/.exec(existingEsic);
-            if (lvlMatch && parseInt(lvlMatch[1]!, 10) >= level) {
-                return catalogBody; // Never downgrade an existing ESIC ExtensionLevel
-            }
-        }
-    }
-
-    const esicDict = `<< /BaseVersion /1.7 /ExtensionLevel ${level} >>`;
-    if (existingExtDict) {
-        const merged = setDictEntry(existingExtDict, 'ESIC', esicDict);
-        return setDictEntry(catalogBody, 'Extensions', merged);
-    }
-    return setDictEntry(catalogBody, 'Extensions', `<< /ESIC ${esicDict} >>`);
+    const entry = `<< /BaseVersion /1.7 /ExtensionLevel ${level} >>`;
+    return setDictEntry(catalogBody, 'Extensions', setDictEntry(extensions, key, entry));
 }
 
 /**
