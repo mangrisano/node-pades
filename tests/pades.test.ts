@@ -556,6 +556,10 @@ describe('node-pades', () => {
             const result = verifyPdf(pdf, { trustedCertificates: [pki.rootCertPem], validationDate });
             expect(result).toMatchObject({ valid: false, status, signatures: [{ subIndication }] });
         }
+        if (offset === 1) {
+            const atExactTime = verifyPdf(pdf, { trustedCertificates: [pki.rootCertPem], validationDate: time });
+            expect(atExactTime.status).toBe('TOTAL_PASSED');
+        }
     });
 
     it.each([

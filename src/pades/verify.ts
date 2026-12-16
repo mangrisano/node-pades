@@ -926,7 +926,8 @@ function verifyCmsPadesSignature(
                     warnings,
                     verifiedChain,
                     'Signer certificate',
-                    bestProof,
+                    ctx.options.validationDate ? undefined : bestProof,
+                    ctx.options.validationDate ? bestProof : undefined,
                 );
                 revocationCheck = chainRev.leafRevocation;
                 allChainRevocationCovered = chainRev.allChainCovered;
@@ -1200,7 +1201,8 @@ function verifyRevocationAcrossChain(
     warnings: string[],
     verifiedChain?: ParsedCertificate[],
     leafLabel = 'Signer certificate',
-    timeProof?: ParsedTstInfo,
+    referenceProof?: ParsedTstInfo,
+    earlierSignerProof?: ParsedTstInfo,
 ): {
     leafRevocation?: RevocationCheckResult;
     allChainCovered: boolean;
@@ -1244,8 +1246,8 @@ function verifyRevocationAcrossChain(
                 rev.revocationReason === 'aACompromise';
             // Preserve the reference proof for the whole chain. An earlier proof can also
             // resolve signer revocation at a later explicit validation date (§5.5.4).
-            const proof = timeProof && (timeProof.genTime.getTime() === refDate.getTime() ||
-                (cIdx === 0 && verifiedChain && timeProof.genTime < refDate)) ? timeProof : undefined;
+            const proof = cIdx === 0 && verifiedChain && earlierSignerProof && earlierSignerProof.genTime < refDate
+                ? earlierSignerProof : referenceProof;
             const margin = proof?.accuracyMicros ?? 0n;
             const cutoff = proof?.genTime ?? refDate;
             const revokedAfterSigning = rev.revocationTime !== undefined &&
