@@ -195,7 +195,7 @@ export function verifyPdf(pdf: Buffer, options: VerifyPdfOptions = {}): Verifica
         details[idx] = detail;
 
         // Untrusted DocTimeStamps MUST NEVER grant POE (even when allowUntrusted is set)
-        if (detail.valid && detail.chainTrusted === true && detail.timestamp?.genTime) {
+        if (detail.status === 'TOTAL_PASSED' && detail.timestamp?.genTime) {
             trustedDocTsPoes.push({ brEnd: sigBrEnd, genTime: detail.timestamp.genTime });
         }
     }
@@ -571,7 +571,6 @@ function verifyDocTimestampSignature(
         allChainRevocationCovered: tsaAllChainRevocationCovered,
         hasStaleRevocation: tsaHasStaleRevocation,
         caRevoked: tsaCaRevoked,
-        hasPoe: subsequentDocTsPoe !== undefined,
         requireRevocationData: Boolean(ctx.options.requireRevocationData),
         errors,
     });
@@ -614,6 +613,7 @@ function verifyCmsPadesSignature(
     let allChainRevocationCovered = false;
     let timestampDetail: TimestampVerificationDetail | undefined;
     let contentTimestampDetail: TimestampVerificationDetail | undefined;
+    let trustedContentTime: Date | undefined;
     let signaturePolicyOid: string | undefined;
     let commitmentTypeOid: string | undefined;
     let claimedRoles: string[] | undefined;
@@ -721,6 +721,9 @@ function verifyCmsPadesSignature(
                 'Content timestamp',
             );
             contentTimestampDetail = contentTsCheck.detail;
+            if (contentTsCheck.trusted && contentTimestampDetail.valid) {
+                trustedContentTime = contentTimestampDetail.genTime;
+            }
             if (contentTsCheck.caRevoked) caRevoked = true;
             if (contentTsCheck.hasStaleEvidence) hasStaleRevocation = true;
         }
@@ -922,6 +925,7 @@ function verifyCmsPadesSignature(
                     warnings,
                     verifiedChain,
                     'Signer certificate',
+                    bestSignatureTime,
                 );
                 revocationCheck = chainRev.leafRevocation;
                 allChainRevocationCovered = chainRev.allChainCovered;
@@ -965,11 +969,11 @@ function verifyCmsPadesSignature(
         coverage.coversWholeDocument &&
         integrityValid &&
         cryptoValid;
-    const leafRevokedBeforePoe =
-        revocationCheck?.status === 'revoked' &&
-        bestSignatureTime !== undefined &&
-        (revocationCheck.revocationTime === undefined ||
-            revocationCheck.revocationTime.getTime() <= bestSignatureTime.getTime());
+    // EN 319 102-1 §5.3.4: only the signed content timestamp establishes a lower bound.
+    const provenAfterRevocation =
+        trustedContentTime !== undefined &&
+        revocationCheck?.revocationTime !== undefined &&
+        trustedContentTime > revocationCheck.revocationTime;
 
     const etsi = deriveEtsiStatus({
         valid: sigValid,
@@ -981,8 +985,7 @@ function verifyCmsPadesSignature(
         allChainRevocationCovered,
         hasStaleRevocation,
         caRevoked,
-        hasPoe: bestSignatureTime !== undefined,
-        leafRevokedBeforePoe,
+        provenAfterRevocation,
         requireRevocationData: Boolean(ctx.options.requireRevocationData),
         errors,
     });
@@ -1045,6 +1048,7 @@ function verifyEmbeddedSignatureTimestamp(
     let tsValid = tsRes.valid;
     let tsError = tsRes.error;
     let trusted = false;
+    let tsaRevocationCovered = false;
     let caRevoked = false;
     let hasStaleEvidence = false;
 
@@ -1120,6 +1124,7 @@ function verifyEmbeddedSignatureTimestamp(
                 'TSA certificate',
             );
             caRevoked = tsaRev.caRevoked;
+            tsaRevocationCovered = tsaRev.allChainCovered;
             hasStaleEvidence = tsaRev.hasStaleEvidence;
             if (errors.length > beforeErrCount) {
                 tsValid = false;
@@ -1138,7 +1143,7 @@ function verifyEmbeddedSignatureTimestamp(
             tsaSubject: tsRes.tsaCert?.subject,
             error: tsError,
         },
-        trusted,
+        trusted: trusted && (!ctx.options.requireRevocationData || (tsaRevocationCovered && !hasStaleEvidence)),
         caRevoked,
         hasStaleEvidence,
     };
@@ -1154,6 +1159,7 @@ function verifyRevocationAcrossChain(
     warnings: string[],
     verifiedChain?: ParsedCertificate[],
     leafLabel = 'Signer certificate',
+    signerPoe?: Date,
 ): {
     leafRevocation?: RevocationCheckResult;
     allChainCovered: boolean;
@@ -1195,12 +1201,14 @@ function verifyRevocationAcrossChain(
                 rev.revocationReason === 'keyCompromise' ||
                 rev.revocationReason === 'cACompromise' ||
                 rev.revocationReason === 'aACompromise';
-            const revokedAfterSigning =
-                rev.revocationTime !== undefined && rev.revocationTime.getTime() > refDate.getTime();
+            // §5.5.4: an earlier signature proof can resolve leaf revocation, not evidence freshness.
+            const cutoff = cIdx === 0 && signerPoe && verifiedChain && signerPoe < refDate &&
+                signerPoe >= leaf.validFrom && signerPoe < leaf.validTo ? signerPoe : refDate;
+            const revokedAfterSigning = rev.revocationTime !== undefined && rev.revocationTime > cutoff;
             // ETSI EN 319 102-1 §5.2.6.1: key/CA compromise invalidates even if revoked after signing
             if (revokedAfterSigning && !isCompromiseReason) {
                 warnings.push(
-                    `${label} was revoked AFTER validation time (${rev.revocationTime!.toISOString()} > ${refDate.toISOString()}) via ${rev.source.toUpperCase()}`,
+                    `${label} was revoked AFTER ${cutoff === refDate ? 'validation time' : 'signature proof'} (${rev.revocationTime!.toISOString()} > ${cutoff.toISOString()}) via ${rev.source.toUpperCase()}`,
                 );
             } else {
                 if (cIdx > 0 || leafLabel === 'TSA certificate') {
@@ -1315,8 +1323,7 @@ function deriveEtsiStatus(input: {
     allChainRevocationCovered?: boolean;
     hasStaleRevocation?: boolean;
     caRevoked?: boolean;
-    hasPoe?: boolean;
-    leafRevokedBeforePoe?: boolean;
+    provenAfterRevocation?: boolean;
     requireRevocationData?: boolean;
     errors: string[];
 }): { status: EtsiValidationStatus; subIndication?: EtsiSubIndication } {
@@ -1368,7 +1375,7 @@ function deriveEtsiStatus(input: {
         if (input.caRevoked) {
             return { status: 'INDETERMINATE', subIndication: 'REVOKED_CA_NO_POE' };
         }
-        if (!input.hasPoe || !input.leafRevokedBeforePoe) {
+        if (!input.provenAfterRevocation) {
             return { status: 'INDETERMINATE', subIndication: 'REVOKED_NO_POE' };
         }
         return { status: 'TOTAL_FAILED', subIndication: 'REVOKED' };
