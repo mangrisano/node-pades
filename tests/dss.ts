@@ -1,0 +1,249 @@
+import { execFile, execFileSync } from 'node:child_process';
+import { createPrivateKey } from 'node:crypto';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { delimiter, join } from 'node:path';
+import { promisify } from 'node:util';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { PDFDocument } from 'pdf-lib';
+import { addDocTimestamp, createPemSigner, extendLta, parseCmsSignedData, signPdf, verifyPdf } from '../src/index.js';
+import { extractExistingSignatures, parsePdfDocument } from '../src/pdf/parser.js';
+import {
+    createClassicPdf, createMockRevocationProvider, createMockTsaClient, createSignedOcspResponse,
+    createTestPki, type TestPki,
+} from './helpers/pki.js';
+
+const classpath = ['tests/dss/target/classes', 'tests/dss/target/dependency/*'].join(delimiter);
+const crl = 'revocation CRL true';
+const levels = ['B-B', 'B-T', 'B-LT', 'B-LTA'] as const;
+
+function approval(level: typeof levels[number], field = 'Signature1') {
+    return `signature ${field} PAdES_BASELINE_${level.slice(2)} TOTAL_PASSED null true true`;
+}
+
+function alterContent(pdf: Buffer) {
+    const index = pdf.indexOf('Hello PAdES!');
+    expect(index).toBeGreaterThan(0);
+    pdf.write('J', index);
+}
+
+async function dss(...args: string[]) {
+    const { stdout } = await promisify(execFile)('java', [
+        '-Djava.awt.headless=true', '-XX:TieredStopAtLevel=1', '-XX:ActiveProcessorCount=2',
+        '-cp', classpath, 'DssInterop', ...args,
+    ], {
+        encoding: 'utf8', timeout: 60000,
+    });
+    return stdout;
+}
+
+describe('EU DSS offline validation', () => {
+    let pki: TestPki;
+    let date: Date;
+    beforeAll(() => {
+        pki = createTestPki();
+        date = new Date(Math.floor(Date.now() / 1000) * 1000 + 1000);
+    });
+    afterAll(() => pki?.cleanup());
+
+    async function validate(pdf: Buffer, externalCrl: boolean, trusted = true) {
+        const file = join(pki.dir, 'sample.pdf');
+        writeFileSync(file, pdf);
+        const root = trusted ? 'root.crt' : 'untrusted.crt';
+        const validationDate = new Date(date.getTime() + 2000);
+        const output = await dss(file, join(pki.dir, root), String(validationDate.getTime()),
+            ...(externalCrl ? [join(pki.dir, 'root.crl.der')] : []),
+        );
+        const report = verifyPdf(pdf, {
+            validationDate,
+            trustedCertificates: [trusted ? pki.rootCertPem : pki.untrustedCaCertPem],
+            requireRevocationData: !externalCrl,
+        });
+        return { report, lines: output.trim().split(/\r?\n/).sort() };
+    }
+
+    function signatureTime(coveredTimestamps = 0) {
+        return `timestamp SIGNATURE_TIMESTAMP true true true 1 ${coveredTimestamps} 0 ${date.getTime()}`;
+    }
+
+    function archive(previous = 1) {
+        return `timestamp DOCUMENT_TIMESTAMP true true true 1 ${previous} 1 ${date.getTime() + (previous - 1) * 1000}`;
+    }
+
+    function options(ec = false) {
+        return {
+            signer: createPemSigner({
+                certificate: ec ? pki.ecSignerCertPem : pki.rsaSignerCertPem,
+                privateKey: ec ? pki.ecSignerKeyPem : pki.rsaSignerKeyPem,
+                certificateChain: [pki.rootCertPem],
+            }),
+            signingDate: date,
+            tsa: createMockTsaClient(pki, { genTime: date }),
+            revocationProvider: createMockRevocationProvider(pki),
+        };
+    }
+
+    it.each(levels.flatMap(level => [
+        { level, algorithm: 'RSA' }, { level, algorithm: 'ECDSA' },
+    ]))('recognizes $algorithm $level', async ({ algorithm, level }) => {
+        const ec = algorithm === 'ECDSA';
+        let input = createClassicPdf();
+        if (ec) {
+            const doc = await PDFDocument.create();
+            doc.addPage();
+            input = Buffer.from(await doc.save({ useObjectStreams: true }));
+        }
+        const pdf = await signPdf(input, { ...options(ec), level });
+        const { report, lines } = await validate(pdf, level === 'B-B' || level === 'B-T');
+        expect(report.overallLevel).toBe(level);
+        expect(report.status).toBe('TOTAL_PASSED');
+        const expected = [approval(level), crl];
+        if (level !== 'B-B') expected.push(signatureTime());
+        if (level === 'B-LTA') expected.push(archive());
+        expect(lines).toEqual(expected.sort());
+        if (level !== 'B-B') {
+            const sig = extractExistingSignatures(parsePdfDocument(pdf))[0]!;
+            const { signatureTimestampTokenDer, signatureValue } = parseCmsSignedData(sig.contentsDer).signerInfo;
+            if (!signatureTimestampTokenDer) throw new Error('Missing RFC 3161 signature timestamp');
+            const token = join(pki.dir, 'token.der');
+            writeFileSync(token, signatureTimestampTokenDer);
+            const data = join(pki.dir, 'signature.bin');
+            writeFileSync(data, signatureValue);
+            execFileSync('openssl', ['ts', '-verify', '-token_in', '-in', token, '-data', data,
+                '-CAfile', join(pki.dir, 'root.crt')], { stdio: 'pipe', timeout: 10000 });
+        }
+    });
+
+    it('checks archival renewal', async () => {
+        const pdf = await signPdf(createClassicPdf(), { ...options(), level: 'B-LTA' });
+        const renewed = await extendLta(pdf, {
+            ...options(), tsa: createMockTsaClient(pki, { genTime: new Date(date.getTime() + 1000) }),
+        });
+        const { report, lines } = await validate(renewed, false);
+        expect(lines).toEqual([approval('B-LTA'), crl, signatureTime(), archive(), archive(2)].sort());
+        expect(report).toMatchObject({ overallLevel: 'B-LTA', status: 'TOTAL_PASSED' });
+    });
+
+    it('checks ECDSA with embedded OCSP and object streams', async () => {
+        const doc = await PDFDocument.create();
+        doc.addPage();
+        const pdf = await signPdf(Buffer.from(await doc.save()), {
+            ...options(true), level: 'B-LT',
+            revocationProvider: {
+                async collectValidationData(certs) {
+                    const ocsps = [pki.ecSignerCertPem, pki.tsaCertPem].map(cert =>
+                        createSignedOcspResponse(pki, cert, 'good', date));
+                    return { certs, ocsps, crls: [] };
+                },
+            },
+        });
+        const { report, lines } = await validate(pdf, false);
+        expect(lines).toEqual([approval('B-LT'), signatureTime(), 'revocation OCSP true', 'revocation OCSP true'].sort());
+        expect(report).toMatchObject({ overallLevel: 'B-LT', status: 'TOTAL_PASSED', dssCounts: { ocsps: 2, crls: 0 } });
+    });
+
+    it('checks multiple signers', async () => {
+        const first = await signPdf(createClassicPdf(), { ...options(), level: 'B-B' });
+        const second = await signPdf(first, { ...options(true), level: 'B-B' });
+        const { report, lines } = await validate(second, true);
+        expect(lines).toEqual([approval('B-B'), approval('B-B', 'Signature2'), crl].sort());
+        expect(report.signatures.map(sig => [sig.fieldName, sig.status])).toEqual([
+            ['Signature1', 'TOTAL_PASSED'], ['Signature2', 'TOTAL_PASSED'],
+        ]);
+    });
+
+    it('distinguishes missing trust, missing revocation and modified content', async () => {
+        const pdf = await signPdf(createClassicPdf(), { ...options(), level: 'B-B' });
+        const untrusted = await validate(pdf, true, false);
+        expect(untrusted.lines).toEqual([
+            'signature Signature1 PAdES_BASELINE_B INDETERMINATE NO_CERTIFICATE_CHAIN_FOUND true false',
+        ]);
+        expect(untrusted.report).toMatchObject({
+            status: 'INDETERMINATE', signatures: [{ subIndication: 'NO_CERTIFICATE_CHAIN_FOUND' }],
+        });
+        const missing = await validate(pdf, false);
+        expect(missing.lines).toEqual([
+            'signature Signature1 PAdES_BASELINE_B INDETERMINATE CERTIFICATE_CHAIN_GENERAL_FAILURE true true',
+        ]);
+        expect(missing.report).toMatchObject({
+            status: 'INDETERMINATE', overallLevel: 'B-B', signatures: [{ subIndication: 'TRY_LATER' }],
+        });
+        alterContent(pdf);
+        const modified = await validate(pdf, true);
+        expect(modified.lines).toEqual([crl, 'signature Signature1 PAdES_BASELINE_B TOTAL_FAILED HASH_FAILURE false true']);
+        expect(modified.report).toMatchObject({
+            status: 'TOTAL_FAILED', signatures: [{ subIndication: 'HASH_FAILURE' }],
+        });
+    });
+
+    it('does not let a valid archive timestamp rescue a modified approval', async () => {
+        const pdf = await signPdf(createClassicPdf(), { ...options(), level: 'B-LT' });
+        alterContent(pdf);
+        const stamped = await addDocTimestamp(pdf, { tsa: options().tsa });
+        const { report, lines } = await validate(stamped, false);
+        expect(lines).toEqual([
+            'signature Signature1 PAdES_BASELINE_LTA TOTAL_FAILED HASH_FAILURE false true',
+            signatureTime(), archive(), crl,
+        ].sort());
+        expect(report).toMatchObject({
+            status: 'TOTAL_FAILED', signatures: [{ subIndication: 'HASH_FAILURE' }, { isDocTimestamp: true, valid: true }],
+        });
+    });
+
+    it.each([false, true])('checks a revoked signer with content timestamp: %s', async includeContentTimestamp => {
+        const pdf = await signPdf(createClassicPdf(), {
+            ...options(), level: 'B-LT', includeContentTimestamp,
+            revocationProvider: {
+                async collectValidationData(certs) {
+                    return { certs, crls: [pki.revokedRsaCrlDer], ocsps: [] };
+                },
+            },
+        });
+        const { report, lines } = await validate(pdf, false);
+        const status = includeContentTimestamp ? 'TOTAL_FAILED' : 'INDETERMINATE';
+        const subIndication = includeContentTimestamp ? 'REVOKED' : 'REVOKED_NO_POE';
+        const expected = [
+            `signature Signature1 PAdES_BASELINE_LT ${status} ${subIndication} true true`,
+            signatureTime(includeContentTimestamp ? 1 : 0), crl,
+        ];
+        if (includeContentTimestamp) expected.push(`timestamp CONTENT_TIMESTAMP true true true 0 0 0 ${date.getTime()}`);
+        expect(lines).toEqual(expected.sort());
+        expect(report).toMatchObject({
+            valid: false, status, signatures: [{ subIndication, revocationStatus: 'revoked' }],
+        });
+    });
+
+    it.each([0, 1])('checks revocation %i seconds after signature proof', async offset => {
+        const revokedAt = new Date(date.getTime() + offset * 1000);
+        const pdf = await signPdf(createClassicPdf(), {
+            ...options(), level: 'B-LT',
+            revocationProvider: {
+                async collectValidationData(certs) {
+                    return { certs, crls: [], ocsps: [
+                        createSignedOcspResponse(pki, pki.rsaSignerCertPem, 'revoked', revokedAt),
+                        createSignedOcspResponse(pki, pki.tsaCertPem, 'good', date),
+                    ] };
+                },
+            },
+        });
+        const { report, lines } = await validate(pdf, false);
+        expect(lines).toEqual([
+            offset === 0 ? 'signature Signature1 PAdES_BASELINE_LT INDETERMINATE REVOKED_NO_POE true true' : approval('B-LT'),
+            signatureTime(), 'revocation OCSP true', 'revocation OCSP true',
+        ].sort());
+        expect(report.status).toBe(offset === 0 ? 'INDETERMINATE' : 'TOTAL_PASSED');
+    });
+
+    it('verifies a DSS-produced B-B signature', async () => {
+        writeFileSync(join(pki.dir, 'input.pdf'), createClassicPdf());
+        const key = createPrivateKey(pki.rsaSignerKeyPem).export({ type: 'pkcs8', format: 'der' });
+        writeFileSync(join(pki.dir, 'sample.pk8'), key, { mode: 0o600 });
+        await dss('sign', pki.dir);
+        const pdf = readFileSync(join(pki.dir, 'signed.pdf'));
+        const report = verifyPdf(pdf, { trustedCertificates: [pki.rootCertPem] });
+        expect(report.signatures[0]?.errors).toEqual([]);
+        expect(report.valid).toBe(true);
+        expect(report.status).toBe('TOTAL_PASSED');
+        expect(report.signatures).toHaveLength(1);
+        expect(report.overallLevel).toBe('B-B');
+    });
+});

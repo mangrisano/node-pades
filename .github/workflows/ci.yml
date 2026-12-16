@@ -37,3 +37,24 @@ jobs:
             - run: sudo apt-get install --yes --no-install-recommends poppler-utils
             - run: npm ci
             - run: npm run test:interop
+
+    dss:
+        runs-on: ubuntu-latest
+        timeout-minutes: 15
+        steps:
+            - uses: actions/checkout@v4
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: 22
+                  cache: npm
+            - uses: actions/setup-java@v5
+              with:
+                  distribution: temurin
+                  java-version: '21'
+            - run: npm ci
+            - run: npm run dss:setup
+            - run: npm run test:dss -- --reporter=default --reporter=json --outputFile.json=tests/dss/target/results.json
+            - name: Require the complete DSS matrix
+              run: |
+                  jq -e '.success and .numPassedTests >= 18 and .numPassedTests == .numTotalTests' \
+                      tests/dss/target/results.json
