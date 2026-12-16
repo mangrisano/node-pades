@@ -614,7 +614,7 @@ function verifyDocTimestampSignature(
         status: etsi.status,
         subIndication: etsi.subIndication,
         bestSignatureTime: tsRes.tstInfo?.genTime,
-        integrityValid: tsRes.valid || tsRes.failedCheck === 'signature',
+        integrityValid: tsRes.valid || tsRes.failedCheck === 'signature' || tsRes.failedCheck === 'policy',
         cryptoValid: tsRes.valid,
         coversWholeDocument: coverage.coversWholeDocument,
         essCertIdValid,

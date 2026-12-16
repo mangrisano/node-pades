@@ -164,7 +164,7 @@ describe('ETSI TS 119 102-2 V1.4.1', () => {
             pdf.write(encodeOid(OID.SHA1_WITH_RSA).toString('hex'), sig.contentsSpan![0] + 1 + offset * 2);
             const report = verifyPdf(pdf, { trustedCertificates: [pki.rootCertPem] });
             expect(report.signatures.at(-1)).toMatchObject({
-                valid: false, status: 'INDETERMINATE', subIndication: 'CRYPTO_CONSTRAINTS_FAILURE',
+                valid: false, integrityValid: true, status: 'INDETERMINATE', subIndication: 'CRYPTO_CONSTRAINTS_FAILURE',
             });
             const xml = formatValidationReportXml(report);
             validate(xml);
