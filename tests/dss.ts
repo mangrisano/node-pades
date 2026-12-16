@@ -47,7 +47,7 @@ describe('EU DSS offline validation', () => {
     afterAll(() => pki?.cleanup());
 
     async function validate(pdf: Buffer, externalCrl: boolean, trusted = true,
-        inspect?: { chain: 'chain' | 'tsa' | 'history'; validationDate: Date }) {
+        inspect?: { chain: 'chain' | 'tsa' | 'history' | 'next-update'; validationDate: Date }) {
         const file = join(pki.dir, 'sample.pdf');
         writeFileSync(file, pdf);
         const root = trusted ? 'root.crt' : 'untrusted.crt';
@@ -287,20 +287,23 @@ describe('EU DSS offline validation', () => {
         let first: TestPki;
         beforeAll(() => { first = createShortLivedTsa(pki); });
 
-        it.each([
+        const renewal = 48 * 3600;
+        const validation = renewal + 5;
+        it.each<{ inclusion: 'early' | 'late' | 'absent' | 'unsealed' | 'late-renewal'; issued: number; expires?: number }>([
             { inclusion: 'early', issued: 0 },
             { inclusion: 'late', issued: 0 },
             { inclusion: 'unsealed', issued: 0 },
             { inclusion: 'absent', issued: 0 },
-            { inclusion: 'late', issued: 15 },
-            { inclusion: 'late', issued: 25 },
+            { inclusion: 'late', issued: 15, expires: 60 },
+            { inclusion: 'late', issued: 25, expires: 60 },
             { inclusion: 'late-renewal', issued: 0 },
-        ])('historical TSA OCSP: $inclusion, issued at $issued seconds', async ({ inclusion, issued }) => {
+            ...[-1, 0, 1].map(delta => ({ inclusion: 'late' as const, issued: 0, expires: validation + delta })),
+        ])('historical TSA OCSP: %o', async scenario => {
+            const { inclusion, issued } = scenario;
             const start = Math.ceil(Date.now() / 1000) * 1000 + 5000;
             const at = (seconds: number) => new Date(start + seconds * 1000);
-            const renewal = 48 * 3600;
             const nextUpdate = 72 * 3600;
-            const oldNextUpdate = issued === 0 ? nextUpdate : 60;
+            const oldNextUpdate = scenario.expires ?? nextUpdate;
             const original = createMockTsaClient(first, { genTime: at(0), stepSeconds: 10 });
             const signer = createSignedOcspResponse(pki, pki.rsaSignerCertPem, 'good', at(0), at(nextUpdate));
             const current = createSignedOcspResponse(pki, pki.tsaCertPem, 'good', at(0), at(nextUpdate));
@@ -332,31 +335,17 @@ describe('EU DSS offline validation', () => {
                 ...(sealed ? evidence(current, old) : evidence(current)),
             });
             if (inclusion === 'unsealed') pdf = await addLtv(pdf, evidence(current, old));
-            const validationDate = at(renewal + 5);
+            const validationDate = at(validation);
             const { report, lines } = await validate(pdf, false, true, { chain: 'history', validationDate });
-            const basic = absent ? 'INDETERMINATE CERTIFICATE_CHAIN_GENERAL_FAILURE'
-                : 'INDETERMINATE OUT_OF_BOUNDS_NOT_REVOKED';
-            const archive = absent || lateRenewal ? basic : 'PASSED null';
-            const control = absent ? '-' : validationDate.getTime();
+            const strict = await validate(pdf, false, true, { chain: 'next-update', validationDate });
             const renewals = lateRenewal ? [renewal] : [20, renewal];
-            const best = lateRenewal ? renewal : absent ? 20 : 0;
-            expect(lines, createHash('sha256').update(pdf).digest('hex')).toEqual([
-                'policy IGNORE -',
+            const common = [
                 approval(absent ? 'B-T' : 'B-LTA'),
-                `best Signature1 ${at(best).getTime()}`,
                 'evidence Mario Rossi RSA OCSP GOOD -', 'evidence NodePades Test TSA OCSP GOOD -',
                 'revocation OCSP true', 'revocation OCSP true',
                 `freshness NodePades Test TSA ${start} ${at(nextUpdate).getTime()} PASSED null`,
-                ...(absent ? [] : [
-                    'evidence Short TSA OCSP GOOD -', 'revocation OCSP true',
-                    `freshness Short TSA ${at(issued).getTime()} ${at(oldNextUpdate).getTime()} PASSED null`,
-                ]),
                 `timestamp SIGNATURE_TIMESTAMP true true true 1 0 0 ${start}`,
                 `timestamp DOCUMENT_TIMESTAMP true true true 1 1 1 ${at(10).getTime()}`,
-                `validation SIGNATURE_TIMESTAMP ${start} ${basic}`,
-                `validation DOCUMENT_TIMESTAMP ${at(10).getTime()} ${basic}`,
-                `archive ${start} ${archive} ${control}`,
-                `archive ${at(10).getTime()} ${archive} ${control}`,
                 ...renewals.flatMap((offset, i) => {
                     const coversOld = offset === renewal ? sealed : inclusion === 'early';
                     const time = at(offset).getTime();
@@ -366,7 +355,30 @@ describe('EU DSS offline validation', () => {
                         `archive ${time} PASSED null -`,
                     ];
                 }),
-            ].sort());
+            ];
+            const digest = createHash('sha256').update(pdf).digest('hex');
+            for (const [policy, actual] of [['default', lines], ['nextUpdate', strict.lines]] as const) {
+                const stale = policy === 'nextUpdate' && oldNextUpdate <= validation;
+                const freshness = stale ? 'INDETERMINATE TRY_LATER' : 'PASSED null';
+                const basic = absent ? 'INDETERMINATE CERTIFICATE_CHAIN_GENERAL_FAILURE'
+                    : stale ? freshness : 'INDETERMINATE OUT_OF_BOUNDS_NOT_REVOKED';
+                const archive = absent || lateRenewal || stale ? basic : 'PASSED null';
+                const control = absent || stale ? '-' : validationDate.getTime();
+                const best = lateRenewal ? renewal : absent || stale ? 20 : 0;
+                expect(actual, `${policy} ${digest}`).toEqual([
+                    ...common,
+                    policy === 'default' ? 'policy IGNORE -' : 'policy - FAIL',
+                    `best Signature1 ${at(best).getTime()}`,
+                    ...(absent ? [] : [
+                        'evidence Short TSA OCSP GOOD -', 'revocation OCSP true',
+                        `freshness Short TSA ${at(issued).getTime()} ${at(oldNextUpdate).getTime()} ${freshness}`,
+                    ]),
+                    `validation SIGNATURE_TIMESTAMP ${start} ${basic}`,
+                    `validation DOCUMENT_TIMESTAMP ${at(10).getTime()} ${basic}`,
+                    `archive ${start} ${archive} ${control}`,
+                    `archive ${at(10).getTime()} ${archive} ${control}`,
+                ].sort());
+            }
             expect(report).toMatchObject({
                 status: 'INDETERMINATE',
                 signatures: [
