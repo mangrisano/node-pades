@@ -1310,7 +1310,8 @@ function verifyRevocationAcrossChain(
         if (!rev && !targetCert.hasOcspNoCheck) {
             allChainCovered = false;
         }
-        if (rev?.nextUpdate && refDate.getTime() > rev.nextUpdate.getTime()) {
+        // RFC 6960 §3.2(6): OCSP nextUpdate must be strictly later than the reference time.
+        if (rev?.nextUpdate && (rev.source === 'ocsp' ? refDate >= rev.nextUpdate : refDate > rev.nextUpdate)) {
             hasStaleEvidence = true;
             warnings.push(
                 `Revocation evidence (${rev.source.toUpperCase()}) for "${targetCert.subject}" expired at ${rev.nextUpdate.toISOString()}`,

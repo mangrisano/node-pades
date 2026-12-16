@@ -57,7 +57,7 @@ jobs:
             - run: npm ci
             - run: npm run dss:setup
             - run: npm run test:dss -- --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/results.json"
-            - run: jq -se --argjson minimum 53 -f tests/require-passed.jq "$RUNNER_TEMP/results.json"
+            - run: jq -se --argjson minimum 54 -f tests/require-passed.jq "$RUNNER_TEMP/results.json"
 
     verapdf:
         runs-on: ubuntu-latest
