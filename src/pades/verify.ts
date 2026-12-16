@@ -187,7 +187,7 @@ export function verifyPdf(pdf: Buffer, options: VerifyPdfOptions = {}): Verifica
             ctx,
             item.sig,
             item.coverage,
-            subsequentDocTsPoe?.genTime,
+            subsequentDocTsPoe,
             item.errors,
             item.warnings,
         );
@@ -445,7 +445,7 @@ function verifyDocTimestampSignature(
     ctx: VerificationContext,
     sig: ExtractedPdfSignature,
     coverage: ByteRangeCheckResult,
-    subsequentDocTsPoe: Date | undefined,
+    subsequentDocTsPoe: ParsedTstInfo | undefined,
     errors: string[],
     warnings: string[],
 ): { detail: SignatureVerificationDetail; info?: ParsedTstInfo } {
@@ -490,7 +490,7 @@ function verifyDocTimestampSignature(
     if (tsRes.tsaCert) {
         // Verify both that tstInfo.genTime falls within the TSA cert validity window AND that the TSA cert
         // is valid at validationDate / subsequent DocTimeStamp POE / now (ETSI EN 319 102-1 §5.5.4)
-        const refDate = ctx.options.validationDate ?? subsequentDocTsPoe ?? ctx.now;
+        const refDate = ctx.options.validationDate ?? subsequentDocTsPoe?.genTime ?? ctx.now;
         signerCertInfo = buildCertInfo(tsRes.tsaCert, refDate);
         checkCertificateTimeWindow(
             signerCertInfo,
@@ -544,6 +544,7 @@ function verifyDocTimestampSignature(
                 warnings,
                 verifiedTsaChain,
                 'TSA certificate',
+                ctx.options.validationDate ? undefined : subsequentDocTsPoe,
             );
             tsaAllChainRevocationCovered = tsaRev.allChainCovered;
             tsaHasStaleRevocation = tsaRev.hasStaleEvidence;
@@ -718,7 +719,7 @@ function verifyCmsPadesSignature(
                 ctx,
                 cms.signerInfo.contentTimestampTokenDer,
                 coverage.signedBytes,
-                subsequentDocTsPoe,
+                docProof,
                 errors,
                 warnings,
                 'Content timestamp',
@@ -806,7 +807,7 @@ function verifyCmsPadesSignature(
                 ctx,
                 cms.signerInfo.signatureTimestampTokenDer,
                 cms.signerInfo.signatureValue,
-                subsequentDocTsPoe,
+                docProof,
                 errors,
                 warnings,
             );
@@ -831,7 +832,7 @@ function verifyCmsPadesSignature(
                     ctx,
                     vriTsDer,
                     cms.signerInfo.signatureValue,
-                    subsequentDocTsPoe,
+                    docProof,
                     vriErrors,
                     warnings,
                     'VRI timestamp',
@@ -1068,7 +1069,7 @@ function verifyEmbeddedSignatureTimestamp(
     ctx: VerificationContext,
     tokenDer: Buffer,
     expectedData: Buffer,
-    subsequentDocTsPoe: Date | undefined,
+    subsequentDocTsPoe: ParsedTstInfo | undefined,
     errors: string[],
     warnings: string[],
     label = 'Signature timestamp',
@@ -1103,7 +1104,7 @@ function verifyEmbeddedSignatureTimestamp(
     }
     if (tsValid && tsRes.tsaCert) {
         // ETSI EN 319 102-1 §5.5.4: verify both genTime inside TSA cert window AND validity at validationDate/POE/now
-        const tsRefDate = ctx.options.validationDate ?? subsequentDocTsPoe ?? ctx.now;
+        const tsRefDate = ctx.options.validationDate ?? subsequentDocTsPoe?.genTime ?? ctx.now;
         const tsaInfo = buildCertInfo(tsRes.tsaCert, tsRefDate);
         const tsaWindowOk = checkCertificateTimeWindow(
             tsaInfo,
@@ -1159,6 +1160,7 @@ function verifyEmbeddedSignatureTimestamp(
                 warnings,
                 tsaChain,
                 'TSA certificate',
+                ctx.options.validationDate ? undefined : subsequentDocTsPoe,
             );
             caRevoked = tsaRev.caRevoked;
             tsaRevocationCovered = tsaRev.allChainCovered;
@@ -1198,7 +1200,7 @@ function verifyRevocationAcrossChain(
     warnings: string[],
     verifiedChain?: ParsedCertificate[],
     leafLabel = 'Signer certificate',
-    signerPoe?: ParsedTstInfo,
+    timeProof?: ParsedTstInfo,
 ): {
     leafRevocation?: RevocationCheckResult;
     allChainCovered: boolean;
@@ -1240,13 +1242,14 @@ function verifyRevocationAcrossChain(
                 rev.revocationReason === 'keyCompromise' ||
                 rev.revocationReason === 'cACompromise' ||
                 rev.revocationReason === 'aACompromise';
-            // §5.5.4: an earlier signature proof can resolve leaf revocation, not evidence freshness.
-            const proof = cIdx === 0 && verifiedChain && signerPoe && signerPoe.genTime <= refDate
-                ? signerPoe : undefined;
+            // Preserve the reference proof for the whole chain. An earlier proof can also
+            // resolve signer revocation at a later explicit validation date (§5.5.4).
+            const proof = timeProof && (timeProof.genTime.getTime() === refDate.getTime() ||
+                (cIdx === 0 && verifiedChain && timeProof.genTime < refDate)) ? timeProof : undefined;
             const margin = proof?.accuracyMicros ?? 0n;
             const cutoff = proof?.genTime ?? refDate;
             const revokedAfterSigning = rev.revocationTime !== undefined &&
-                (!proof || (cutoff >= leaf.validFrom && compareTimes(proof, { genTime: leaf.validTo }, margin) < 0)) &&
+                (!proof || (cutoff >= targetCert.validFrom && compareTimes(proof, { genTime: targetCert.validTo }, margin) < 0)) &&
                 compareTimes(proof ?? { genTime: refDate }, {
                     genTime: rev.revocationTime, subMillis: rev.revocationSubMillis,
                 }, margin) < 0;
