@@ -1,10 +1,15 @@
 import eu.europa.esig.dss.enumerations.Context;
 import eu.europa.esig.dss.enumerations.DigestAlgorithm;
+import eu.europa.esig.dss.enumerations.Level;
 import eu.europa.esig.dss.enumerations.SignatureAlgorithm;
 import eu.europa.esig.dss.enumerations.SignatureLevel;
 import eu.europa.esig.dss.enumerations.SubContext;
 import eu.europa.esig.dss.i18n.I18nProvider;
 import eu.europa.esig.dss.model.FileDocument;
+import eu.europa.esig.dss.model.policy.ValidationPolicy;
+import eu.europa.esig.dss.policy.EtsiValidationPolicy;
+import eu.europa.esig.dss.policy.ValidationPolicyFacade;
+import eu.europa.esig.dss.policy.jaxb.LevelConstraint;
 import eu.europa.esig.dss.model.SignatureValue;
 import eu.europa.esig.dss.pades.PAdESSignatureParameters;
 import eu.europa.esig.dss.pades.signature.PAdESService;
@@ -34,7 +39,8 @@ public class DssInterop {
         var roots = new CommonTrustedCertificateSource();
         roots.addCertificate(DSSUtils.loadCertificate(new File(args[1])));
         verifier.setTrustedCertSources(roots);
-        boolean history = args.length == 4 && args[3].equals("--history");
+        boolean enforceNextUpdate = args.length == 4 && args[3].equals("--next-update");
+        boolean history = enforceNextUpdate || (args.length == 4 && args[3].equals("--history"));
         boolean inspectTsa = history || (args.length == 4 && args[3].equals("--tsa"));
         boolean inspectChain = inspectTsa || (args.length == 4 && args[3].equals("--chain"));
         if (args.length == 4 && !inspectChain) {
@@ -44,11 +50,11 @@ public class DssInterop {
         validator.setCertificateVerifier(verifier);
         var validationTime = new Date(Long.parseLong(args[2]));
         validator.setValidationTime(validationTime);
-        var reports = validator.validateDocument();
+        var policy = history ? historyPolicy(enforceNextUpdate) : null;
+        var reports = history ? validator.validateDocument(policy) : validator.validateDocument();
         var simple = reports.getSimpleReport();
         var diagnostic = reports.getDiagnosticData();
         if (history) {
-            var policy = ValidationPolicyLoader.fromDefaultValidationPolicy().create();
             var age = policy.getRevocationFreshnessConstraint(Context.TIMESTAMP, SubContext.SIGNING_CERT);
             var next = policy.getRevocationFreshnessNextUpdateConstraint(Context.TIMESTAMP, SubContext.SIGNING_CERT);
             System.out.printf("policy %s %s%n", age == null ? "-" : age.getLevel(), next == null ? "-" : next.getLevel());
@@ -106,6 +112,20 @@ public class DssInterop {
 
         for (var rev : diagnostic.getAllRevocationData()) {
             System.out.printf("revocation %s %s%n", rev.getRevocationType(), rev.isSignatureValid());
+        }
+    }
+
+    private static ValidationPolicy historyPolicy(boolean enforceNextUpdate) throws Exception {
+        if (!enforceNextUpdate) return ValidationPolicyLoader.fromDefaultValidationPolicy().create();
+        try (var xml = DssInterop.class.getResourceAsStream("/policy/constraint.xml")) {
+            var constraints = ValidationPolicyFacade.newFacade().unmarshall(xml);
+            var rule = new LevelConstraint();
+            rule.setLevel(Level.FAIL);
+            var tsa = constraints.getTimestamp().getBasicSignatureConstraints().getSigningCertificate();
+            // DSS selects the nextUpdate rule only when the fixed-age rule is absent, not IGNORE.
+            tsa.setRevocationFreshness(null);
+            tsa.setRevocationFreshnessNextUpdate(rule);
+            return ValidationPolicyLoader.fromValidationPolicy(new EtsiValidationPolicy(constraints)).create();
         }
     }
 
