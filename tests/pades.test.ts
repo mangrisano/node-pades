@@ -1172,6 +1172,20 @@ describe('node-pades', () => {
         expect(extractDictEntry(extensions(pdf)!, 'ADBE')).toContain('/ExtensionLevel 8');
     });
 
+    it('accepts a leading PDF comment in an indirect extension dictionary', async () => {
+        const doc = await PDFDocument.create();
+        doc.addPage();
+        const ref = doc.context.register(doc.context.obj({ Pad: 1, ESIC: { BaseVersion: '1.7', ExtensionLevel: 2 } }));
+        doc.catalog.set(PDFName.of('Extensions'), ref);
+        const pdf = Buffer.from(await doc.save({ useObjectStreams: false }));
+        const marker = `${ref.objectNumber} 0 obj\n<<\n/Pad 1\n`;
+        const offset = pdf.indexOf(marker);
+        expect(offset).toBeGreaterThan(0);
+        pdf.write(`${ref.objectNumber} 0 obj\n% note\n<<\n`, offset, 'latin1');
+        const signed = await signPdf(pdf, { signer: baselineSigner() });
+        expect(verifyPdf(signed, { trustedCertificates: [pki.rootCertPem] }).valid).toBe(true);
+    });
+
     it('rejects malformed extension data instead of discarding existing declarations', async () => {
         const doc = await PDFDocument.create();
         doc.addPage();
@@ -2566,7 +2580,9 @@ keyUsage = critical, nonRepudiation
         const origVriBody = bbWithLtv
             .subarray(vriPos + vriObjMarker.length, bbWithLtv.indexOf(Buffer.from('\nendobj', 'latin1'), tuIdx))
             .toString('latin1');
-        const updatedVriBody = setDictEntry(origVriBody, 'TS', `${certStreamRef.objNum} 0 R`);
+        const updatedVriBody = setDictEntry(
+            origVriBody.replace(/\/TU\s*\([^)]*\)/, '/Type /VRI'), 'TS', `${certStreamRef.objNum} 0 R`,
+        );
         const newObjOffset = bbWithLtv.length + 1;
         const incBody = `\n${vriEntryRef!.objNum} 0 obj\n${updatedVriBody}\nendobj\n`;
         const xrefOff = bbWithLtv.length + incBody.length;
@@ -2579,6 +2595,12 @@ keyUsage = critical, nonRepudiation
         expect(badVriTsRes.valid).toBe(true);
         expect(badVriTsRes.signatures[0]!.detectedLevel).toBe('B-B');
         expect(badVriTsRes.signatures[0]!.warnings.some((w) => w.includes('Optional /VRI /TS ignored'))).toBe(true);
+        const refreshed = parsePdfDocument(await addLtv(pdfWithBadVriTs, { revocationProvider }));
+        const vri = extractDssInfo(refreshed);
+        const entry = resolveValue(refreshed, extractDictEntry(vri.vriDictRaw!, vriDss.vriKeys[0]!))!;
+        expect(extractDictEntry(entry, 'TS')).toBe(`${certStreamRef.objNum} 0 R`);
+        expect(extractDictEntry(entry, 'Type')).toBe('/VRI');
+        expect(extractDictEntry(entry, 'TU')).toBeUndefined();
     });
 
     it('provides ready-to-use createPemSigner (RSA, RSA-PSS, ECDSA, encrypted key, mismatch guard) and ETSI TS 119 102-2 XML validation report', async () => {

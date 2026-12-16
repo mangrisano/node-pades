@@ -26,7 +26,7 @@ import {
     type PdfRef,
 } from './parser.js';
 import { detectPdfAInfo } from './pdfa.js';
-import { decodePdfName, hasDuplicateDictKeys } from './dict.js';
+import { decodePdfName, findDictStart, hasDuplicateDictKeys } from './dict.js';
 
 const BYTERANGE_PLACEHOLDER = '[0 0000000000 0000000000 0000000000]';
 
@@ -640,7 +640,7 @@ export function appendDssIncrementalUpdate(
     const allOcspRefs = mergeUniqueRefs(existingDss.ocspsRefs, existingOcspObjNums, bundle.ocsps);
     const allCrlRefs = mergeUniqueRefs(existingDss.crlsRefs, existingCrlObjNums, bundle.crls);
 
-    // Build /VRI entries (merging with existing VRI entries on renewal and adding /TU per ETSI EN 319 142-1)
+    // Retain existing VRI time-stamps instead of adding a second time source.
     let vriDictStr = existingDss.vriDictRaw ?? '<< >>';
     const tuDateStr = formatPdfDate(new Date());
     for (const vri of vriEntries) {
@@ -678,10 +678,13 @@ export function appendDssIncrementalUpdate(
         const vriCrls = mergeVriRefs(existingVriCrls, vri.crls);
 
         const vriFields: string[] = [];
+        const type = existingVriEntryBody && extractDictEntry(existingVriEntryBody, 'Type');
+        const timestamp = existingVriEntryBody && extractDictEntry(existingVriEntryBody, 'TS');
+        if (type) vriFields.push(`/Type ${type}`);
         if (vriCerts.length > 0) vriFields.push(`/Cert [${vriCerts.join(' ')}]`);
         if (vriOcsps.length > 0) vriFields.push(`/OCSP [${vriOcsps.join(' ')}]`);
         if (vriCrls.length > 0) vriFields.push(`/CRL [${vriCrls.join(' ')}]`);
-        vriFields.push(`/TU ${tuDateStr}`);
+        vriFields.push(timestamp && timestamp !== 'null' ? `/TS ${timestamp}` : `/TU ${tuDateStr}`);
 
         const vriEntryObjNum = allocateObjNum();
         newObjects.push({
@@ -747,7 +750,7 @@ function extensionDictionary(doc: ParsedPdfDocument, parent: string, key: string
     if (raw === undefined) return undefined;
     const dict = resolveValue(doc, raw)?.trim();
     if (dict === 'null') return undefined;
-    if (!dict?.startsWith('<<') || hasDuplicateDictKeys(dict)) {
+    if (!dict || findDictStart(dict) < 0 || hasDuplicateDictKeys(dict)) {
         throw new PadesError(`Invalid PDF /${key} dictionary`, { code: 'INVALID_PDF' });
     }
     return dict;
