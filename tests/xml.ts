@@ -170,6 +170,14 @@ describe('ETSI TS 119 102-2 V1.4.1', () => {
             validate(xml);
             checkStatus(xml, report);
             expect(xpath(xml, `count(${signatures}[last()]//*[text()="urn:node-pades:constraint:cryptographic-verification"])`)).toBe('0');
+            const index = pdf.indexOf('Hello PAdES!');
+            expect(index).toBeGreaterThan(0);
+            pdf.write('J', index);
+            const modified = verifyPdf(pdf, { trustedCertificates: [pki.rootCertPem] });
+            expect(modified.signatures.at(-1)).toMatchObject({
+                valid: false, integrityValid: false, status: 'TOTAL_FAILED', subIndication: 'HASH_FAILURE',
+            });
+            checkStatus(formatValidationReportXml(modified), modified);
         }
     });
 
