@@ -350,7 +350,7 @@ describe('EU DSS offline validation', () => {
             const at = (seconds: number) => new Date(start + seconds * 1000);
             const nextUpdate = 72 * 3600;
             const oldNextUpdate = scenario.expires ?? nextUpdate;
-            const original = createMockTsaClient(first, { genTime: at(0), stepSeconds: 10 });
+            const original = createMockTsaClient(first, { genTime: at(0), stepSeconds: 10, accuracySeconds: 1 });
             const signer = createSignedOcspResponse(pki, pki.rsaSignerCertPem, 'good', at(0), at(nextUpdate));
             const current = createSignedOcspResponse(pki, pki.tsaCertPem, 'good', at(0), at(nextUpdate));
             const old = createSignedOcspResponse(pki, first.tsaCertPem, 'good', at(issued), at(oldNextUpdate));
@@ -370,14 +370,14 @@ describe('EU DSS offline validation', () => {
             const lateRenewal = inclusion === 'late-renewal';
             if (!lateRenewal) {
                 pdf = await extendLta(pdf, {
-                    tsa: createMockTsaClient(pki, { genTime: at(20) }),
+                    tsa: createMockTsaClient(pki, { genTime: at(20), accuracySeconds: 1 }),
                     ...(inclusion === 'early' ? evidence(current, old) : evidence(current)),
                 });
             }
             const absent = inclusion === 'absent';
             const sealed = !absent && inclusion !== 'unsealed';
             pdf = await extendLta(pdf, {
-                tsa: createMockTsaClient(pki, { genTime: at(renewal) }),
+                tsa: createMockTsaClient(pki, { genTime: at(renewal), accuracySeconds: 1 }),
                 ...(sealed ? evidence(current, old) : evidence(current)),
             });
             if (inclusion === 'unsealed') pdf = await addLtv(pdf, evidence(current, old));
@@ -444,7 +444,7 @@ describe('EU DSS offline validation', () => {
         it.each(['complete', 'missing', 'expired', 'modified'])('checks two renewals: %s', async scenario => {
             const start = Math.ceil(Date.now() / 1000) * 1000 + 5000;
             const at = (seconds: number) => new Date(start + seconds * 1000);
-            const original = createMockTsaClient(first, { genTime: at(0), stepSeconds: 10 });
+            const original = createMockTsaClient(first, { genTime: at(0), stepSeconds: 10, accuracySeconds: 1 });
             const evidence = [pki.rsaSignerCertPem, first.tsaCertPem, pki.tsaCertPem].map(cert =>
                 createSignedOcspResponse(pki, cert, 'good', at(0), at(259200)));
             const provider = (includeNew: boolean) => ({
@@ -467,7 +467,7 @@ describe('EU DSS offline validation', () => {
                 const previous = pdf;
                 if (index > 0) {
                     pdf = await extendLta(previous, {
-                        tsa: createMockTsaClient(pki, { genTime: at(seconds) }),
+                        tsa: createMockTsaClient(pki, { genTime: at(seconds), accuracySeconds: 1 }),
                         revocationProvider: provider(hasNewEvidence),
                     });
                     expect(pdf.subarray(0, previous.length).equals(previous)).toBe(true);

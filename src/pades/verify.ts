@@ -95,6 +95,11 @@ function getTrustAnchorsForRole(
     return [...map.values()];
 }
 
+interface CoveringProofs {
+    earliest?: ParsedTstInfo;
+    all: ParsedTstInfo[];
+}
+
 interface ByteRangeCheckResult {
     byteRangeGapValid: boolean;
     coversWholeDocument: boolean;
@@ -169,26 +174,26 @@ export function verifyPdf(pdf: Buffer, options: VerifyPdfOptions = {}): Verifica
     const details = new Array<SignatureVerificationDetail>(extracted.length);
     const trustedDocTsPoes: Array<{ coveredPrefix: number; info: ParsedTstInfo }> = [];
 
-    const findEarliestTrustedPoeAfter = (sigBrEnd: number): ParsedTstInfo | undefined => {
-        let earliest: ParsedTstInfo | undefined;
+    const coveringProofs = (sigBrEnd: number): CoveringProofs => {
+        const proofs: CoveringProofs = { all: [] };
         for (const poe of trustedDocTsPoes) {
             if (poe.coveredPrefix >= sigBrEnd) {
-                earliest = earliestProof(earliest, poe.info);
+                proofs.all.push(poe.info);
+                proofs.earliest = earliestProof(proofs.earliest, poe.info);
             }
         }
-        return earliest;
+        return proofs;
     };
 
     for (let idx = extracted.length - 1; idx >= 0; idx--) {
         const item = perSigPre[idx]!;
         if (!item.isDocTimestamp) continue;
         const sigBrEnd = item.sig.byteRange[2] + item.sig.byteRange[3];
-        const subsequentDocTsPoe = findEarliestTrustedPoeAfter(sigBrEnd);
         const { detail, info } = verifyDocTimestampSignature(
             ctx,
             item.sig,
             item.coverage,
-            subsequentDocTsPoe,
+            coveringProofs(sigBrEnd),
             item.errors,
             item.warnings,
         );
@@ -205,12 +210,11 @@ export function verifyPdf(pdf: Buffer, options: VerifyPdfOptions = {}): Verifica
         const item = perSigPre[idx]!;
         if (item.isDocTimestamp) continue;
         const sigBrEnd = item.sig.byteRange[2] + item.sig.byteRange[3];
-        const subsequentDocTsPoe = findEarliestTrustedPoeAfter(sigBrEnd);
         details[idx] = verifyCmsPadesSignature(
             ctx,
             item.sig,
             item.coverage,
-            subsequentDocTsPoe,
+            coveringProofs(sigBrEnd),
             item.errors,
             item.warnings,
         );
@@ -448,30 +452,38 @@ function canRecoverTsaExpiry(
     ctx: VerificationContext,
     cert: ParsedCertificate,
     token: ParsedTstInfo | undefined,
-    proof: ParsedTstInfo | undefined,
+    proofs: CoveringProofs,
 ): boolean {
     const { validationDate, requireRevocationData, allowExpiredCertificates, allowWeakAlgorithms } = ctx.options;
     if (!validationDate || !requireRevocationData || allowExpiredCertificates || allowWeakAlgorithms ||
-        !token || !proof || validationDate <= cert.validTo) return false;
+        token?.accuracyMicros === undefined || validationDate <= cert.validTo) return false;
 
-    const accuracy = token.accuracyMicros ?? 0n;
-    const margin = proof.accuracyMicros ?? 0n;
-    if (compareTimes(token, { genTime: cert.validFrom }, -accuracy) < 0 ||
-        compareTimes(token, proof, accuracy + margin) >= 0 ||
-        compareTimes(proof, { genTime: cert.validTo }, margin) >= 0) return false;
+    const accuracy = token.accuracyMicros;
+    if (compareTimes(token, { genTime: cert.validFrom }, -accuracy) < 0) return false;
+    // The earliest covering timestamp can overlap the token even when a later renewal qualifies.
+    const proof = proofs.all.find(candidate => candidate.accuracyMicros !== undefined &&
+        compareTimes(token, candidate, accuracy + candidate.accuracyMicros) < 0 &&
+        compareTimes(candidate, { genTime: cert.validTo }, candidate.accuracyMicros) < 0);
+    if (!proof) return false;
 
-    const issuer = ctx.explicitTrustAnchors.find(anchor =>
-        anchor.fingerprint256 !== cert.fingerprint256 &&
-        cert.x509.checkIssued(anchor.x509) && cert.x509.verify(anchor.x509.publicKey));
-    if (!issuer || compareTimes(token, { genTime: issuer.validFrom }, -accuracy) < 0 ||
-        issuer.validTo < validationDate ||
-        !verifyCertChain(cert, [], [issuer], proof.genTime)) return false;
+    return ctx.explicitTrustAnchors.some(issuer => {
+        if (issuer.fingerprint256 === cert.fingerprint256 || issuer.validTo < validationDate ||
+            compareTimes(token, { genTime: issuer.validFrom }, -accuracy) < 0 ||
+            !verifyCertChain(cert, [], [issuer], proof.genTime)) return false;
 
-    const rev = checkCertificateRevocation(cert, [issuer], ctx.dssStreams.ocsps, ctx.dssStreams.crls);
-    return rev?.source === 'ocsp' && rev.status === 'good' && !rev.responderCert &&
-        !!rev.thisUpdate && !!rev.producedAt && !!rev.nextUpdate &&
-        rev.thisUpdate >= issuer.validFrom && rev.thisUpdate >= cert.validFrom && rev.thisUpdate <= cert.validTo &&
-        rev.thisUpdate <= rev.producedAt && rev.producedAt < validationDate && validationDate < rev.nextUpdate;
+        let covered = false;
+        for (const ocsp of ctx.dssStreams.ocsps) {
+            const rev = verifyOcspForCertificate(ocsp, cert, issuer);
+            if (!rev?.signatureValid) continue;
+            if (rev.status === 'revoked') return false;
+            if (rev.status === 'good' && !rev.responderCert && rev.thisUpdate && rev.producedAt && rev.nextUpdate &&
+                rev.thisUpdate >= issuer.validFrom && rev.thisUpdate >= cert.validFrom && rev.thisUpdate <= cert.validTo &&
+                rev.thisUpdate <= rev.producedAt && rev.producedAt < validationDate && validationDate < rev.nextUpdate) {
+                covered = true;
+            }
+        }
+        return covered;
+    });
 }
 
 type ReportEvidence = NonNullable<SignatureVerificationDetail['reportEvidence']>;
@@ -494,7 +506,7 @@ function verifyDocTimestampSignature(
     ctx: VerificationContext,
     sig: ExtractedPdfSignature,
     coverage: ByteRangeCheckResult,
-    subsequentDocTsPoe: ParsedTstInfo | undefined,
+    proofs: CoveringProofs,
     errors: string[],
     warnings: string[],
 ): { detail: SignatureVerificationDetail; info?: ParsedTstInfo } {
@@ -540,13 +552,14 @@ function verifyDocTimestampSignature(
     let tsaCaRevoked = false;
     let essCertIdValid = false;
     if (tsRes.tsaCert) {
+        const subsequentDocTsPoe = proofs.earliest;
         const refDate = ctx.options.validationDate ?? subsequentDocTsPoe?.genTime ?? ctx.now;
         signerCertInfo = buildCertInfo(tsRes.tsaCert, refDate);
         checkCertificateTimeWindow(
             signerCertInfo,
             'TSA',
             Boolean(ctx.options.allowExpiredCertificates) ||
-                (tsRes.valid && canRecoverTsaExpiry(ctx, tsRes.tsaCert, tsRes.tstInfo, subsequentDocTsPoe)),
+                (tsRes.valid && canRecoverTsaExpiry(ctx, tsRes.tsaCert, tsRes.tstInfo, proofs)),
             errors,
             warnings,
         );
@@ -663,10 +676,11 @@ function verifyCmsPadesSignature(
     ctx: VerificationContext,
     sig: ExtractedPdfSignature,
     coverage: ByteRangeCheckResult,
-    docProof: ParsedTstInfo | undefined,
+    proofs: CoveringProofs,
     errors: string[],
     warnings: string[],
 ): SignatureVerificationDetail {
+    const docProof = proofs.earliest;
     const subsequentDocTsPoe = docProof?.genTime;
     let integrityValid = false;
     let digestMismatch = false;
@@ -793,7 +807,7 @@ function verifyCmsPadesSignature(
                 ctx,
                 cms.signerInfo.contentTimestampTokenDer,
                 coverage.signedBytes,
-                docProof,
+                proofs,
                 errors,
                 warnings,
                 'Content timestamp',
@@ -890,7 +904,7 @@ function verifyCmsPadesSignature(
                 ctx,
                 cms.signerInfo.signatureTimestampTokenDer,
                 cms.signerInfo.signatureValue,
-                docProof,
+                proofs,
                 errors,
                 warnings,
             );
@@ -917,7 +931,7 @@ function verifyCmsPadesSignature(
                     ctx,
                     vriTsDer,
                     cms.signerInfo.signatureValue,
-                    docProof,
+                    proofs,
                     vriErrors,
                     warnings,
                     'VRI timestamp',
@@ -1166,7 +1180,7 @@ function verifyEmbeddedSignatureTimestamp(
     ctx: VerificationContext,
     tokenDer: Buffer,
     expectedData: Buffer,
-    subsequentDocTsPoe: ParsedTstInfo | undefined,
+    proofs: CoveringProofs,
     errors: string[],
     warnings: string[],
     label = 'Signature timestamp',
@@ -1203,13 +1217,14 @@ function verifyEmbeddedSignatureTimestamp(
         }
     }
     if (tsValid && tsRes.tsaCert) {
+        const subsequentDocTsPoe = proofs.earliest;
         const tsRefDate = ctx.options.validationDate ?? subsequentDocTsPoe?.genTime ?? ctx.now;
         const tsaInfo = buildCertInfo(tsRes.tsaCert, tsRefDate);
         const tsaWindowOk = checkCertificateTimeWindow(
             tsaInfo,
             `${label} TSA`,
             Boolean(ctx.options.allowExpiredCertificates) ||
-                canRecoverTsaExpiry(ctx, tsRes.tsaCert, tsRes.tstInfo, subsequentDocTsPoe),
+                canRecoverTsaExpiry(ctx, tsRes.tsaCert, tsRes.tstInfo, proofs),
             errors,
             warnings,
         );

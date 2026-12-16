@@ -623,10 +623,10 @@ describe('node-pades', () => {
             signer: createAsyncTestSigner({
                 certPem: pki.rsaSignerCertPem, keyPem: pki.rsaSignerKeyPem, chainPems: [pki.rootCertPem],
             }),
-            level: 'B-T', tsa: createMockTsaClient(first, { genTime: start }),
+            level: 'B-T', tsa: createMockTsaClient(first, { genTime: start, accuracySeconds: 1 }),
         });
-        const renew = async (time: number, old: Buffer, renewalExpiry = nextUpdate) => extendLta(signed, {
-            tsa: createMockTsaClient(pki, { genTime: new Date(time), accuracySeconds: 1 }),
+        const renew = async (time: number, old: Buffer, renewalExpiry = nextUpdate, accuracySeconds?: number) => extendLta(signed, {
+            tsa: createMockTsaClient(pki, { genTime: new Date(time), accuracySeconds }),
             revocationProvider: {
                 async collectValidationData(certs) {
                     return { certs, crls: [], ocsps: [
@@ -638,11 +638,19 @@ describe('node-pades', () => {
             },
         });
         const good = createSignedOcspResponse(pki, first.tsaCertPem, 'good', start, nextUpdate);
-        const recovered = verifyPdf(await renew(expiry - 2000, good), options);
+        const recovered = verifyPdf(await renew(expiry - 2000, good, nextUpdate, 1), options);
         expect(recovered.status).toBe('TOTAL_PASSED');
         expect(recovered.signatures[0]?.bestSignatureTime).toEqual(start);
         expect(formatValidationReportXml(recovered)).toContain(`<vr:POETime>${start.toISOString()}</vr:POETime>`);
-        const staleRenewal = verifyPdf(await renew(expiry - 2000, good, validationDate), options);
+        const unbounded = verifyPdf(await renew(expiry - 2000, good), options);
+        expect(unbounded.signatures[0]?.timestamp?.valid).toBe(false);
+        const overlap = await renew(start.getTime() + 1000, good, nextUpdate, 1);
+        expect(verifyPdf(overlap, options).signatures[0]?.timestamp?.valid).toBe(false);
+        const second = await addDocTimestamp(overlap, {
+            tsa: createMockTsaClient(pki, { genTime: new Date(start.getTime() + 5000), accuracySeconds: 1 }),
+        });
+        expect(verifyPdf(second, options).signatures[0]?.bestSignatureTime).toEqual(start);
+        const staleRenewal = verifyPdf(await renew(expiry - 2000, good, validationDate, 1), options);
         expect(staleRenewal.signatures[1]?.subIndication).toBe('REVOCATION_OUT_OF_BOUNDS_NO_POE');
         expect(staleRenewal.signatures[0]?.bestSignatureTime).toBeUndefined();
         expect(staleRenewal.signatures[0]?.timestamp?.valid).toBe(false);
@@ -653,7 +661,7 @@ describe('node-pades', () => {
             [expiry - 2000, createSignedOcspResponse(pki, first.tsaCertPem, 'good', start)],
             [expiry - 2000, createSignedOcspResponse(pki, first.tsaCertPem, 'good', new Date(expiry + 61000), nextUpdate)],
         ] as const) {
-            const result = verifyPdf(await renew(time, response), options);
+            const result = verifyPdf(await renew(time, response, nextUpdate, 1), options);
             expect(result.signatures[0]?.status).toBe('INDETERMINATE');
             expect(result.signatures[0]?.timestamp?.valid).toBe(false);
             expect(result.signatures[1]?.status).toBe('TOTAL_PASSED');
