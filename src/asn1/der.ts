@@ -357,6 +357,10 @@ function parseTimezoneOffsetMs(tz: string): number {
     return -sign * (hours * 60 + minutes) * 60_000;
 }
 
+export function subMillisDigits(node: DerNode): string | undefined {
+    return /\.(\d+)/.exec(node.content.toString('ascii'))?.[1]?.slice(3);
+}
+
 export function decodeTime(node: DerNode): Date {
     const str = node.content.toString('ascii');
     if (node.tag === TAG.UTC_TIME) {

@@ -529,6 +529,36 @@ describe('node-pades', () => {
     });
 
     it.each([
+        [-1, { fraction: '0001' }, 'TOTAL_FAILED', 'REVOKED'],
+        [-2, { accuracySeconds: 2 }, 'INDETERMINATE', 'REVOKED_NO_POE'],
+        [1, { accuracySeconds: 2 }, 'INDETERMINATE', 'REVOKED_NO_POE'],
+    ] as const)('respects timestamp bounds for revocation offset %i with %j', async (offset, bounds, status, subIndication) => {
+        const time = new Date(Math.ceil(Date.now() / 1000) * 1000 + 3000);
+        const pdf = await signPdf(classicPdf, {
+            signer: createAsyncTestSigner({
+                certPem: pki.rsaSignerCertPem, keyPem: pki.rsaSignerKeyPem, chainPems: [pki.rootCertPem],
+            }),
+            level: 'B-LT',
+            includeContentTimestamp: true,
+            tsa: createMockTsaClient(pki, {
+                genTime: new Date(time.getTime() - 1000), stepSeconds: 1, ordering: true, ...bounds,
+            }),
+            revocationProvider: {
+                async collectValidationData(certs) {
+                    return { certs, crls: [], ocsps: [
+                        createSignedOcspResponse(pki, pki.rsaSignerCertPem, 'revoked', new Date(time.getTime() + offset * 1000)),
+                        createSignedOcspResponse(pki, pki.tsaCertPem, 'good', time),
+                    ] };
+                },
+            },
+        });
+        for (const validationDate of [undefined, new Date(time.getTime() + 3000)]) {
+            const result = verifyPdf(pdf, { trustedCertificates: [pki.rootCertPem], validationDate });
+            expect(result).toMatchObject({ valid: false, status, signatures: [{ subIndication }] });
+        }
+    });
+
+    it.each([
         [0, true, undefined, false],
         [1, false, undefined, false],
         [2, false, 1, false],

@@ -166,15 +166,13 @@ export function verifyPdf(pdf: Buffer, options: VerifyPdfOptions = {}): Verifica
     // Pass 1 (newest -> oldest): validate all DocTimeStamps first so ONLY fully verified & trusted
     // DocTimeStamps provide POE (Proof of Existence) to earlier revisions (ETSI EN 319 102-1 §5.6)
     const details = new Array<SignatureVerificationDetail>(extracted.length);
-    const trustedDocTsPoes: Array<{ brEnd: number; genTime: Date }> = [];
+    const trustedDocTsPoes: Array<{ brEnd: number; info: ParsedTstInfo }> = [];
 
-    const findEarliestTrustedPoeAfter = (sigBrEnd: number): Date | undefined => {
-        let earliest: Date | undefined;
+    const findEarliestTrustedPoeAfter = (sigBrEnd: number): ParsedTstInfo | undefined => {
+        let earliest: ParsedTstInfo | undefined;
         for (const poe of trustedDocTsPoes) {
             if (poe.brEnd > sigBrEnd) {
-                if (!earliest || poe.genTime.getTime() < earliest.getTime()) {
-                    earliest = poe.genTime;
-                }
+                earliest = earliestProof(earliest, poe.info);
             }
         }
         return earliest;
@@ -185,19 +183,19 @@ export function verifyPdf(pdf: Buffer, options: VerifyPdfOptions = {}): Verifica
         if (!item.isDocTimestamp) continue;
         const sigBrEnd = item.sig.byteRange[2] + item.sig.byteRange[3];
         const subsequentDocTsPoe = findEarliestTrustedPoeAfter(sigBrEnd);
-        const detail = verifyDocTimestampSignature(
+        const { detail, info } = verifyDocTimestampSignature(
             ctx,
             item.sig,
             item.coverage,
-            subsequentDocTsPoe,
+            subsequentDocTsPoe?.genTime,
             item.errors,
             item.warnings,
         );
         details[idx] = detail;
 
         // Untrusted DocTimeStamps MUST NEVER grant POE (even when allowUntrusted is set)
-        if (detail.status === 'TOTAL_PASSED' && detail.timestamp?.genTime) {
-            trustedDocTsPoes.push({ brEnd: sigBrEnd, genTime: detail.timestamp.genTime });
+        if (detail.status === 'TOTAL_PASSED' && info) {
+            trustedDocTsPoes.push({ brEnd: sigBrEnd, info });
         }
     }
 
@@ -450,7 +448,7 @@ function verifyDocTimestampSignature(
     subsequentDocTsPoe: Date | undefined,
     errors: string[],
     warnings: string[],
-): SignatureVerificationDetail {
+): { detail: SignatureVerificationDetail; info?: ParsedTstInfo } {
     // ETSI EN 319 142-1 §5.4.3 / ISO 32000-2 §12.8.5: DocTimeStamp MUST NOT contain /M, /Reason, /Location, /ContactInfo, /Name, /Reference
     if (
         sig.signingDate !== undefined ||
@@ -576,7 +574,7 @@ function verifyDocTimestampSignature(
         errors,
     });
 
-    return {
+    const detail: SignatureVerificationDetail = {
         fieldName: sig.fieldName,
         subFilter: sig.subFilter,
         isDocTimestamp: true,
@@ -595,16 +593,18 @@ function verifyDocTimestampSignature(
         errors,
         warnings,
     };
+    return { detail, info: tsRes.tstInfo };
 }
 
 function verifyCmsPadesSignature(
     ctx: VerificationContext,
     sig: ExtractedPdfSignature,
     coverage: ByteRangeCheckResult,
-    subsequentDocTsPoe: Date | undefined,
+    docProof: ParsedTstInfo | undefined,
     errors: string[],
     warnings: string[],
 ): SignatureVerificationDetail {
+    const subsequentDocTsPoe = docProof?.genTime;
     let integrityValid = false;
     let cryptoValid = false;
     let essCertIdValid = false;
@@ -614,7 +614,7 @@ function verifyCmsPadesSignature(
     let allChainRevocationCovered = false;
     let timestampDetail: TimestampVerificationDetail | undefined;
     let contentTimestampDetail: TimestampVerificationDetail | undefined;
-    let trustedContentTime: Date | undefined;
+    let trustedContentTime: ParsedTstInfo | undefined;
     let contentProof: TimestampProof | undefined;
     let timestampOrderFailure = false;
     let signaturePolicyOid: string | undefined;
@@ -726,7 +726,7 @@ function verifyCmsPadesSignature(
             contentTimestampDetail = contentTsCheck.detail;
             contentProof = contentTsCheck.proof;
             if (contentTsCheck.trusted && contentTimestampDetail.valid) {
-                trustedContentTime = contentTimestampDetail.genTime;
+                trustedContentTime = contentProof?.info;
             }
             if (contentTsCheck.caRevoked) caRevoked = true;
             if (contentTsCheck.hasStaleEvidence) hasStaleRevocation = true;
@@ -800,7 +800,7 @@ function verifyCmsPadesSignature(
         }
 
         // 4. Verify embedded RFC 3161 signature timestamp (PAdES B-T)
-        let embeddedTsTrusted = false;
+        let embeddedProof: ParsedTstInfo | undefined;
         if (cms.signerInfo.signatureTimestampTokenDer) {
             const tsCheck = verifyEmbeddedSignatureTimestamp(
                 ctx,
@@ -815,7 +815,7 @@ function verifyCmsPadesSignature(
                 timestampOrderFailure = true;
                 errors.push('Content timestamp is not demonstrably earlier than signature timestamp');
             }
-            embeddedTsTrusted = tsCheck.trusted;
+            if (tsCheck.trusted) embeddedProof = tsCheck.proof?.info;
             if (tsCheck.caRevoked) caRevoked = true;
             if (tsCheck.hasStaleEvidence) hasStaleRevocation = true;
         } else if (ctx.dss.vriDictRaw) {
@@ -866,16 +866,8 @@ function verifyCmsPadesSignature(
         // 5. Signer certificate validity, RFC 5280 KeyUsage, trust chain & DSS revocation
         if (cms.signerCertificate) {
             // Compute Best-Signature-Time (POE): earliest of trusted embedded timestamp or subsequent DocTimeStamp
-            const trustedEmbeddedTime =
-                timestampDetail?.valid && embeddedTsTrusted ? timestampDetail.genTime : undefined;
-            if (trustedEmbeddedTime && subsequentDocTsPoe) {
-                bestSignatureTime =
-                    trustedEmbeddedTime.getTime() <= subsequentDocTsPoe.getTime()
-                        ? trustedEmbeddedTime
-                        : subsequentDocTsPoe;
-            } else {
-                bestSignatureTime = trustedEmbeddedTime ?? subsequentDocTsPoe;
-            }
+            const bestProof = earliestProof(embeddedProof, docProof);
+            bestSignatureTime = bestProof?.genTime;
 
             const refDate = ctx.options.validationDate ?? bestSignatureTime ?? ctx.now;
             signerCertInfo = buildCertInfo(cms.signerCertificate, refDate);
@@ -933,7 +925,7 @@ function verifyCmsPadesSignature(
                     warnings,
                     verifiedChain,
                     'Signer certificate',
-                    bestSignatureTime,
+                    bestProof,
                 );
                 revocationCheck = chainRev.leafRevocation;
                 allChainRevocationCovered = chainRev.allChainCovered;
@@ -981,7 +973,9 @@ function verifyCmsPadesSignature(
     const provenAfterRevocation =
         trustedContentTime !== undefined &&
         revocationCheck?.revocationTime !== undefined &&
-        trustedContentTime > revocationCheck.revocationTime;
+        compareTimes(trustedContentTime, {
+            genTime: revocationCheck.revocationTime, subMillis: revocationCheck.revocationSubMillis,
+        }, -(trustedContentTime.accuracyMicros ?? 0n)) > 0;
 
     const etsi = deriveEtsiStatus({
         valid: sigValid,
@@ -1037,6 +1031,25 @@ function verifyCmsPadesSignature(
     };
 }
 
+type PreciseTime = Pick<ParsedTstInfo, 'genTime' | 'subMillis'>;
+
+// Compare a + offset with b, retaining fractional digits beyond Date and RFC 3161 Accuracy.
+function compareTimes(a: PreciseTime, b: PreciseTime, offset: bigint): number {
+    const micros = (info: PreciseTime) => BigInt(info.genTime.getTime()) * 1000n +
+        BigInt((info.subMillis ?? '').padEnd(3, '0').slice(0, 3));
+    const delta = micros(a) + offset - micros(b);
+    if (delta !== 0n) return delta > 0n ? 1 : -1;
+    const tail = (info: PreciseTime) => (info.subMillis ?? '').slice(3).replace(/0+$/, '');
+    const left = tail(a);
+    const right = tail(b);
+    return left === right ? 0 : left > right ? 1 : -1;
+}
+
+function earliestProof(a?: ParsedTstInfo, b?: ParsedTstInfo): ParsedTstInfo | undefined {
+    if (!a || !b) return a ?? b;
+    return compareTimes(a, b, (a.accuracyMicros ?? 0n) - (b.accuracyMicros ?? 0n)) <= 0 ? a : b;
+}
+
 interface TimestampProof {
     info: ParsedTstInfo;
     tsaFingerprint: string;
@@ -1048,12 +1061,7 @@ function isStrictlyEarlier(first: TimestampProof, second: TimestampProof): boole
     const ordered = a.ordering && b.ordering && first.tsaFingerprint === second.tsaFingerprint;
     if (!ordered && (a.accuracyMicros === undefined || b.accuracyMicros === undefined)) return false;
     const margin = ordered ? 0n : a.accuracyMicros! + b.accuracyMicros!;
-    const micros = (info: ParsedTstInfo) => BigInt(info.genTime.getTime()) * 1000n +
-        BigInt((info.subMillis ?? '').padEnd(3, '0').slice(0, 3));
-    const delta = micros(b) - micros(a) - margin;
-    if (delta !== 0n) return delta > 0n;
-    const tail = (info: ParsedTstInfo) => (info.subMillis ?? '').slice(3).replace(/0+$/, '');
-    return tail(b) > tail(a);
+    return compareTimes(a, b, margin) < 0;
 }
 
 function verifyEmbeddedSignatureTimestamp(
@@ -1190,7 +1198,7 @@ function verifyRevocationAcrossChain(
     warnings: string[],
     verifiedChain?: ParsedCertificate[],
     leafLabel = 'Signer certificate',
-    signerPoe?: Date,
+    signerPoe?: ParsedTstInfo,
 ): {
     leafRevocation?: RevocationCheckResult;
     allChainCovered: boolean;
@@ -1233,9 +1241,15 @@ function verifyRevocationAcrossChain(
                 rev.revocationReason === 'cACompromise' ||
                 rev.revocationReason === 'aACompromise';
             // §5.5.4: an earlier signature proof can resolve leaf revocation, not evidence freshness.
-            const cutoff = cIdx === 0 && signerPoe && verifiedChain && signerPoe < refDate &&
-                signerPoe >= leaf.validFrom && signerPoe < leaf.validTo ? signerPoe : refDate;
-            const revokedAfterSigning = rev.revocationTime !== undefined && rev.revocationTime > cutoff;
+            const proof = cIdx === 0 && verifiedChain && signerPoe && signerPoe.genTime <= refDate
+                ? signerPoe : undefined;
+            const margin = proof?.accuracyMicros ?? 0n;
+            const cutoff = proof?.genTime ?? refDate;
+            const revokedAfterSigning = rev.revocationTime !== undefined &&
+                (!proof || (cutoff >= leaf.validFrom && compareTimes(proof, { genTime: leaf.validTo }, margin) < 0)) &&
+                compareTimes(proof ?? { genTime: refDate }, {
+                    genTime: rev.revocationTime, subMillis: rev.revocationSubMillis,
+                }, margin) < 0;
             // ETSI EN 319 102-1 §5.2.6.1: key/CA compromise invalidates even if revoked after signing
             if (revokedAfterSigning && !isCompromiseReason) {
                 warnings.push(

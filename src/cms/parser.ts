@@ -7,6 +7,7 @@ import {
     decodeOid,
     decodeTime,
     encodeTlv,
+    subMillisDigits,
     type DerNode,
 } from '../asn1/der.js';
 import { OID, oidToHashName, type CmsHashAlgorithmName } from '../asn1/oids.js';
@@ -719,7 +720,7 @@ export function parseTstInfo(tstInfoDer: Buffer): ParsedTstInfo {
     const serialNumber = decodeIntegerBigInt(seq.children[3]!);
     const genTime = decodeTime(seq.children[4]!);
 
-    const subMillis = /\.(\d+)/.exec(seq.children[4]!.content.toString('ascii'))?.[1]?.slice(3);
+    const subMillis = subMillisDigits(seq.children[4]!);
     let index = 5;
     let accuracyMicros: bigint | undefined;
     if (seq.children[index]?.tag === TAG.SEQUENCE) {

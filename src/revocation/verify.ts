@@ -7,6 +7,7 @@ import {
     decodeOctetString,
     decodeOid,
     decodeTime,
+    subMillisDigits,
     type DerNode,
 } from '../asn1/der.js';
 import { OID, oidToHashName, type CmsHashAlgorithmName } from '../asn1/oids.js';
@@ -48,6 +49,7 @@ export interface RevocationCheckResult {
     nextUpdate?: Date;
     producedAt?: Date;
     revocationTime?: Date;
+    revocationSubMillis?: string;
     /** RFC 5280 §5.3.1 CRLReason (e.g. keyCompromise, cACompromise, superseded) */
     revocationReason?: CrlReasonName;
     /** Delegated OCSP responder certificate that signed the BasicOCSPResponse, if distinct from issuer */
@@ -356,6 +358,7 @@ function evaluateSingleCrl(
                             thisUpdate,
                             nextUpdate,
                             revocationTime,
+                            revocationSubMillis: subMillisDigits(entry.children[1]!),
                             revocationReason,
                         },
                     };
@@ -748,6 +751,7 @@ export function verifyOcspForCertificate(
                 nextUpdate,
                 producedAt,
                 revocationTime,
+                revocationSubMillis: revocationTime ? subMillisDigits(certStatusNode.children[0]!) : undefined,
                 revocationReason,
                 responderCert: delegatedResponderCert,
             };

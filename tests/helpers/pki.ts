@@ -13,6 +13,8 @@ import {
     encodeOid,
     encodeSequence,
     encodeSet,
+    encodeTlv,
+    TAG,
 } from '../../src/asn1/der.js';
 import { OID, hashByteLength, hashNameToOid, type HashAlgorithmName } from '../../src/asn1/oids.js';
 import { buildEssCertIdV2, parseCertificate } from '../../src/asn1/x509.js';
@@ -274,6 +276,7 @@ export function createMockTsaClient(pki: TestPki, options?: {
     genTime?: Date;
     stepSeconds?: number;
     accuracySeconds?: number;
+    fraction?: string;
     ordering?: boolean;
 }): TsaClient {
     const tsaCert = parseCertificate(pki.tsaCertPem);
@@ -292,7 +295,11 @@ export function createMockTsaClient(pki: TestPki, options?: {
                 encodeOid('1.2.3.4.1'),
                 messageImprint,
                 encodeInteger(serial),
-                encodeGeneralizedTime(genTime),
+                options?.fraction
+                    ? encodeTlv(TAG.GENERALIZED_TIME, Buffer.from(
+                        encodeGeneralizedTime(genTime).subarray(2, -1).toString('ascii') + `.${options.fraction}Z`,
+                    ))
+                    : encodeGeneralizedTime(genTime),
                 ...(options?.accuracySeconds !== undefined ? [encodeSequence([encodeInteger(options.accuracySeconds)])] : []),
                 ...(options?.ordering ? [encodeBoolean(true)] : []),
             ]);
