@@ -625,14 +625,14 @@ describe('node-pades', () => {
             }),
             level: 'B-T', tsa: createMockTsaClient(first, { genTime: start, accuracySeconds: 1 }),
         });
-        const renew = async (time: number, old: Buffer, renewalExpiry = nextUpdate, accuracySeconds?: number) => extendLta(signed, {
+        const renew = async (time: number, old: Buffer | Buffer[], renewalExpiry = nextUpdate, accuracySeconds?: number) => extendLta(signed, {
             tsa: createMockTsaClient(pki, { genTime: new Date(time), accuracySeconds }),
             revocationProvider: {
                 async collectValidationData(certs) {
                     return { certs, crls: [], ocsps: [
                         createSignedOcspResponse(pki, pki.rsaSignerCertPem, 'good', start, nextUpdate),
                         createSignedOcspResponse(pki, pki.tsaCertPem, 'good', start, renewalExpiry),
-                        old,
+                        ...(Array.isArray(old) ? old : [old]),
                     ] };
                 },
             },
@@ -642,6 +642,13 @@ describe('node-pades', () => {
         expect(recovered.status).toBe('TOTAL_PASSED');
         expect(recovered.signatures[0]?.bestSignatureTime).toEqual(start);
         expect(formatValidationReportXml(recovered)).toContain(`<vr:POETime>${start.toISOString()}</vr:POETime>`);
+        const stale = createSignedOcspResponse(pki, first.tsaCertPem, 'good', start, validationDate);
+        const newerStale = createSignedOcspResponse(pki, first.tsaCertPem, 'good', new Date(start.getTime() + 1000), validationDate);
+        for (const responses of [[stale, good], [good, stale], [newerStale, good]]) {
+            expect(verifyPdf(await renew(expiry - 2000, responses, nextUpdate, 1), options).status).toBe('TOTAL_PASSED');
+        }
+        const revoked = createSignedOcspResponse(pki, first.tsaCertPem, 'revoked', start, nextUpdate);
+        expect(verifyPdf(await renew(expiry - 2000, [good, revoked], nextUpdate, 1), options).status).not.toBe('TOTAL_PASSED');
         const unbounded = verifyPdf(await renew(expiry - 2000, good), options);
         expect(unbounded.signatures[0]?.timestamp?.valid).toBe(false);
         const overlap = await renew(start.getTime() + 1000, good, nextUpdate, 1);

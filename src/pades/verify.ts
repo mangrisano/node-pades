@@ -448,42 +448,47 @@ function checkCertificateTimeWindow(
 
 // EN 319 102-1 §5.6: the covering proof dates the token, not the OCSP response.
 // Limit recovery to a direct trust path with issuer-signed evidence at the explicit control time.
-function canRecoverTsaExpiry(
+function historicalTsaOcsp(
     ctx: VerificationContext,
     cert: ParsedCertificate,
     token: ParsedTstInfo | undefined,
     proofs: CoveringProofs,
-): boolean {
+): RevocationCheckResult | undefined {
     const { validationDate, requireRevocationData, allowExpiredCertificates, allowWeakAlgorithms } = ctx.options;
     if (!validationDate || !requireRevocationData || allowExpiredCertificates || allowWeakAlgorithms ||
-        token?.accuracyMicros === undefined || validationDate <= cert.validTo) return false;
+        token?.accuracyMicros === undefined || validationDate <= cert.validTo) return undefined;
 
     const accuracy = token.accuracyMicros;
-    if (compareTimes(token, { genTime: cert.validFrom }, -accuracy) < 0) return false;
+    if (compareTimes(token, { genTime: cert.validFrom }, -accuracy) < 0) return undefined;
     // The earliest covering timestamp can overlap the token even when a later renewal qualifies.
     const proof = proofs.all.find(candidate => candidate.accuracyMicros !== undefined &&
         compareTimes(token, candidate, accuracy + candidate.accuracyMicros) < 0 &&
         compareTimes(candidate, { genTime: cert.validTo }, candidate.accuracyMicros) < 0);
-    if (!proof) return false;
+    if (!proof) return undefined;
 
-    return ctx.explicitTrustAnchors.some(issuer => {
+    for (const issuer of ctx.explicitTrustAnchors) {
         if (issuer.fingerprint256 === cert.fingerprint256 || issuer.validTo < validationDate ||
             compareTimes(token, { genTime: issuer.validFrom }, -accuracy) < 0 ||
-            !verifyCertChain(cert, [], [issuer], proof.genTime)) return false;
+            !verifyCertChain(cert, [], [issuer], proof.genTime)) continue;
 
-        let covered = false;
+        let selected: RevocationCheckResult | undefined;
         for (const ocsp of ctx.dssStreams.ocsps) {
             const rev = verifyOcspForCertificate(ocsp, cert, issuer);
             if (!rev?.signatureValid) continue;
-            if (rev.status === 'revoked') return false;
+            if (rev.status === 'revoked') return undefined;
             if (rev.status === 'good' && !rev.responderCert && rev.thisUpdate && rev.producedAt && rev.nextUpdate &&
                 rev.thisUpdate >= issuer.validFrom && rev.thisUpdate >= cert.validFrom && rev.thisUpdate <= cert.validTo &&
                 rev.thisUpdate <= rev.producedAt && rev.producedAt < validationDate && validationDate < rev.nextUpdate) {
-                covered = true;
+                if (!selected?.thisUpdate || rev.thisUpdate > selected.thisUpdate) selected = rev;
             }
         }
-        return covered;
-    });
+        if (selected) {
+            const crls = verifyCrlSetForCertificate(ctx.dssStreams.crls, cert, issuer);
+            if (crls.some(crl => crl.signatureValid && crl.status === 'revoked')) return undefined;
+            return selected;
+        }
+    }
+    return undefined;
 }
 
 type ReportEvidence = NonNullable<SignatureVerificationDetail['reportEvidence']>;
@@ -555,11 +560,11 @@ function verifyDocTimestampSignature(
         const subsequentDocTsPoe = proofs.earliest;
         const refDate = ctx.options.validationDate ?? subsequentDocTsPoe?.genTime ?? ctx.now;
         signerCertInfo = buildCertInfo(tsRes.tsaCert, refDate);
+        const historicalOcsp = tsRes.valid ? historicalTsaOcsp(ctx, tsRes.tsaCert, tsRes.tstInfo, proofs) : undefined;
         checkCertificateTimeWindow(
             signerCertInfo,
             'TSA',
-            Boolean(ctx.options.allowExpiredCertificates) ||
-                (tsRes.valid && canRecoverTsaExpiry(ctx, tsRes.tsaCert, tsRes.tstInfo, proofs)),
+            Boolean(ctx.options.allowExpiredCertificates || historicalOcsp),
             errors,
             warnings,
         );
@@ -616,6 +621,7 @@ function verifyDocTimestampSignature(
                 verifiedTsaChain,
                 'TSA certificate',
                 ctx.options.validationDate ? undefined : subsequentDocTsPoe,
+                { historicalOcsp },
             );
             tsaAllChainRevocationCovered = tsaRev.allChainCovered;
             reportEvidence.revocations.push(...tsaRev.revocations);
@@ -1031,7 +1037,7 @@ function verifyCmsPadesSignature(
                     verifiedChain,
                     'Signer certificate',
                     ctx.options.validationDate ? undefined : bestProof,
-                    ctx.options.validationDate ? bestProof : undefined,
+                    { earlierSignerProof: ctx.options.validationDate ? bestProof : undefined },
                 );
                 revocationCheck = chainRev.leafRevocation;
                 reportEvidence.revocations.push(...chainRev.revocations);
@@ -1220,11 +1226,11 @@ function verifyEmbeddedSignatureTimestamp(
         const subsequentDocTsPoe = proofs.earliest;
         const tsRefDate = ctx.options.validationDate ?? subsequentDocTsPoe?.genTime ?? ctx.now;
         const tsaInfo = buildCertInfo(tsRes.tsaCert, tsRefDate);
+        const historicalOcsp = historicalTsaOcsp(ctx, tsRes.tsaCert, tsRes.tstInfo, proofs);
         const tsaWindowOk = checkCertificateTimeWindow(
             tsaInfo,
             `${label} TSA`,
-            Boolean(ctx.options.allowExpiredCertificates) ||
-                canRecoverTsaExpiry(ctx, tsRes.tsaCert, tsRes.tstInfo, proofs),
+            Boolean(ctx.options.allowExpiredCertificates || historicalOcsp),
             errors,
             warnings,
         );
@@ -1278,6 +1284,7 @@ function verifyEmbeddedSignatureTimestamp(
                 tsaChain,
                 'TSA certificate',
                 ctx.options.validationDate ? undefined : subsequentDocTsPoe,
+                { historicalOcsp },
             );
             caRevoked = tsaRev.caRevoked;
             revocations.push(...tsaRev.revocations);
@@ -1324,7 +1331,10 @@ function verifyRevocationAcrossChain(
     verifiedChain?: ParsedCertificate[],
     leafLabel = 'Signer certificate',
     referenceProof?: ParsedTstInfo,
-    earlierSignerProof?: ParsedTstInfo,
+    { earlierSignerProof, historicalOcsp }: {
+        earlierSignerProof?: ParsedTstInfo;
+        historicalOcsp?: RevocationCheckResult;
+    } = {},
 ): {
     leafRevocation?: RevocationCheckResult;
     revocations: ReportEvidence['revocations'];
@@ -1343,7 +1353,7 @@ function verifyRevocationAcrossChain(
 
     for (let cIdx = 0; cIdx < chainCerts.length; cIdx++) {
         const targetCert = chainCerts[cIdx]!;
-        const rev = checkCertificateRevocation(
+        const rev = targetCert === leaf && historicalOcsp ? historicalOcsp : checkCertificateRevocation(
             targetCert,
             combinedPool,
             dssStreams.ocsps,
