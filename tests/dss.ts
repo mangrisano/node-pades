@@ -425,11 +425,17 @@ describe('EU DSS offline validation', () => {
                     `archive ${at(10).getTime()} ${archive} ${control}`,
                 ].sort());
             }
+            const recovered = !absent && !lateRenewal && oldNextUpdate > validation;
+            const status = recovered ? 'TOTAL_PASSED' : 'INDETERMINATE';
             expect(report).toMatchObject({
-                status: 'INDETERMINATE',
+                status, validationTime: validationDate,
                 signatures: [
-                    { status: 'INDETERMINATE', bestSignatureTime: at(lateRenewal ? renewal : 20) },
-                    { status: 'INDETERMINATE', subIndication: 'OUT_OF_BOUNDS_NO_POE', bestSignatureTime: undefined },
+                    { status, bestSignatureTime: at(recovered ? 0 : lateRenewal ? renewal : 20) },
+                    {
+                        status, subIndication: recovered ? undefined : 'OUT_OF_BOUNDS_NO_POE',
+                        bestSignatureTime: recovered ? at(10) : undefined,
+                        signerCertificate: { expiredAtValidationTime: true },
+                    },
                     ...renewals.map(offset => ({ isDocTimestamp: true, status: 'TOTAL_PASSED', bestSignatureTime: at(offset) })),
                 ],
             });
@@ -497,14 +503,14 @@ describe('EU DSS offline validation', () => {
                         return `validation DOCUMENT_TIMESTAMP ${at(offset).getTime()} ${status}`;
                     }),
                 ].sort());
-                expect(report.status).toBe(modified ? 'TOTAL_FAILED' : gap || expired ? 'INDETERMINATE' : 'TOTAL_PASSED');
+                expect(report.status).toBe(modified ? 'TOTAL_FAILED' : gap ? 'INDETERMINATE' : 'TOTAL_PASSED');
                 const [signature, ...documents] = report.signatures;
-                expect(signature?.status).toBe(modified ? 'TOTAL_FAILED' : expired ? 'INDETERMINATE' : 'TOTAL_PASSED');
+                expect(signature?.status).toBe(modified ? 'TOTAL_FAILED' : 'TOTAL_PASSED');
                 if (modified) expect(signature?.subIndication).toBe('HASH_FAILURE');
-                else expect(signature?.bestSignatureTime).toEqual(at(expired ? 20 : 0));
+                else expect(signature?.bestSignatureTime).toEqual(at(0));
                 expect(documents).toHaveLength(index + 1);
                 for (const [i, doc] of documents.entries()) {
-                    const reason = expired && i === 0 ? 'OUT_OF_BOUNDS_NO_POE' : gap && i === 1 ? 'TRY_LATER' : undefined;
+                    const reason = gap && i === 1 ? 'TRY_LATER' : undefined;
                     expect(doc).toMatchObject({
                         isDocTimestamp: true,
                         signerCertificate: { fingerprint256: parseCertificate(i === 0 ? first.tsaCertPem : pki.tsaCertPem).fingerprint256 },
@@ -513,7 +519,7 @@ describe('EU DSS offline validation', () => {
                         bestSignatureTime: reason ? undefined : at(times[i]!),
                     });
                 }
-                if (expired) expect(signature?.timestamp?.error).toContain('at validation time');
+                if (expired) expect(signature?.timestamp).toMatchObject({ valid: true, genTime: at(0) });
             }
         });
     });
