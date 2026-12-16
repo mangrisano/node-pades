@@ -61,7 +61,7 @@ public class DssInterop {
         for (var ts : diagnostic.getTimestampList()) {
             if (inspectTsa) {
                 var detailed = reports.getDetailedReport();
-                System.out.printf("validation %s %s %s%n", ts.getType(),
+                System.out.printf(Locale.ROOT, "validation %s %d %s %s%n", ts.getType(), ts.getProductionTime().getTime(),
                     detailed.getBasicTimestampValidationIndication(ts.getId()),
                     detailed.getBasicTimestampValidationSubIndication(ts.getId()));
             }

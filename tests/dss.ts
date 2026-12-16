@@ -248,10 +248,10 @@ describe('EU DSS offline validation', () => {
                     `signature Signature1 PAdES_BASELINE_${level} ${signature} true true`,
                     `best Signature1 ${best.getTime()}`,
                     `timestamp SIGNATURE_TIMESTAMP true true true 1 0 0 ${time.getTime()}`,
-                    `validation SIGNATURE_TIMESTAMP ${timestampVerdict}`,
+                    `validation SIGNATURE_TIMESTAMP ${time.getTime()} ${timestampVerdict}`,
                     ...(archive ? [
                         `timestamp DOCUMENT_TIMESTAMP true true true 1 1 ${responses.length} ${time.getTime() + 10000}`,
-                        `validation DOCUMENT_TIMESTAMP ${timestampVerdict}`,
+                        `validation DOCUMENT_TIMESTAMP ${time.getTime() + 10000} ${timestampVerdict}`,
                     ] : []),
                 ].sort());
                 const status = state === 'good' ? 'TOTAL_PASSED' : 'INDETERMINATE';
@@ -342,10 +342,12 @@ describe('EU DSS offline validation', () => {
                     'revocation OCSP true', 'revocation OCSP true',
                     ...(hasNewEvidence ? ['evidence NodePades Test TSA OCSP GOOD -', 'revocation OCSP true'] : []),
                     `timestamp SIGNATURE_TIMESTAMP true true true 1 0 0 ${start}`,
-                    `validation SIGNATURE_TIMESTAMP ${oldStatus}`,
-                    ...stamps, `validation DOCUMENT_TIMESTAMP ${oldStatus}`,
-                    ...stamps.slice(1).map(() => `validation DOCUMENT_TIMESTAMP ${gap
-                        ? 'INDETERMINATE CERTIFICATE_CHAIN_GENERAL_FAILURE' : 'PASSED null'}`),
+                    `validation SIGNATURE_TIMESTAMP ${start} ${oldStatus}`,
+                    ...stamps,
+                    ...times.slice(0, index + 1).map((offset, i) => {
+                        const status = i === 0 ? oldStatus : gap ? 'INDETERMINATE CERTIFICATE_CHAIN_GENERAL_FAILURE' : 'PASSED null';
+                        return `validation DOCUMENT_TIMESTAMP ${at(offset).getTime()} ${status}`;
+                    }),
                 ].sort());
                 expect(report.status).toBe(modified ? 'TOTAL_FAILED' : gap || expired ? 'INDETERMINATE' : 'TOTAL_PASSED');
                 const [signature, ...documents] = report.signatures;
