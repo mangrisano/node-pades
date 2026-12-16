@@ -453,7 +453,7 @@ function cmsReportEvidence(cms: ParsedCmsSignedData): ReportEvidence {
             : undefined,
         messageDigest: messageDigest?.toString('base64'),
         certificateRefs: [...cms.signerInfo.essCertIdV2Hashes, ...cms.signerInfo.essCertIdV1Hashes]
-            .flatMap(({ hashAlg, certHash }) => hashAlg ? [{ algorithm: hashAlg, value: certHash.toString('base64') }] : []),
+            .map(({ hashAlgorithmOid, certHash }) => ({ algorithmOid: hashAlgorithmOid!, value: certHash.toString('base64') })),
         revocations: [],
     };
 }
@@ -591,7 +591,8 @@ function verifyDocTimestampSignature(
         errors.length === 0 && coverage.byteRangeGapValid && coverage.coversWholeDocument && tsRes.valid;
     const etsi = deriveEtsiStatus({
         valid: isValid,
-        integrityValid: coverage.byteRangeGapValid && tsRes.valid,
+        invalidTimestampFormat: !tsRes.valid && !tsRes.failedCheck,
+        integrityValid: tsRes.failedCheck !== 'digest',
         cryptoValid: tsRes.valid,
         coversWholeDocument: coverage.coversWholeDocument,
         chainTrusted,
@@ -612,7 +613,7 @@ function verifyDocTimestampSignature(
         status: etsi.status,
         subIndication: etsi.subIndication,
         bestSignatureTime: tsRes.tstInfo?.genTime,
-        integrityValid: coverage.byteRangeGapValid && tsRes.valid,
+        integrityValid: tsRes.valid || tsRes.failedCheck === 'signature',
         cryptoValid: tsRes.valid,
         coversWholeDocument: coverage.coversWholeDocument,
         essCertIdValid,
@@ -866,7 +867,7 @@ function verifyCmsPadesSignature(
             const vriTsDer = extractVriTimestamp(ctx.doc, ctx.dss, vriKeys);
             if (vriTsDer) {
                 const vriErrors: string[] = [];
-                verifyEmbeddedSignatureTimestamp(
+                const vriCheck = verifyEmbeddedSignatureTimestamp(
                     ctx,
                     vriTsDer,
                     cms.signerInfo.signatureValue,
@@ -875,6 +876,7 @@ function verifyCmsPadesSignature(
                     warnings,
                     'VRI timestamp',
                 );
+                reportEvidence.revocations.push(...vriCheck.revocations);
                 for (const ve of vriErrors) {
                     warnings.push(`Optional /VRI /TS ignored: ${ve}`);
                 }
@@ -1418,6 +1420,7 @@ function classifyEidasQualification(cert: ParsedCertificate): EidasQualification
 
 function deriveEtsiStatus(input: {
     valid: boolean;
+    invalidTimestampFormat?: boolean;
     integrityValid: boolean;
     cryptoValid: boolean;
     coversWholeDocument: boolean;
@@ -1468,6 +1471,9 @@ function deriveEtsiStatus(input: {
         return { status: 'INDETERMINATE', subIndication: 'CRYPTO_CONSTRAINTS_FAILURE' };
     }
     // 3. Digest / cryptographic signature verification failures
+    if (input.invalidTimestampFormat) {
+        return { status: 'TOTAL_FAILED', subIndication: 'FORMAT_FAILURE' };
+    }
     if (!input.integrityValid) {
         return { status: 'TOTAL_FAILED', subIndication: 'HASH_FAILURE' };
     }

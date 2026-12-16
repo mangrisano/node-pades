@@ -156,15 +156,23 @@ describe('ETSI TS 119 102-2 V1.4.1', () => {
         });
         const stamp = extractExistingSignatures(parsePdfDocument(pdf))[2]!;
         const cms = parseCmsSignedData(stamp.contentsDer);
-        const hash = cms.signerInfo.essCertIdV2Hashes[0]!.certHash;
-        const offset = stamp.contentsDer.indexOf(hash);
-        expect(offset).toBeGreaterThan(0);
-        const changed = Buffer.from(hash);
-        changed[0] = changed[0]! ^ 1;
-        pdf.write(changed.toString('hex'), stamp.contentsSpan![0] + 1 + offset * 2);
-        const report = verifyPdf(pdf, { trustedCertificates: [pki.rootCertPem] });
+        function alterToken(bytes: Buffer) {
+            const offset = stamp.contentsDer.indexOf(bytes);
+            expect(offset).toBeGreaterThan(0);
+            const changed = Buffer.from(bytes);
+            changed[0] = changed[0]! ^ 1;
+            const copy = Buffer.from(pdf);
+            copy.write(changed.toString('hex'), stamp.contentsSpan![0] + 1 + offset * 2);
+            return { changed, report: verifyPdf(copy, { trustedCertificates: [pki.rootCertPem] }) };
+        }
+        const crypto = alterToken(cms.signerInfo.signatureValue);
+        expect(crypto.report.signatures[2]!.subIndication).toBe('SIG_CRYPTO_FAILURE');
+        const digestFailure = alterToken(cms.signerInfo.messageDigest!);
+        expect(digestFailure.report.signatures[2]!.subIndication).toBe('HASH_FAILURE');
+        const { changed, report } = alterToken(cms.signerInfo.essCertIdV2Hashes[0]!.certHash);
         expect(report.signatures[2]!.timestamp?.error).toContain('does not match TSA certificate');
         expect(report.signatures[2]!.essCertIdValid).toBe(false);
+        expect(report.signatures[2]!.subIndication).toBe('FORMAT_FAILURE');
         const xml = formatValidationReportXml(report);
         validate(xml);
         const path = `${signatures}[3]`;

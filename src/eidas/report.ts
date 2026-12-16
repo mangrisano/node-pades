@@ -107,7 +107,7 @@ function formatAttributes(sig: SignatureVerificationDetail, objects: Map<string,
             if (index === 0 && certId && sig.essCertIdValid) {
                 lines.push(`        <vr:AttributeObject VOReference="${certId}"/>`);
             } else {
-                lines.push(`        <vr:CertID><ds:DigestMethod Algorithm="urn:oid:${hashNameToOid(ref.algorithm)}"/>` +
+                lines.push(`        <vr:CertID><ds:DigestMethod Algorithm="urn:oid:${escapeXml(ref.algorithmOid)}"/>` +
                     `<ds:DigestValue>${escapeXml(ref.value)}</ds:DigestValue></vr:CertID>`);
             }
         }

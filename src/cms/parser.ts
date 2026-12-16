@@ -10,7 +10,7 @@ import {
     subMillisDigits,
     type DerNode,
 } from '../asn1/der.js';
-import { OID, oidToHashName, type CmsHashAlgorithmName } from '../asn1/oids.js';
+import { OID, hashNameToOid, oidToHashName, type CmsHashAlgorithmName } from '../asn1/oids.js';
 import { parseCertificate, type ParsedCertificate } from '../asn1/x509.js';
 
 export interface ParsedTstInfo {
@@ -29,6 +29,7 @@ export interface ParsedTstInfo {
 }
 
 export interface ParsedEssCertId {
+    hashAlgorithmOid?: string;
     hashAlg?: CmsHashAlgorithmName;
     certHash: Buffer;
     /** Optional IssuerSerial from ESSCertIDv2 / ESSCertID (RFC 5035 §4 / RFC 2634 §5.4.1) */
@@ -259,17 +260,18 @@ export function parseCmsSignedData(cmsDer: Buffer): ParsedCmsSignedData {
                 if (certsSeq) {
                     for (const ess of certsSeq.children) {
                         if (ess.children.length === 0) continue;
-                        let hashAlg: CmsHashAlgorithmName | undefined = 'sha256';
+                        let hashAlgorithmOid = hashNameToOid('sha256');
                         let cIdx = 0;
                         if (ess.children[0]!.tag === TAG.SEQUENCE && ess.children[0]!.children[0]?.tag === TAG.OID) {
-                            hashAlg = oidToHashName(decodeOid(ess.children[0]!.children[0]!));
+                            hashAlgorithmOid = decodeOid(ess.children[0]!.children[0]!);
                             cIdx = 1;
                         }
                         const hashNode = ess.children[cIdx];
                         if (hashNode && hashNode.tag === TAG.OCTET_STRING) {
                             const issuerSerial = parseIssuerSerial(ess.children[cIdx + 1]);
                             essCertIdV2Hashes.push({
-                                hashAlg,
+                                hashAlgorithmOid,
+                                hashAlg: oidToHashName(hashAlgorithmOid),
                                 certHash: decodeOctetString(hashNode),
                                 issuerSerial,
                             });
@@ -282,6 +284,7 @@ export function parseCmsSignedData(cmsDer: Buffer): ParsedCmsSignedData {
                     for (const ess of certsSeq.children) {
                         if (ess.children[0]?.tag === TAG.OCTET_STRING) {
                             essCertIdV1Hashes.push({
+                                hashAlgorithmOid: hashNameToOid('sha1'),
                                 hashAlg: 'sha1',
                                 certHash: decodeOctetString(ess.children[0]!),
                                 issuerSerial: parseIssuerSerial(ess.children[1]),
@@ -781,6 +784,7 @@ export function verifyTimestampToken(
     tsaCert?: ParsedCertificate;
     error?: string;
     ekuNotCritical?: boolean;
+    failedCheck?: 'digest' | 'signature';
 } {
     try {
         const cms = parseCmsSignedData(tokenDer);
@@ -833,6 +837,7 @@ export function verifyTimestampToken(
                 valid: false,
                 tstInfo,
                 tsaCert: cms.signerCertificate,
+                failedCheck: 'digest',
                 error: 'Timestamp messageImprint does not match hashed data',
             };
         }
@@ -878,6 +883,7 @@ export function verifyTimestampToken(
                     valid: false,
                     tstInfo,
                     tsaCert: cms.signerCertificate,
+                    failedCheck: 'digest',
                     error: 'Timestamp CMS messageDigest does not match TSTInfo',
                 };
             }
@@ -913,6 +919,7 @@ export function verifyTimestampToken(
                 valid: false,
                 tstInfo,
                 tsaCert: cms.signerCertificate,
+                failedCheck: 'signature',
                 error: 'Timestamp cryptographic signature verification failed',
             };
         }
