@@ -1193,7 +1193,9 @@ function verifyEmbeddedSignatureTimestamp(
         }
         if (!tsaWindowOk || !genTimeWindowOk) {
             tsValid = false;
-            tsError = `${label} TSA certificate was not valid at timestamp time`;
+            tsError = genTimeWindowOk
+                ? `${label} TSA certificate was not valid at validation time`
+                : `${label} TSA certificate was not valid at timestamp genTime`;
         }
 
         const tsaCms = parseCmsSignedData(tokenDer);

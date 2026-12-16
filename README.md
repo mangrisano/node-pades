@@ -53,7 +53,7 @@ The [CI workflow](.github/workflows/ci.yml) uses synthetic documents and an ephe
 | --- | ---: | --- | --- |
 | [Core](tests/pades.test.ts), Node 20/22/24 | 59 | Signing, verification, incremental updates, VRI keys, PDF extensions | Modified content, invalid certificates and mixed Adobe/Baseline classifications |
 | [Poppler / OpenSSL](tests/interop.ts) | 4 | Approval signatures at four levels and RFC 3161 archive token | Poppler does not establish trust; modified approval covered separately by DSS |
-| [EU DSS](tests/dss.ts) | 39 | RSA and EC, OCSP and CRL, signer and TSA intermediates, multiple signatures, renewal and reverse signing | Missing trust or evidence, revocation boundaries, modified approval under a valid timestamp |
+| [EU DSS](tests/dss.ts) | 43 | RSA and EC, OCSP and CRL, signer and TSA intermediates, multiple signatures, successive renewals with TSA change and reverse signing | Missing trust or evidence, revocation boundaries, expired TSA, modified approval under valid timestamps |
 | [veraPDF](tests/verapdf.ts) | 12 | Same-profile preservation across 11 PDF/A profiles | Missing catalog metadata must fail the expected PDF/A-2 rule |
 | [ETSI XML](tests/xml.ts) | 10 | Official TS 119 102-2 V1.4.1 XSD, digest and reference checks | Missing verdict, contradictory status and rejected certificate bindings |
 
@@ -274,5 +274,9 @@ For a revoked signer, a trusted signature or document timestamp proves the signa
 With `requireRevocationData: true`, missing or `unknown` OCSP evidence without a usable alternative for a content or signature timestamp's TSA or intermediate now prevents `TOTAL_PASSED` (`INDETERMINATE / TRY_LATER`). Check `status`, not just `valid`: cryptographic integrity can still hold. A document timestamp exposes `bestSignatureTime` only when it passes validation; `timestamp.genTime` remains the reported token time.
 
 The TSA tests compare the approval verdict and individual timestamp verdicts separately, before and after adding a document timestamp from the same TSA. DSS 6.5.1 can accept the approval while reporting an indeterminate timestamp. With OCSP expiring at T+20 seconds, DSS accepts timestamps at T and T+10 in these samples, whereas strict node-pades reports `REVOCATION_OUT_OF_BOUNDS_NO_POE` at the explicit validation date T+60.
+
+The renewal tests check the original B-LTA revision and two renewals, switching TSA at the first renewal. OpenSSL verifies each document timestamp over its own byte ranges at issuance. Adding the new TSA's missing OCSP response at the second renewal lets both validators validate the earlier timestamp in the updated PDF. It does not change the earlier PDF or repair a modified approval.
+
+**Historical validation limit:** when the original TSA expires between renewals, DSS 6.5.1 accepts the approval in this fixture even though basic validation of the original timestamps is indeterminate. With the same explicit `validationDate`, node-pades reports `INDETERMINATE` and uses the first renewal as its earliest trusted proof. The timestamp diagnostic distinguishes expiry at validation from a certificate invalid at issuance.
 
 With a signature timestamp at T and validation at T+60 seconds, both validators accept the test case revoked at T+1 second (CRL or OCSP) and return `INDETERMINATE / REVOKED_CA_NO_POE` at T. For the same T+1 case with ±2 seconds of uncertainty or `cACompromise`, node-pades remains indeterminate even though DSS 6.5.1 accepts these samples. Missing CA evidence in strict mode gives `TRY_LATER` vs DSS `CERTIFICATE_CHAIN_GENERAL_FAILURE`.
