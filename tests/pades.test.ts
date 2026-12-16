@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, X509Certificate } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createTinyRgbaPng } from './helpers/png.js';
@@ -43,6 +43,7 @@ import {
     createClassicPdf,
     createMockRevocationProvider,
     createMockTsaClient,
+    createShortLivedTsa,
     createSignedOcspResponse,
     createTestPki,
     type TestPki,
@@ -609,6 +610,69 @@ describe('node-pades', () => {
             status: 'INDETERMINATE',
             signatures: [{ subIndication: 'TRY_LATER', contentTimestamp: { valid: true }, revocationStatus: 'good' }],
         });
+    });
+
+    it('recovers an expired TSA only with an ordered proof strictly inside its lifetime and fresh OCSP', async () => {
+        const first = createShortLivedTsa(pki);
+        const start = new Date(Math.ceil(Date.now() / 1000) * 1000 + 10000);
+        const expiry = Date.parse(new X509Certificate(first.tsaCertPem).validTo);
+        const validationDate = new Date(expiry + 60000);
+        const nextUpdate = new Date(expiry + 120000);
+        const options = { validationDate, trustedCertificates: [pki.rootCertPem], requireRevocationData: true };
+        const signed = await signPdf(classicPdf, {
+            signer: createAsyncTestSigner({
+                certPem: pki.rsaSignerCertPem, keyPem: pki.rsaSignerKeyPem, chainPems: [pki.rootCertPem],
+            }),
+            level: 'B-T', tsa: createMockTsaClient(first, { genTime: start, accuracySeconds: 1 }),
+        });
+        const renew = async (time: number, old: Buffer | Buffer[], renewalExpiry = nextUpdate, accuracySeconds?: number) => extendLta(signed, {
+            tsa: createMockTsaClient(pki, { genTime: new Date(time), accuracySeconds }),
+            revocationProvider: {
+                async collectValidationData(certs) {
+                    return { certs, crls: [], ocsps: [
+                        createSignedOcspResponse(pki, pki.rsaSignerCertPem, 'good', start, nextUpdate),
+                        createSignedOcspResponse(pki, pki.tsaCertPem, 'good', start, renewalExpiry),
+                        ...(Array.isArray(old) ? old : [old]),
+                    ] };
+                },
+            },
+        });
+        const good = createSignedOcspResponse(pki, first.tsaCertPem, 'good', start, nextUpdate);
+        const recovered = verifyPdf(await renew(expiry - 2000, good, nextUpdate, 1), options);
+        expect(recovered.status).toBe('TOTAL_PASSED');
+        expect(recovered.signatures[0]?.bestSignatureTime).toEqual(start);
+        expect(formatValidationReportXml(recovered)).toContain(`<vr:POETime>${start.toISOString()}</vr:POETime>`);
+        const stale = createSignedOcspResponse(pki, first.tsaCertPem, 'good', start, validationDate);
+        const newerStale = createSignedOcspResponse(pki, first.tsaCertPem, 'good', new Date(start.getTime() + 1000), validationDate);
+        for (const responses of [[stale, good], [good, stale], [newerStale, good]]) {
+            expect(verifyPdf(await renew(expiry - 2000, responses, nextUpdate, 1), options).status).toBe('TOTAL_PASSED');
+        }
+        const revoked = createSignedOcspResponse(pki, first.tsaCertPem, 'revoked', start, nextUpdate);
+        expect(verifyPdf(await renew(expiry - 2000, [good, revoked], nextUpdate, 1), options).status).not.toBe('TOTAL_PASSED');
+        const unbounded = verifyPdf(await renew(expiry - 2000, good), options);
+        expect(unbounded.signatures[0]?.timestamp?.valid).toBe(false);
+        const overlap = await renew(start.getTime() + 1000, good, nextUpdate, 1);
+        expect(verifyPdf(overlap, options).signatures[0]?.timestamp?.valid).toBe(false);
+        const second = await addDocTimestamp(overlap, {
+            tsa: createMockTsaClient(pki, { genTime: new Date(start.getTime() + 5000), accuracySeconds: 1 }),
+        });
+        expect(verifyPdf(second, options).signatures[0]?.bestSignatureTime).toEqual(start);
+        const staleRenewal = verifyPdf(await renew(expiry - 2000, good, validationDate, 1), options);
+        expect(staleRenewal.signatures[1]?.subIndication).toBe('REVOCATION_OUT_OF_BOUNDS_NO_POE');
+        expect(staleRenewal.signatures[0]?.bestSignatureTime).toBeUndefined();
+        expect(staleRenewal.signatures[0]?.timestamp?.valid).toBe(false);
+        for (const [time, response] of [
+            [expiry - 1000, good],
+            [start.getTime() - 2000, good],
+            [expiry - 2000, createSignedOcspResponse(pki, first.tsaCertPem, 'revoked', start, nextUpdate)],
+            [expiry - 2000, createSignedOcspResponse(pki, first.tsaCertPem, 'good', start)],
+            [expiry - 2000, createSignedOcspResponse(pki, first.tsaCertPem, 'good', new Date(expiry + 61000), nextUpdate)],
+        ] as const) {
+            const result = verifyPdf(await renew(time, response, nextUpdate, 1), options);
+            expect(result.signatures[0]?.status).toBe('INDETERMINATE');
+            expect(result.signatures[0]?.timestamp?.valid).toBe(false);
+            expect(result.signatures[1]?.status).toBe('TOTAL_PASSED');
+        }
     });
 
     it('retains document proof accuracy for earlier TSA revocation checks', async () => {

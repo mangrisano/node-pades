@@ -51,7 +51,7 @@ The [CI workflow](.github/workflows/ci.yml) uses synthetic documents and an ephe
 
 | Suite | Minimum | Positive evidence | Negative control or limit |
 | --- | ---: | --- | --- |
-| [Core](tests/pades.test.ts), Node 20/22/24 | 59 | Signing, verification, incremental updates, VRI keys, PDF extensions | Modified content, invalid certificates and mixed Adobe/Baseline classifications |
+| [Core](tests/pades.test.ts), Node 20/22/24 | 60 | Signing, verification, incremental updates, VRI keys, PDF extensions | Modified content, invalid certificates and mixed Adobe/Baseline classifications |
 | [Poppler / OpenSSL](tests/interop.ts) | 4 | Approval signatures at four levels and RFC 3161 archive token | Poppler does not establish trust; modified approval covered separately by DSS |
 | [EU DSS](tests/dss.ts) | 54 | RSA and EC, OCSP and CRL, signer and TSA intermediates, multiple signatures, successive renewals with TSA change and reverse signing | Missing trust or evidence, revocation boundaries, expired TSA, historical OCSP coverage, modified approval under valid timestamps |
 | [veraPDF](tests/verapdf.ts) | 12 | Same-profile preservation across 11 PDF/A profiles | Missing catalog metadata must fail the expected PDF/A-2 rule |
@@ -277,7 +277,9 @@ The TSA tests compare the approval verdict and individual timestamp verdicts sep
 
 The renewal tests check the original B-LTA revision and two renewals, switching TSA at the first renewal. OpenSSL verifies each document timestamp over its own byte ranges at issuance. Adding the new TSA's missing OCSP response at the second renewal lets both validators validate the earlier timestamp in the updated PDF. It does not change the earlier PDF or repair a modified approval.
 
-**Historical validation limit:** when the original TSA expires between renewals, DSS 6.5.1 accepts the approval in this fixture even though basic validation of the original timestamps is indeterminate. With the same explicit `validationDate`, node-pades reports `INDETERMINATE` and uses the first renewal as its earliest trusted proof. The timestamp diagnostic distinguishes expiry at validation from a certificate invalid at issuance.
+**Unreleased historical TSA validation:** with `requireRevocationData: true` and an explicit `validationDate`, node-pades can now recover an expired TSA's original timestamps. A trusted document timestamp must cover the earlier revision. Both tokens must declare RFC 3161 accuracy. The renewal's full accuracy interval must follow the original token's interval and end strictly before TSA expiry. An overlapping renewal does not prevent a later qualifying one from establishing proof. The original `bestSignatureTime` can then be restored without changing `validationTime` or hiding `expiredAtValidationTime`.
+
+This recovery is limited to a TSA directly issued by an explicit trust anchor, with a verified `good` OCSP response signed by that issuer. `thisUpdate` must fall within the TSA certificate lifetime, `producedAt` must precede validation and `nextUpdate` must still be in the future. The renewal proves the token existed, not that a later OCSP response already existed. This is not general past validation of intermediate chains, delegated responders or CRLs. Leave `allowExpiredCertificates` and `allowWeakAlgorithms` disabled.
 
 Ten historical cases compare two DSS policies on identical PDFs. With a trusted renewal before TSA expiry and a still-fresh OCSP response, both policies recover the original timestamps even when the response is added after expiry or after the last timestamp. Without that renewal or without the response, the original timestamps remain indeterminate even though DSS accepts the approval.
 

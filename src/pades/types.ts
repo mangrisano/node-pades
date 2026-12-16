@@ -515,7 +515,11 @@ export interface VerifyPdfOptions {
      * Callers MUST verify the XMLDSig authenticity of raw TSL XML against the EU LOTL before trusting it.
      */
     trustedLists?: Array<Buffer | string | ParsedTrustedList>;
-    /** Reference date for certificate validity checks (default: trusted timestamp time if present, else now) */
+    /**
+     * Reference date for certificate validity checks (default: trusted timestamp time if present, else now).
+     * With strict revocation checks, a covering document timestamp before TSA expiry can establish
+     * historical validity without moving this date for OCSP freshness checks.
+     */
     validationDate?: Date;
     /**
      * When true, permits cryptographic-only verification without `trustedCertificates`
