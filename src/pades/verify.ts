@@ -638,6 +638,7 @@ function verifyCmsPadesSignature(
 ): SignatureVerificationDetail {
     const subsequentDocTsPoe = docProof?.genTime;
     let integrityValid = false;
+    let digestMismatch = false;
     let cryptoValid = false;
     let cryptoPolicyRejected = false;
     let essCertIdValid = false;
@@ -724,6 +725,7 @@ function verifyCmsPadesSignature(
                         : true;
                     integrityValid = encapMatches && msgDigestMatches;
                     if (!integrityValid) {
+                        digestMismatch = true;
                         errors.push('Document digest mismatch (PDF was modified after signing)');
                     }
                 }
@@ -736,6 +738,7 @@ function verifyCmsPadesSignature(
                         coverage.signedBytes,
                     );
                     integrityValid = actualDigest.equals(cms.signerInfo.messageDigest);
+                    digestMismatch = !integrityValid;
                     reportEvidence.document = {
                         algorithm: cms.signerInfo.digestAlgorithm, value: actualDigest.toString('base64'),
                     };
@@ -1030,6 +1033,7 @@ function verifyCmsPadesSignature(
 
     const etsi = deriveEtsiStatus({
         valid: sigValid,
+        digestMismatch,
         cryptoPolicyRejected,
         invalidSignatureFormat: reportEvidence?.cryptoChecked === false && !cryptoPolicyRejected,
         integrityValid,
@@ -1431,6 +1435,7 @@ function classifyEidasQualification(cert: ParsedCertificate): EidasQualification
 function deriveEtsiStatus(input: {
     valid: boolean;
     invalidSignatureFormat?: boolean;
+    digestMismatch?: boolean;
     cryptoPolicyRejected?: boolean;
     integrityValid: boolean;
     cryptoValid: boolean;
@@ -1476,6 +1481,10 @@ function deriveEtsiStatus(input: {
         )
     ) {
         return { status: 'TOTAL_FAILED', subIndication: 'FORMAT_FAILURE' };
+    }
+    // A completed digest comparison is conclusive even when policy later blocks signature verification.
+    if (input.digestMismatch) {
+        return { status: 'TOTAL_FAILED', subIndication: 'HASH_FAILURE' };
     }
     // 2. Cryptographic algorithm constraints (weak hash/key)
     if (input.cryptoPolicyRejected || input.errors.some((e) => e.includes('Weak SHA-1') || e.includes('weak SHA-1'))) {
