@@ -1246,10 +1246,15 @@ function verifyRevocationAcrossChain(
                 rev.revocationReason === 'aACompromise';
             // Preserve the reference proof for the whole chain. An earlier proof can also
             // resolve signer revocation at a later explicit validation date (§5.5.4).
-            const proof = cIdx === 0 && verifiedChain && earlierSignerProof && earlierSignerProof.genTime < refDate
+            const needsRecovery = rev.revocationTime && compareTimes({
+                genTime: rev.revocationTime, subMillis: rev.revocationSubMillis,
+            }, { genTime: refDate }, 0n) <= 0;
+            const proof = needsRecovery && cIdx === 0 && verifiedChain && earlierSignerProof &&
+                compareTimes(earlierSignerProof, { genTime: refDate }, earlierSignerProof.accuracyMicros ?? 0n) < 0
                 ? earlierSignerProof : referenceProof;
             const margin = proof?.accuracyMicros ?? 0n;
             const cutoff = proof?.genTime ?? refDate;
+            // EN 319 102-1 §5.5.4 step 4(a) requires proof before expiration for recovery.
             const revokedAfterSigning = rev.revocationTime !== undefined &&
                 (!proof || (cutoff >= targetCert.validFrom && compareTimes(proof, { genTime: targetCert.validTo }, margin) < 0)) &&
                 compareTimes(proof ?? { genTime: refDate }, {
