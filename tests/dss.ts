@@ -1,15 +1,15 @@
 import { execFile, execFileSync } from 'node:child_process';
-import { createPrivateKey } from 'node:crypto';
+import { createHash, createPrivateKey } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { PDFDocument } from 'pdf-lib';
-import { addDocTimestamp, createPemSigner, extendLta, parseCmsSignedData, signPdf, verifyPdf } from '../src/index.js';
+import { addDocTimestamp, createPemSigner, extendLta, formatValidationReportXml, parseCmsSignedData, signPdf, verifyPdf } from '../src/index.js';
 import { extractExistingSignatures, parsePdfDocument } from '../src/pdf/parser.js';
 import {
     createClassicPdf, createMockRevocationProvider, createMockTsaClient, createSignedOcspResponse,
-    createTestPki, type TestPki,
+    createIntermediateSigner, createTestPki, type TestPki,
 } from './helpers/pki.js';
 
 const classpath = ['tests/dss/target/classes', 'tests/dss/target/dependency/*'].join(delimiter);
@@ -45,13 +45,13 @@ describe('EU DSS offline validation', () => {
     });
     afterAll(() => pki?.cleanup());
 
-    async function validate(pdf: Buffer, externalCrl: boolean, trusted = true) {
+    async function validate(pdf: Buffer, externalCrl: boolean, trusted = true, chainTime?: Date) {
         const file = join(pki.dir, 'sample.pdf');
         writeFileSync(file, pdf);
         const root = trusted ? 'root.crt' : 'untrusted.crt';
-        const validationDate = new Date(date.getTime() + 2000);
+        const validationDate = chainTime ?? new Date(date.getTime() + 2000);
         const output = await dss(file, join(pki.dir, root), String(validationDate.getTime()),
-            ...(externalCrl ? [join(pki.dir, 'root.crl.der')] : []),
+            ...(externalCrl ? [join(pki.dir, 'root.crl.der')] : chainTime ? ['--chain'] : []),
         );
         const report = verifyPdf(pdf, {
             validationDate,
@@ -111,6 +111,78 @@ describe('EU DSS offline validation', () => {
             execFileSync('openssl', ['ts', '-verify', '-token_in', '-in', token, '-data', data,
                 '-CAfile', join(pki.dir, 'root.crt')], { stdio: 'pipe', timeout: 10000 });
         }
+    });
+
+    describe('intermediate CA', () => {
+        let chain: ReturnType<typeof createIntermediateSigner>;
+        beforeAll(() => { chain = createIntermediateSigner(pki); });
+        const revoked = 'REVOKED_CA_NO_POE';
+        const untrusted = 'NO_CERTIFICATE_CHAIN_FOUND';
+        it.each([
+            { name: 'good' },
+            { name: 'after', offset: 1 },
+            { name: 'pre-issuance', offset: 2, expected: 'NOT_YET_VALID', dssReason: 'NOT_YET_VALID' },
+            { name: 'equal', offset: 0, expected: revoked, dssReason: revoked },
+            { name: 'before', offset: -1, expected: revoked, dssReason: revoked },
+            { name: 'overlap', offset: 1, accuracySeconds: 2, expected: revoked },
+            { name: 'compromise', offset: 1, expected: revoked },
+            { name: 'missing', expected: 'TRY_LATER', dssReason: 'CERTIFICATE_CHAIN_GENERAL_FAILURE' },
+            { name: 'untrusted', expected: untrusted, dssReason: untrusted },
+            { name: 'ocsp-after', offset: 1, ocsp: true },
+            { name: 'ocsp-equal', offset: 0, ocsp: true, expected: revoked, dssReason: revoked },
+        ])('compares $name', async ({ name, offset, accuracySeconds, ocsp, expected, dssReason }) => {
+            const revokedAt = offset === undefined ? undefined : new Date(chain.time.getTime() + offset * 1000);
+            const missing = name === 'missing';
+            const trusted = name !== 'untrusted';
+            const tsaSource = missing || ocsp ? 'OCSP' : 'CRL';
+            const pdf = await signPdf(createClassicPdf(), {
+                level: 'B-LT', signingDate: chain.time,
+                strictLtv: !missing,
+                signer: createPemSigner({
+                    certificate: name === 'pre-issuance' ? chain.futureCertificate : chain.certificate,
+                    privateKey: pki.rsaSignerKeyPem,
+                    certificateChain: [chain.issuer, pki.rootCertPem],
+                }),
+                tsa: createMockTsaClient(pki, { genTime: chain.time, accuracySeconds }),
+                revocationProvider: {
+                    async collectValidationData(certs) {
+                        if (missing || ocsp) {
+                            const ocsps = [createSignedOcspResponse(pki, pki.tsaCertPem, 'good', chain.time)];
+                            if (revokedAt) ocsps.push(createSignedOcspResponse(pki, chain.issuer, 'revoked', revokedAt));
+                            return { certs, crls: [chain.leafCrl], ocsps };
+                        }
+                        const reason = name === 'compromise' ? 'CACompromise' : 'cessationOfOperation';
+                        return { certs, crls: [chain.leafCrl, chain.issuerCrl(revokedAt, reason)], ocsps: [] };
+                    },
+                },
+            });
+            const validationDate = new Date(chain.time.getTime() + 60000);
+            const { report, lines } = await validate(pdf, false, trusted, validationDate);
+            const id = createHash('sha256').update(pdf).digest('hex');
+            const outcome = (reason?: string) => reason === 'NOT_YET_VALID' ? 'TOTAL_FAILED'
+                : reason ? 'INDETERMINATE' : 'TOTAL_PASSED';
+            const verdict = `${outcome(dssReason)} ${dssReason ?? 'null'}`;
+            const caStatus = revokedAt ? `REVOKED ${revokedAt.getTime()}` : 'GOOD -';
+            expect(lines, id).toEqual([
+                `signature Signature1 PAdES_BASELINE_${missing ? 'T' : 'LT'} ${verdict} true ${trusted}`,
+                `timestamp SIGNATURE_TIMESTAMP true true ${trusted} 1 0 0 ${chain.time.getTime()}`,
+                'evidence Mario Rossi RSA CRL GOOD -',
+                `evidence NodePades Test TSA ${tsaSource} GOOD -`,
+                ...(missing ? [] : [`evidence Test Issuing CA ${ocsp ? 'OCSP' : 'CRL'} ${caStatus}`]),
+                crl, `revocation ${tsaSource} true`, ...(ocsp ? ['revocation OCSP true'] : []),
+            ].sort());
+            const status = outcome(expected);
+            expect(report, id).toMatchObject({
+                status, signatures: [{ status, chainTrusted: trusted, integrityValid: true, revocationStatus: 'good' }],
+            });
+            expect(report.signatures[0]!.subIndication).toBe(expected);
+            if (revokedAt) {
+                const xml = formatValidationReportXml(report);
+                if (expected) expect(xml).toContain(`<vr:SubIndication>urn:etsi:019102:subindication:${expected}</vr:SubIndication>`);
+                expect(xml).toContain(`<vr:ValidationObjectId VOReference="certificate-${chain.fingerprint256.toLowerCase()}"/>`);
+                expect(xml).toContain(`<vr:RevocationTime>${revokedAt.toISOString()}</vr:RevocationTime>`);
+            }
+        });
     });
 
     it('checks archival renewal', async () => {

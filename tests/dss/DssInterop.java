@@ -29,7 +29,8 @@ public class DssInterop {
         var roots = new CommonTrustedCertificateSource();
         roots.addCertificate(DSSUtils.loadCertificate(new File(args[1])));
         verifier.setTrustedCertSources(roots);
-        if (args.length == 4) {
+        boolean inspectChain = args.length == 4 && args[3].equals("--chain");
+        if (args.length == 4 && !inspectChain) {
             verifier.setCrlSource(new ExternalResourcesCRLSource(new FileDocument(args[3])));
         }
         var validator = SignedDocumentValidator.fromDocument(new FileDocument(args[0]));
@@ -38,6 +39,15 @@ public class DssInterop {
         var reports = validator.validateDocument();
         var simple = reports.getSimpleReport();
         var diagnostic = reports.getDiagnosticData();
+        if (inspectChain) {
+            for (var cert : diagnostic.getUsedCertificates()) {
+                for (var evidence : cert.getCertificateRevocationData()) {
+                    var revokedAt = evidence.getRevocationDate();
+                    System.out.printf(Locale.ROOT, "evidence %s %s %s %s%n", cert.getCommonName(),
+                        evidence.getRevocationType(), evidence.getStatus(), revokedAt == null ? "-" : revokedAt.getTime());
+                }
+            }
+        }
         for (var id : simple.getSignatureIdList()) {
             var sig = diagnostic.getSignatureById(id);
             System.out.printf("signature %s %s %s %s %s %s%n", sig.getFirstFieldName(),
