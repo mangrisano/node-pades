@@ -537,9 +537,10 @@ export interface VerifyPdfOptions {
      */
     allowWeakAlgorithms?: boolean;
     /**
-     * When true (strict ETSI EN 319 102-1 mode), missing OCSP/CRL revocation evidence for any
-     * non-root certificate in the signer, content timestamp, signature timestamp or document timestamp
-     * chain yields `INDETERMINATE` / `TRY_LATER` instead of `TOTAL_PASSED`.
+     * When true, check OCSP/CRL coverage for non-root certificates in the signer, content timestamp,
+     * signature timestamp and document timestamp chains. Missing evidence normally yields
+     * `INDETERMINATE` / `TRY_LATER`. The coverage check exempts certificates carrying
+     * `id-pkix-ocsp-nocheck` from the presence requirement, not from checks on available evidence.
      */
     requireRevocationData?: boolean;
 }
