@@ -188,3 +188,22 @@ npm run demo:ui     # Launch local interactive visual signature placer at http:/
 ```
 
 Poppler (`pdfsig`) checks the approval signature in each generated PDF without checking certificate trust or revocation. OpenSSL verifies the B-LTA document timestamp against the test CA. These checks do not independently validate the embedded signature timestamp, DSS revocation evidence or full ETSI profile conformance.
+
+### Offline EU DSS interoperability
+
+When both content and signature timestamps are present, the latter must be demonstrably later (RFC 3161 §2.4.2). The verifier uses ordered tokens signed by the same TSA certificate or a separation greater than the sum of both declared accuracies. Without proof of ordering, an otherwise passing signature returns `INDETERMINATE / TIMESTAMP_ORDER_FAILURE`.
+
+Revocation comparisons retain fractional seconds and use the declared accuracy to bound each proof: the latest possible signature or document timestamp must precede revocation, or the earliest possible content timestamp must follow it. Overlapping bounds do not establish either conclusion. Without a declared accuracy the revocation comparison uses the token's generation time.
+
+The independent [EU DSS](https://ec.europa.eu/digital-building-blocks/sites/display/DIGITAL/Digital+Signature+Service+-+DSS) 6.5.1 suite requires a JDK 21, Maven 3.9 and OpenSSL for development only. After `npm ci`:
+
+```bash
+npm run dss:setup  # Download test dependencies from Maven Central
+npm run test:dss   # Check the exact JAR set and SHA-256 hashes, compile and run offline
+```
+
+The tests use an ephemeral local CA and TSA, not EU Trusted Lists or an online validation service. They compare per-signature reports for RSA (classic PDF) and ECDSA (object streams) at all four Baseline levels, multi-signing, embedded CRL and OCSP evidence, timestamp coverage and archival renewal. OpenSSL checks signature timestamps. The reverse test verifies a DSS-generated B-B signature with node-pades.
+
+For positive B-B/B-T samples DSS receives a local CRL; node-pades does not require embedded revocation data there. B-LT/B-LTA rely on embedded evidence only. Modified content must fail even under a valid document timestamp. An unrelated trust anchor yields `INDETERMINATE`. With required but missing revocation evidence, DSS reports `CERTIFICATE_CHAIN_GENERAL_FAILURE` and node-pades `TRY_LATER`. Passing this matrix is not ETSI certification.
+
+For a revoked signer, a trusted signature or document timestamp proves the signature existed **by** that time, not when it was created. At or after revocation this alone yields `INDETERMINATE / REVOKED_NO_POE`. A validated signed content timestamp strictly after revocation proves `TOTAL_FAILED / REVOKED`. A trusted proof strictly before revocation can preserve validity for non-compromise revocations, subject to the remaining checks ([ETSI EN 319 102-1 V1.4.1](https://www.etsi.org/deliver/etsi_en/319100_319199/31910201/01.04.01_60/en_31910201v010401p.pdf), §§5.3.4 and 5.5.4).

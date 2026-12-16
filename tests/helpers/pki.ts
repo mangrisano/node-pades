@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
     encodeAlgorithmIdentifier,
+    encodeBoolean,
     encodeContext,
     encodeGeneralizedTime,
     encodeInteger,
@@ -12,6 +13,8 @@ import {
     encodeOid,
     encodeSequence,
     encodeSet,
+    encodeTlv,
+    TAG,
 } from '../../src/asn1/der.js';
 import { OID, hashByteLength, hashNameToOid, type HashAlgorithmName } from '../../src/asn1/oids.js';
 import { buildEssCertIdV2, parseCertificate } from '../../src/asn1/x509.js';
@@ -269,23 +272,36 @@ export function createAsyncTestSigner(options: {
  * Creates an in-memory RFC 3161 TSA client that produces real, cryptographically valid
  * DER-encoded TimeStampTokens signed by the test TSA certificate.
  */
-export function createMockTsaClient(pki: TestPki, options?: { genTime?: Date }): TsaClient {
+export function createMockTsaClient(pki: TestPki, options?: {
+    genTime?: Date;
+    stepSeconds?: number;
+    accuracySeconds?: number;
+    fraction?: string;
+    ordering?: boolean;
+}): TsaClient {
     const tsaCert = parseCertificate(pki.tsaCertPem);
     const rootCert = parseCertificate(pki.rootCertPem);
+    let count = 0;
 
     return {
         async getTimestampToken(digest: Buffer, hashAlgorithm: HashAlgorithmName): Promise<Buffer> {
             const hashAlgId = encodeAlgorithmIdentifier(hashNameToOid(hashAlgorithm));
             const messageImprint = encodeSequence([hashAlgId, encodeOctetString(digest)]);
             const serial = randomBytes(8);
-            const genTime = options?.genTime ?? new Date();
+            const genTime = new Date((options?.genTime?.getTime() ?? Date.now()) + count++ * (options?.stepSeconds ?? 0) * 1000);
 
             const tstInfoDer = encodeSequence([
                 encodeInteger(1),
                 encodeOid('1.2.3.4.1'),
                 messageImprint,
                 encodeInteger(serial),
-                encodeGeneralizedTime(genTime),
+                options?.fraction
+                    ? encodeTlv(TAG.GENERALIZED_TIME, Buffer.from(
+                        encodeGeneralizedTime(genTime).subarray(2, -1).toString('ascii') + `.${options.fraction}Z`,
+                    ))
+                    : encodeGeneralizedTime(genTime),
+                ...(options?.accuracySeconds !== undefined ? [encodeSequence([encodeInteger(options.accuracySeconds)])] : []),
+                ...(options?.ordering ? [encodeBoolean(true)] : []),
             ]);
 
             const tstDigest = createHash(hashAlgorithm).update(tstInfoDer).digest();
@@ -352,6 +368,7 @@ export function createSignedOcspResponse(
     pki: TestPki,
     subjectCertPem: string,
     status: 'good' | 'revoked',
+    now = new Date(),
 ): Buffer {
     const subjectCert = parseCertificate(subjectCertPem);
     const issuerCert = parseCertificate(pki.rootCertPem);
@@ -367,7 +384,6 @@ export function createSignedOcspResponse(
         subjectCert.serialNumberDer,
     ]);
 
-    const now = new Date();
     const certStatus =
         status === 'good'
             ? Buffer.from([0x80, 0x00]) // [0] IMPLICIT NULL

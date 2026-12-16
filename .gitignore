@@ -4,3 +4,4 @@ demo-output/
 coverage/
 *.log
 .DS_Store
+tests/dss/target/

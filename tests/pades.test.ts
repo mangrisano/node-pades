@@ -484,6 +484,130 @@ describe('node-pades', () => {
         expect(revokedRes.valid).toBe(false);
         expect(revokedRes.signatures[0]!.revocationStatus).toBe('revoked');
         expect(revokedRes.signatures[0]!.revocationSource).toBe('crl');
+        expect(revokedRes).toMatchObject({
+            status: 'INDETERMINATE', signatures: [{ subIndication: 'REVOKED_NO_POE' }],
+        });
+    });
+
+    it.each([
+        [-2, true, 'TOTAL_FAILED', 'REVOKED'],
+        [-1, true, 'INDETERMINATE', 'REVOKED_NO_POE'],
+        [0, true, 'INDETERMINATE', 'REVOKED_NO_POE'],
+        [1, true, 'TOTAL_PASSED', undefined],
+        [-2, false, 'INDETERMINATE', 'REVOKED_NO_POE'],
+        [1, false, 'INDETERMINATE', 'REVOKED_NO_POE'],
+    ] as const)('compares OCSP revocation at timestamp offset %i seconds, TSA evidence: %s', async (offset, covered, status, subIndication) => {
+        const time = new Date(Math.ceil(Date.now() / 1000) * 1000 + 2000);
+        const revokedAt = new Date(time.getTime() + offset * 1000);
+        const pdf = await signPdf(classicPdf, {
+            signer: createAsyncTestSigner({
+                certPem: pki.rsaSignerCertPem, keyPem: pki.rsaSignerKeyPem, chainPems: [pki.rootCertPem],
+            }),
+            level: 'B-LT',
+            signingDate: time,
+            strictLtv: covered,
+            includeContentTimestamp: true,
+            tsa: createMockTsaClient(pki, {
+                genTime: new Date(time.getTime() - 1000), stepSeconds: 1, ordering: true,
+            }),
+            revocationProvider: {
+                async collectValidationData(certs) {
+                    const ocsps = [createSignedOcspResponse(pki, pki.rsaSignerCertPem, 'revoked', revokedAt)];
+                    if (covered) ocsps.push(createSignedOcspResponse(pki, pki.tsaCertPem, 'good', time));
+                    return { certs, crls: [], ocsps };
+                },
+            },
+        });
+        const result = verifyPdf(pdf, {
+            trustedCertificates: [pki.rootCertPem], validationDate: new Date(time.getTime() + 2000),
+            requireRevocationData: true,
+        });
+        expect(result).toMatchObject({
+            status, valid: status === 'TOTAL_PASSED',
+            signatures: [{ subIndication, revocationStatus: 'revoked', bestSignatureTime: covered ? time : undefined }],
+        });
+    });
+
+    it.each([
+        [-1, { fraction: '0001' }, 'TOTAL_FAILED', 'REVOKED'],
+        [-2, { accuracySeconds: 2 }, 'INDETERMINATE', 'REVOKED_NO_POE'],
+        [1, { accuracySeconds: 2 }, 'INDETERMINATE', 'REVOKED_NO_POE'],
+    ] as const)('respects timestamp bounds for revocation offset %i with %j', async (offset, bounds, status, subIndication) => {
+        const time = new Date(Math.ceil(Date.now() / 1000) * 1000 + 3000);
+        const pdf = await signPdf(classicPdf, {
+            signer: createAsyncTestSigner({
+                certPem: pki.rsaSignerCertPem, keyPem: pki.rsaSignerKeyPem, chainPems: [pki.rootCertPem],
+            }),
+            level: 'B-LT',
+            includeContentTimestamp: true,
+            tsa: createMockTsaClient(pki, {
+                genTime: new Date(time.getTime() - 1000), stepSeconds: 1, ordering: true, ...bounds,
+            }),
+            revocationProvider: {
+                async collectValidationData(certs) {
+                    return { certs, crls: [], ocsps: [
+                        createSignedOcspResponse(pki, pki.rsaSignerCertPem, 'revoked', new Date(time.getTime() + offset * 1000)),
+                        createSignedOcspResponse(pki, pki.tsaCertPem, 'good', time),
+                    ] };
+                },
+            },
+        });
+        for (const validationDate of [undefined, new Date(time.getTime() + 3000)]) {
+            const result = verifyPdf(pdf, { trustedCertificates: [pki.rootCertPem], validationDate });
+            expect(result).toMatchObject({ valid: false, status, signatures: [{ subIndication }] });
+        }
+        if (offset === 1) {
+            const atExactTime = verifyPdf(pdf, { trustedCertificates: [pki.rootCertPem], validationDate: time });
+            expect(atExactTime.status).toBe('TOTAL_PASSED');
+        }
+    });
+
+    it.each([
+        [0, true, undefined, false],
+        [1, false, undefined, false],
+        [2, false, 1, false],
+        [3, false, 1, true],
+        [1, true, 1, true],
+    ] as const)('checks timestamp separation %i, ordering %s, accuracy %s', async (stepSeconds, ordering, accuracySeconds, valid) => {
+        const pdf = await signPdf(classicPdf, {
+            signer: createAsyncTestSigner({
+                certPem: pki.rsaSignerCertPem, keyPem: pki.rsaSignerKeyPem, chainPems: [pki.rootCertPem],
+            }),
+            level: 'B-T',
+            includeContentTimestamp: true,
+            tsa: createMockTsaClient(pki, { genTime: new Date(), stepSeconds, ordering, accuracySeconds }),
+        });
+        const result = verifyPdf(pdf, { trustedCertificates: [pki.rootCertPem] });
+        expect(result).toMatchObject({
+            valid, status: valid ? 'TOTAL_PASSED' : 'INDETERMINATE',
+            signatures: [{ subIndication: valid ? undefined : 'TIMESTAMP_ORDER_FAILURE' }],
+        });
+    });
+
+    it('retains document proof accuracy for earlier TSA revocation checks', async () => {
+        const time = new Date(Math.ceil(Date.now() / 1000) * 1000 + 60000);
+        const signed = await signPdf(classicPdf, {
+            signer: createAsyncTestSigner({
+                certPem: pki.rsaSignerCertPem, keyPem: pki.rsaSignerKeyPem, chainPems: [pki.rootCertPem],
+            }),
+            level: 'B-LT', tsa,
+            revocationProvider: {
+                async collectValidationData(certs) {
+                    return { certs, crls: [], ocsps: [
+                        createSignedOcspResponse(pki, pki.rsaSignerCertPem, 'good'),
+                        createSignedOcspResponse(pki, pki.tsaCertPem, 'revoked', new Date(time.getTime() + 1000)),
+                    ] };
+                },
+            },
+        });
+        const first = await addDocTimestamp(signed, { tsa });
+        const renewed = await addDocTimestamp(first, {
+            tsa: createMockTsaClient(pki, { genTime: time, accuracySeconds: 2 }),
+        });
+        const report = verifyPdf(renewed, { trustedCertificates: [pki.rootCertPem] });
+        expect(report.signatures.map(sig => sig.subIndication)).toEqual([
+            'REVOKED_CA_NO_POE', 'REVOKED_CA_NO_POE', undefined,
+        ]);
     });
 
     it('verifies cryptographically signed BasicOCSPResponse (good & revoked) from /DSS', async () => {
@@ -1615,7 +1739,7 @@ describe('node-pades', () => {
         const fullAttrsPdf = await signPdf(classicPdf, {
             signer: rsaSigner,
             level: 'B-T',
-            tsa,
+            tsa: createMockTsaClient(pki, { stepSeconds: 1, ordering: true }),
             includeContentTimestamp: true,
             signaturePolicy: {
                 oid: '2.16.380.1.1.2',

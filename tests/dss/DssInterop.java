@@ -1,0 +1,73 @@
+import eu.europa.esig.dss.enumerations.DigestAlgorithm;
+import eu.europa.esig.dss.enumerations.SignatureAlgorithm;
+import eu.europa.esig.dss.enumerations.SignatureLevel;
+import eu.europa.esig.dss.model.FileDocument;
+import eu.europa.esig.dss.model.SignatureValue;
+import eu.europa.esig.dss.pades.PAdESSignatureParameters;
+import eu.europa.esig.dss.pades.signature.PAdESService;
+import eu.europa.esig.dss.spi.DSSUtils;
+import eu.europa.esig.dss.spi.validation.CommonCertificateVerifier;
+import eu.europa.esig.dss.spi.x509.CommonTrustedCertificateSource;
+import eu.europa.esig.dss.spi.x509.revocation.crl.ExternalResourcesCRLSource;
+import eu.europa.esig.dss.validation.SignedDocumentValidator;
+import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyFactory;
+import java.security.Signature;
+import java.security.spec.PKCS8EncodedKeySpec;
+import java.util.Date;
+import java.util.Locale;
+
+public class DssInterop {
+    public static void main(String[] args) throws Exception {
+        if (args[0].equals("sign")) {
+            signSample(Path.of(args[1]));
+            return;
+        }
+        var verifier = new CommonCertificateVerifier();
+        var roots = new CommonTrustedCertificateSource();
+        roots.addCertificate(DSSUtils.loadCertificate(new File(args[1])));
+        verifier.setTrustedCertSources(roots);
+        if (args.length == 4) {
+            verifier.setCrlSource(new ExternalResourcesCRLSource(new FileDocument(args[3])));
+        }
+        var validator = SignedDocumentValidator.fromDocument(new FileDocument(args[0]));
+        validator.setCertificateVerifier(verifier);
+        validator.setValidationTime(new Date(Long.parseLong(args[2])));
+        var reports = validator.validateDocument();
+        var simple = reports.getSimpleReport();
+        var diagnostic = reports.getDiagnosticData();
+        for (var id : simple.getSignatureIdList()) {
+            var sig = diagnostic.getSignatureById(id);
+            System.out.printf("signature %s %s %s %s %s %s%n", sig.getFirstFieldName(),
+                simple.getSignatureFormat(id).name(), simple.getIndication(id), simple.getSubIndication(id),
+                sig.isSignatureIntact(), sig.isTrustedChain());
+        }
+        for (var ts : diagnostic.getTimestampList()) {
+            System.out.printf(Locale.ROOT, "timestamp %s %s %s %s %d %d %d %d%n", ts.getType(), ts.isMessageImprintDataIntact(),
+                ts.isSignatureValid(), ts.isTrustedChain(), ts.getTimestampedSignatures().size(),
+                ts.getTimestampedTimestamps().size(), ts.getTimestampedRevocations().size(),
+                ts.getProductionTime().getTime());
+        }
+
+        for (var rev : diagnostic.getAllRevocationData()) {
+            System.out.printf("revocation %s %s%n", rev.getRevocationType(), rev.isSignatureValid());
+        }
+    }
+
+    private static void signSample(Path dir) throws Exception {
+        var service = new PAdESService(new CommonCertificateVerifier());
+        var pdf = new FileDocument(dir.resolve("input.pdf").toFile());
+        var params = new PAdESSignatureParameters();
+        params.setSignatureLevel(SignatureLevel.PAdES_BASELINE_B);
+        params.setDigestAlgorithm(DigestAlgorithm.SHA256);
+        params.setSigningCertificate(DSSUtils.loadCertificate(dir.resolve("rsa.crt").toFile()));
+        var key = new PKCS8EncodedKeySpec(Files.readAllBytes(dir.resolve("sample.pk8")));
+        var signer = Signature.getInstance("SHA256withRSA");
+        signer.initSign(KeyFactory.getInstance("RSA").generatePrivate(key));
+        signer.update(service.getDataToSign(pdf, params).getBytes());
+        var signature = new SignatureValue(SignatureAlgorithm.RSA_SHA256, signer.sign());
+        service.signDocument(pdf, params, signature).save(dir.resolve("signed.pdf").toString());
+    }
+}
