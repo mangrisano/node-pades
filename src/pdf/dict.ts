@@ -115,6 +115,11 @@ export function findDictStart(text: string, fromIndex = 0): number {
     return -1;
 }
 
+export function isPdfNull(text: string): boolean {
+    const start = skipWhitespaceAndComments(text, 0);
+    return text.startsWith('null', start) && skipWhitespaceAndComments(text, start + 4) === text.length;
+}
+
 function scanDictEntries(dictText: string): Array<[string, string]> {
     const entries: Array<[string, string]> = [];
     const start = findDictStart(dictText);
@@ -334,7 +339,7 @@ function stripPdfComments(text: string): string {
 
 export function parseRef(value: string): PdfRef | undefined {
     const cleaned = stripPdfComments(value);
-    const m = /^\s*(\d+)\s+(\d+)\s+R\s*$/.exec(cleaned);
+    const m = /^[\0\t\n\f\r ]*(\d+)[\0\t\n\f\r ]+(\d+)[\0\t\n\f\r ]+R[\0\t\n\f\r ]*$/.exec(cleaned);
     if (!m) return undefined;
     return { objNum: parseInt(m[1]!, 10), genNum: parseInt(m[2]!, 10) };
 }
