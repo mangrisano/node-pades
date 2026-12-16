@@ -614,7 +614,7 @@ export interface SignatureVerificationDetail {
     timestamp?: TimestampVerificationDetail;
     /** Embedded RFC 3161 content-time-stamp (id-aa-ets-contentTimestamp), if present */
     contentTimestamp?: TimestampVerificationDetail;
-    /** Detected PAdES conformance level for this signature */
+    /** Detected Baseline level for ETSI.CAdES.detached, absent for Adobe CMS and document timestamps. */
     detectedLevel?: PadesLevel;
     /** ByteRange array [offset1, len1, offset2, len2] */
     byteRange: [number, number, number, number];
@@ -641,6 +641,6 @@ export interface VerificationResult {
     };
     /** Effective validation date/time used by verifyPdf() */
     validationTime: Date;
-    /** Highest PAdES level detected across the document */
+    /** Lowest common Baseline level across non-timestamp signatures, absent if any uses another format. */
     overallLevel?: PadesLevel;
 }

@@ -1236,9 +1236,14 @@ function classifyPadesLevels(
     };
 
     let overallLevel: PadesLevel | undefined;
+    let allBaseline = true;
     for (let i = 0; i < details.length; i++) {
         const d = details[i]!;
         if (d.isDocTimestamp) continue;
+        if (d.subFilter !== 'ETSI.CAdES.detached') {
+            allBaseline = false;
+            continue;
+        }
 
         const hasValidTimestamp = Boolean(d.timestamp?.valid) || hasValidDocTimestampAfter(i, false);
         // PAdES B-LT requires cryptographically verified revocation status for this signature's chain
@@ -1257,7 +1262,7 @@ function classifyPadesLevels(
             overallLevel = level;
         }
     }
-    return overallLevel;
+    return allBaseline ? overallLevel : undefined;
 }
 
 function collectNonRootChain(

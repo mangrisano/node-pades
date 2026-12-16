@@ -32,6 +32,10 @@ Requires Node.js `>= 20.0.0`. Ships dual **ESM + CJS** builds with full TypeScri
 | **RFC 5280 / 6960 / 8954 / 3161** | `NameConstraints`, Base + Delta CRL (`removeFromCRL`, IDP `[0]` CDP matching), OCSP SHA-1/SHA-2 + Nonce, RFC 3161 TSA |
 | **ISO 32000-1 / 2.0 & ISO 19005 (PDF/A)** | Classic xref + xref/object streams, `/DocMDP`, `/FieldMDP` + `/Lock`, PDF/A-1/2/3/4 safe appearances, OpenSSL CMS verified in CI |
 
+`detectedLevel` describes the Baseline profile of an `ETSI.CAdES.detached` signature, not its validation status. Adobe CMS signatures remain verifiable, but neither the API nor the XML report assigns them a Baseline level. With `adbe.pkcs7.detached`, `level` selects the signing steps only. `overallLevel` is the lowest common level across non-timestamp signatures and is absent for mixed Adobe/CAdES documents.
+
+For PDF 1.7, CAdES uses ESIC level 2 and validation updates use ADBE level 8. Timestamp VRI keys include the full padded `/Contents` value on PDF 1.x. PDF 2.0 uses native validation structures.
+
 ## Quick Start: Local PEM Signer (3 lines)
 
 ```ts

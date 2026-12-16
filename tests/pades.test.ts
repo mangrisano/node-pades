@@ -1,14 +1,16 @@
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { deflateSync } from 'node:zlib';
-import { degrees, PDFDocument, StandardFonts } from 'pdf-lib';
+import { degrees, PDFDocument, PDFName, StandardFonts } from 'pdf-lib';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
     addDocTimestamp,
     addLtv,
     extendLta,
     finalizeSignature,
+    formatValidationReportXml,
     PadesError,
     prepareSignature,
     signPdf,
@@ -26,10 +28,13 @@ import { extractSignedBytes } from '../src/pdf/incremental.js';
 import {
     decodePdfString,
     encodeWinAnsiPdfLiteralString,
+    extractDssInfo,
     extractExistingSignatures,
+    getObjectBody,
     parseNumberArray,
     parsePdfDocument,
     readBalancedDict,
+    resolveValue,
     setDictEntry,
 } from '../src/pdf/parser.js';
 import { assertSafeRevocationUrl } from '../src/revocation/client.js';
@@ -1085,6 +1090,110 @@ describe('node-pades', () => {
         expect(() => parsePdfDocument(dupTrailerPdf)).toThrow(/duplicate keys/i);
     });
 
+    function baselineSigner() {
+        return createAsyncTestSigner({
+            certPem: pki.rsaSignerCertPem,
+            keyPem: pki.rsaSignerKeyPem,
+            chainPems: [pki.rootCertPem],
+        });
+    }
+
+    it.each(['B-B', 'B-T', 'B-LT', 'B-LTA'] as const)('does not label Adobe CMS as %s in API or XML', async (level) => {
+        const pdf = await signPdf(classicPdf, {
+            signer: baselineSigner(), subFilter: 'adbe.pkcs7.detached', level, tsa, revocationProvider,
+        });
+        const report = verifyPdf(pdf, { trustedCertificates: [pki.rootCertPem] });
+        expect(report.valid).toBe(true);
+        expect(report.signatures[0]!.subFilter).toBe('adbe.pkcs7.detached');
+        expect(report.signatures[0]!.detectedLevel).toBeUndefined();
+        expect(report.overallLevel).toBeUndefined();
+        expect(formatValidationReportXml(report)).not.toContain('urn:node-pades:pades-level');
+    });
+
+    it('keeps the individual CAdES level but no common level for mixed signatures', async () => {
+        const signer = baselineSigner();
+        const cms = await signPdf(classicPdf, { signer, subFilter: 'adbe.pkcs7.detached' });
+        const mixed = await signPdf(cms, { signer, level: 'B-B' });
+        const report = verifyPdf(mixed, { trustedCertificates: [pki.rootCertPem] });
+        expect(report.valid).toBe(true);
+        expect(report.signatures.map(s => s.detectedLevel)).toEqual([undefined, 'B-B']);
+        expect(report.overallLevel).toBeUndefined();
+    });
+
+    it('indexes complete PDF 1.7 timestamp Contents across successive archival renewals', async () => {
+        let pdf = await signPdf(createClassicPdf('%PDF-1.7\n%PDF-2.0\n'), {
+            signer: baselineSigner(), level: 'B-LTA', tsa, revocationProvider, docTimestampLength: 8192,
+        });
+        for (const signatureLength of [12288, 16384]) {
+            const previous = extractExistingSignatures(parsePdfDocument(pdf));
+            pdf = await extendLta(pdf, { tsa, revocationProvider, signatureLength });
+            const keys = extractDssInfo(parsePdfDocument(pdf)).vriKeys;
+            const expected = previous.map(sig =>
+                createHash('sha1').update(Buffer.from(sig.contentsHexRaw, 'hex')).digest('hex').toUpperCase(),
+            );
+            expect(keys.sort()).toEqual(expected.sort());
+        }
+        expect(verifyPdf(pdf, { trustedCertificates: [pki.rootCertPem] }).valid).toBe(true);
+    });
+
+    function extensions(pdf: Buffer) {
+        const doc = parsePdfDocument(pdf);
+        const catalog = getObjectBody(doc, doc.rootRef.objNum)!;
+        return resolveValue(doc, extractDictEntry(catalog, 'Extensions'));
+    }
+
+    it('declares combined PDF 1.7 extensions without losing unrelated catalog entries', async () => {
+        const doc = await PDFDocument.create();
+        doc.addPage();
+        const vendor = { BaseVersion: '1.7', ExtensionLevel: 3, URL: 'Preserved' };
+        const existing = doc.context.obj({ TEST: vendor, ADBE: doc.context.register(doc.context.obj(vendor)) });
+        doc.catalog.set(PDFName.of('Extensions'), doc.context.register(existing));
+        const bt = await signPdf(Buffer.from(await doc.save()), { signer: baselineSigner(), level: 'B-T', tsa });
+        expect(extractDictEntry(extensions(bt)!, 'ESIC')).toContain('/ExtensionLevel 2');
+        const lt = await addLtv(bt, { revocationProvider });
+        const lta = await addDocTimestamp(lt, { tsa });
+        for (const pdf of [lt, lta]) {
+            const ext = extensions(pdf)!;
+            expect(hasDuplicateDictKeys(ext)).toBe(false);
+            expect(extractDictEntry(ext, 'TEST')).toContain('/ExtensionLevel 3');
+            const adobe = extractDictEntry(ext, 'ADBE')!;
+            expect(extractDictEntry(adobe, 'ExtensionLevel')).toBe('8');
+            expect(extractDictEntry(adobe, 'URL')).toBe('/Preserved');
+        }
+    });
+
+    it.each([null, { ESIC: null, ADBE: null }])('treats null extension entries as absent: %j', async (value) => {
+        const doc = await PDFDocument.create();
+        doc.addPage();
+        doc.catalog.set(PDFName.of('Extensions'), value === null ? doc.context.obj(null) : doc.context.obj(value));
+        const pdf = await signPdf(Buffer.from(await doc.save()), {
+            signer: baselineSigner(), level: 'B-LT', tsa, revocationProvider,
+        });
+        expect(extractDictEntry(extensions(pdf)!, 'ADBE')).toContain('/ExtensionLevel 8');
+    });
+
+    it('rejects malformed extension data instead of discarding existing declarations', async () => {
+        const doc = await PDFDocument.create();
+        doc.addPage();
+        doc.catalog.set(PDFName.of('Extensions'), doc.context.obj({ ESIC: 2 }));
+        await expect(signPdf(Buffer.from(await doc.save()), { signer: baselineSigner() }))
+            .rejects.toMatchObject({ code: 'INVALID_PDF' });
+    });
+
+    it('preserves native timestamp indexing and extensions when the catalog sets PDF 2.0', async () => {
+        const doc = await PDFDocument.create();
+        doc.addPage();
+        doc.catalog.set(PDFName.of('Version'), PDFName.of('2.0'));
+        const pdf = await signPdf(Buffer.from(await doc.save()), {
+            signer: baselineSigner(), level: 'B-LTA', tsa, revocationProvider,
+        });
+        const renewed = await extendLta(pdf, { tsa, revocationProvider });
+        expect(extensions(renewed)).toBeUndefined();
+        const timestamp = extractExistingSignatures(parsePdfDocument(pdf))[1]!;
+        const key = createHash('sha1').update(timestamp.contentsDer).digest('hex').toUpperCase();
+        expect(extractDssInfo(parsePdfDocument(renewed)).vriKeys).toContain(key);
+    });
+
     it('enforces ETSI EN 319 142-1 Milestone 1: strict per-cert LTV, rejectRevoked, extendLta, /ESIC vs PDF 2.0, /VRI /TU, and RFC 5754', async () => {
         const signer = createAsyncTestSigner({
             certPem: pki.rsaSignerCertPem,
@@ -1133,7 +1242,7 @@ describe('node-pades', () => {
                 err.partialPdf instanceof Buffer,
         );
 
-        // 3. extendLta() renews an existing B-LTA document (DSS -> DocTimeStamp) with /ESIC and /VRI /TU
+        // 3. extendLta() renews an existing B-LTA document (DSS -> DocTimeStamp) with /VRI /TU
         const initialLta = await signPdf(classicPdf, {
             signer,
             level: 'B-LTA',
@@ -1146,7 +1255,7 @@ describe('node-pades', () => {
         expect(renewedRes.overallLevel).toBe('B-LTA');
         expect(renewedRes.signatures).toHaveLength(3); // Sig1 + DocTS1 + DocTS2
         const renewedText = renewedLta.toString('latin1');
-        expect(renewedText).toMatch(/\/ESIC\s+<<\s*\/BaseVersion\s+\/1\.7\s+\/ExtensionLevel\s+5\s*>>/);
+        expect(extractDictEntry(extensions(renewedLta)!, 'ADBE')).toContain('/ExtensionLevel 8');
         expect(renewedText).toContain('/TU (D:');
 
         // 4. PDF 2.0 document does NOT get /Extensions << /ESIC /BaseVersion /1.7 ... >>

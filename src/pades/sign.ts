@@ -8,6 +8,7 @@ import {
     appendDssIncrementalUpdate,
     extractSignedBytes,
     injectSignatureIntoPreparedPdf,
+    isPdf20Document,
     prepareIncrementalSignature,
     type VriEntryInput,
 } from '../pdf/incremental.js';
@@ -512,6 +513,7 @@ export async function signPdf(pdf: Buffer, options: SignPdfOptions): Promise<Buf
 export async function addLtv(pdf: Buffer, options: AddLtvOptions = {}): Promise<Buffer> {
     const doc = parsePdfDocument(pdf);
     const signatures = extractExistingSignatures(doc);
+    const pdf20 = isPdf20Document(doc);
     const existingDss = extractDssInfo(doc);
     const existingDssStreams = existingDss.dssRef
         ? extractDssStreams(doc, existingDss)
@@ -679,9 +681,9 @@ export async function addLtv(pdf: Buffer, options: AddLtvOptions = {}): Promise<
         }
 
         // VRI key = uppercase SHA-1 of the signature's /Contents byte string (ETSI EN 319 142-1 §5.4.2.2)
-        // Use full /Contents bytes for CAdES signatures (matching iText/Acrobat), trimmed DER for RFC 3161 DocTimeStamps
+        // PDF 1.x includes padding for both signatures and timestamps. Keep native PDF 2.0 timestamp handling.
         const isDocTs = sig.type === 'DocTimeStamp' || sig.subFilter === 'ETSI.RFC3161';
-        const vriInput = isDocTs ? sig.contentsDer : Buffer.from(sig.contentsHexRaw, 'hex');
+        const vriInput = pdf20 && isDocTs ? sig.contentsDer : Buffer.from(sig.contentsHexRaw, 'hex');
         const vriKey = createHash('sha1').update(vriInput).digest('hex').toUpperCase();
         vriEntries.push({
             vriKey,
