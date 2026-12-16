@@ -27,7 +27,7 @@ Requires Node.js `>= 20.0.0`. Ships dual **ESM + CJS** builds with full TypeScri
 | --- | --- |
 | **ETSI EN 319 142-1** (PAdES Baseline) | `B-B`, `B-T`, `B-LT`, `B-LTA`, Table 1 attributes (`ESSCertIDv2` + `IssuerSerial`, `signaturePolicy` + `SPuri`/`SPUserNotice`, `signaturePolicyStore`, `commitmentType`, full `SignerAttributesV2`, `content-time-stamp`), `/DSS` + `/VRI` + `/VRI /TS`, `DocTimeStamp`, `extendLta()` |
 | **ETSI EN 319 142-2** | `adbe.pkcs7.detached` signing & verification, `adbe.pkcs7.sha1` legacy verification |
-| **ETSI EN 319 102-1 & TS 119 102-2** | 3-valued `status` + Table 5 `subIndication`, trusted POE, `formatValidationReportXml()` V1.4.1 XML reports |
+| **ETSI EN 319 102-1 & TS 119 102-2** | 3-valued `status` + Table 5 `subIndication`, trusted POE, `formatValidationReportXml()` with [V1.4.1 schema and semantic checks](#offline-xml-validation) |
 | **ETSI TS 119 612 & EN 319 412-5** | EU Trusted Lists (`parseEtsiTrustedList`, `ServiceHistory`, `QualificationElement`/`PolicySet`, `CA/QC` vs `TSA/QTST`) & `QCStatements` (`QES` / `QSeal` / `AdES-QC` / `AdES`) |
 | **RFC 5280 / 6960 / 8954 / 3161** | `NameConstraints`, Base + Delta CRL (`removeFromCRL`, IDP `[0]` CDP matching), OCSP SHA-1/SHA-2 + Nonce, RFC 3161 TSA |
 | **ISO 32000-1 / 2.0 & ISO 19005 (PDF/A)** | Classic xref + xref/object streams, `/DocMDP`, `/FieldMDP` + `/Lock`, [PDF/A preservation checks with veraPDF](#offline-pdfa-preservation), OpenSSL CMS verified in CI |
@@ -188,6 +188,21 @@ npm run demo:ui     # Launch local interactive visual signature placer at http:/
 ```
 
 Poppler (`pdfsig`) checks the approval signature in each generated PDF without checking certificate trust or revocation. OpenSSL verifies the B-LTA document timestamp against the test CA. These checks do not independently validate the embedded signature timestamp, DSS revocation evidence or full ETSI profile conformance.
+
+### Offline XML validation
+
+After `npm ci`, use `curl`, `unzip` and `xmllint` (`libxml2-utils` on Ubuntu):
+
+```bash
+npm run xml:setup # Download the official ETSI schema and exact ETSI/W3C imports
+npm run test:xml  # Recheck hashes, validate offline and compare report content with signed PDFs
+```
+
+The suite uses the unmodified [ETSI TS 119 102-2 V1.4.1 schema](https://www.etsi.org/deliver/etsi_ts/119100_119199/11910202/01.04.01_60/ts_11910202v010401p0.zip), a local XML catalog and `xmllint --nonet`. A missing main indication must fail schema validation. A contradictory but schema-valid status must fail the separate semantic check.
+
+`verifyPdf` now includes optional `reportEvidence` on signature details and `tokenDigest` on timestamps. They contain digests rather than document, token or certificate bytes. The XML identifies certificates and timestamps by SHA-256 digest, records document and signature digests with algorithm OIDs, and reports integrity, cryptographic verification and available chain decisions. Older results without this evidence cannot produce the same detail.
+
+Consumers should select the main verdict under `SignatureValidationStatus`, not the first `MainIndication` anywhere in the XML: individual constraints also have indications. `GENERIC` and `OUT_OF_BOUNDS_NOT_REVOKED` use the V1.4.1 `CUSTOM` URI with the original code in `urn:node-pades:sub-indication`. Unsigned documents produce `TOTAL_FAILED / FORMAT_FAILURE` without a synthetic signature identifier. These checks cover the tested fields, not exhaustive reporting of all signature attributes, constraints or validation objects.
 
 ### Offline PDF/A preservation
 

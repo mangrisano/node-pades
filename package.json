@@ -33,6 +33,8 @@
         "test:interop": "vitest run --config vitest.interop.config.ts tests/interop.ts",
         "verapdf:setup": "node tests/verapdf/setup.mjs",
         "test:verapdf": "vitest run --config vitest.interop.config.ts tests/verapdf.ts",
+        "xml:setup": "node tests/xml/schemas.mjs setup",
+        "test:xml": "node tests/xml/schemas.mjs check && vitest run --config vitest.interop.config.ts tests/xml.ts",
         "dss:setup": "mvn -C -B -ntp -f tests/dss/pom.xml org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy-dependencies",
         "test:dss": "node tests/dss/check-dependencies.mjs && javac -J-Djava.awt.headless=true --release 21 -cp \"tests/dss/target/dependency/*\" -d tests/dss/target/classes tests/dss/DssInterop.java && vitest run --config vitest.interop.config.ts tests/dss.ts",
         "test:watch": "vitest",

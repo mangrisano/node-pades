@@ -540,6 +540,8 @@ export interface VerifyPdfOptions {
 
 export interface TimestampVerificationDetail {
     valid: boolean;
+    /** SHA-256 digest of the DER timestamp token, in base64. */
+    tokenDigest?: string;
     genTime?: Date;
     hashAlgorithm?: string;
     tsaSubject?: string;
@@ -548,6 +550,14 @@ export interface TimestampVerificationDetail {
 
 export interface SignatureVerificationDetail {
     fieldName: string;
+    /** Base64 digests for ETSI TS 119 102-2, without retaining the document or CMS bytes. */
+    reportEvidence?: {
+        signature?: { algorithm: CmsHashAlgorithmName; value: string };
+        document?: { algorithm: CmsHashAlgorithmName; value: string };
+        messageDigest?: string;
+        hasSigningCertificate?: boolean;
+        revocationTime?: Date;
+    };
     subFilter: string;
     isDocTimestamp: boolean;
     /** Overall validity of this signature (integrity + crypto + ESSCertIDv2 + timestamp if present) */

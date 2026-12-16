@@ -79,3 +79,22 @@ jobs:
               run: |
                   jq -e '.success and .numPassedTests >= 12 and .numPassedTests == .numTotalTests' \
                       tests/verapdf/target/results.json
+
+    xml:
+        runs-on: ubuntu-latest
+        timeout-minutes: 10
+        steps:
+            - uses: actions/checkout@v6
+            - uses: actions/setup-node@v6
+              with:
+                  node-version: 22
+                  cache: npm
+            - run: sudo apt-get update
+            - run: sudo apt-get install --yes --no-install-recommends libxml2-utils
+            - run: npm ci
+            - run: npm run xml:setup
+            - run: npm run test:xml -- --reporter=default --reporter=json --outputFile.json=tests/xml/target/results.json
+            - name: Require the complete XML validation matrix
+              run: |
+                  jq -e '.success and .numPassedTests >= 8 and .numPassedTests == .numTotalTests' \
+                      tests/xml/target/results.json

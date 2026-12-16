@@ -6,6 +6,7 @@ import {
     computeCmsDigest,
     isPublicKeyStrongEnough,
     parseCmsSignedData,
+    type ParsedCmsSignedData,
     type ParsedTstInfo,
     verifyCmsCrypto,
     verifyEssCertId,
@@ -441,6 +442,18 @@ function checkCertificateTimeWindow(
     return allowExpired || (!certInfo.expiredAtValidationTime && !certInfo.notYetValidAtValidationTime);
 }
 
+function cmsReportEvidence(cms: ParsedCmsSignedData): NonNullable<SignatureVerificationDetail['reportEvidence']> {
+    const { signedAttrsRawSet, digestAlgorithm, messageDigest } = cms.signerInfo;
+    const data = signedAttrsRawSet ?? cms.encapContent;
+    return {
+        signature: data && digestAlgorithm
+            ? { algorithm: digestAlgorithm, value: computeCmsDigest(digestAlgorithm, data).toString('base64') }
+            : undefined,
+        messageDigest: messageDigest?.toString('base64'),
+        hasSigningCertificate: cms.signerInfo.essCertIdV2Hashes.length > 0 || cms.signerInfo.essCertIdV1Hashes.length > 0,
+    };
+}
+
 function verifyDocTimestampSignature(
     ctx: VerificationContext,
     sig: ExtractedPdfSignature,
@@ -471,6 +484,7 @@ function verifyDocTimestampSignature(
 
     const tsDetail: TimestampVerificationDetail = {
         valid: tsRes.valid,
+        tokenDigest: createHash('sha256').update(sig.contentsDer).digest('base64'),
         genTime: tsRes.tstInfo?.genTime,
         hashAlgorithm: tsRes.tstInfo?.hashAlgorithm,
         tsaSubject: tsRes.tsaCert?.subject,
@@ -485,6 +499,7 @@ function verifyDocTimestampSignature(
     let signerCertInfo: SignatureVerificationDetail['signerCertificate'];
     let chainTrusted: boolean | undefined;
     let tsaAllChainRevocationCovered = false;
+    let reportEvidence: SignatureVerificationDetail['reportEvidence'];
     let tsaHasStaleRevocation = false;
     let tsaCaRevoked = false;
     if (tsRes.tsaCert) {
@@ -513,6 +528,12 @@ function verifyDocTimestampSignature(
             errors.push('TSA certificate contains a malformed KeyUsage extension');
         }
         const cms = parseCmsSignedData(sig.contentsDer);
+        reportEvidence = cmsReportEvidence(cms);
+        if (tsRes.tstInfo?.hashAlgorithm) {
+            const algorithm = tsRes.tstInfo.hashAlgorithm;
+            const digest = tsRes.valid ? tsRes.tstInfo.hashedMessage : computeCmsDigest(algorithm, coverage.signedBytes);
+            reportEvidence.document = { algorithm, value: digest.toString('base64') };
+        }
         const tsaAnchors = getTrustAnchorsForRole(ctx, 'tsa', refDate);
         const combinedTsaPool = [...cms.certificates, ...ctx.dssParsedCerts, ...tsaAnchors];
         let verifiedTsaChain: ParsedCertificate[] | undefined;
@@ -547,6 +568,7 @@ function verifyDocTimestampSignature(
                 ctx.options.validationDate ? undefined : subsequentDocTsPoe,
             );
             tsaAllChainRevocationCovered = tsaRev.allChainCovered;
+            reportEvidence.revocationTime = tsaRev.leafRevocation?.revocationTime;
             tsaHasStaleRevocation = tsaRev.hasStaleEvidence;
             tsaCaRevoked = tsaRev.caRevoked;
         }
@@ -579,6 +601,7 @@ function verifyDocTimestampSignature(
         fieldName: sig.fieldName,
         subFilter: sig.subFilter,
         isDocTimestamp: true,
+        reportEvidence,
         valid: isValid,
         status: etsi.status,
         subIndication: etsi.subIndication,
@@ -612,6 +635,7 @@ function verifyCmsPadesSignature(
     let signerCertInfo: SignatureVerificationDetail['signerCertificate'];
     let chainTrusted: boolean | undefined;
     let revocationCheck: RevocationCheckResult | undefined;
+    let reportEvidence: SignatureVerificationDetail['reportEvidence'];
     let allChainRevocationCovered = false;
     let timestampDetail: TimestampVerificationDetail | undefined;
     let contentTimestampDetail: TimestampVerificationDetail | undefined;
@@ -631,6 +655,7 @@ function verifyCmsPadesSignature(
 
     try {
         const cms = parseCmsSignedData(sig.contentsDer);
+        reportEvidence = cmsReportEvidence(cms);
         signaturePolicyOid = cms.signerInfo.signaturePolicyOid;
         commitmentTypeOid = cms.signerInfo.commitmentTypeOid;
         claimedRoles = cms.signerInfo.claimedRoles;
@@ -681,6 +706,7 @@ function verifyCmsPadesSignature(
                     errors.push('adbe.pkcs7.sha1 signature is missing encapsulated SHA-1 digest');
                 } else {
                     const brSha1 = computeCmsDigest('sha1', coverage.signedBytes);
+                    reportEvidence.document = { algorithm: 'sha1', value: brSha1.toString('base64') };
                     const encapMatches = brSha1.equals(cms.encapContent);
                     const msgDigestMatches = cms.signerInfo.messageDigest
                         ? computeCmsDigest(cms.signerInfo.digestAlgorithm, cms.encapContent).equals(
@@ -701,6 +727,9 @@ function verifyCmsPadesSignature(
                         coverage.signedBytes,
                     );
                     integrityValid = actualDigest.equals(cms.signerInfo.messageDigest);
+                    reportEvidence.document = {
+                        algorithm: cms.signerInfo.digestAlgorithm, value: actualDigest.toString('base64'),
+                    };
                     if (!integrityValid) {
                         errors.push('Document digest mismatch (PDF was modified after signing)');
                     }
@@ -930,6 +959,7 @@ function verifyCmsPadesSignature(
                     ctx.options.validationDate ? bestProof : undefined,
                 );
                 revocationCheck = chainRev.leafRevocation;
+                reportEvidence.revocationTime = revocationCheck?.revocationTime;
                 allChainRevocationCovered = chainRev.allChainCovered;
                 if (chainRev.hasStaleEvidence) hasStaleRevocation = true;
                 if (chainRev.caRevoked) caRevoked = true;
@@ -999,6 +1029,7 @@ function verifyCmsPadesSignature(
         fieldName: sig.fieldName,
         subFilter: sig.subFilter,
         isDocTimestamp: false,
+        reportEvidence,
         valid: sigValid,
         status: etsi.status,
         subIndication: etsi.subIndication,
@@ -1178,6 +1209,7 @@ function verifyEmbeddedSignatureTimestamp(
     return {
         detail: {
             valid: tsValid,
+            tokenDigest: createHash('sha256').update(tokenDer).digest('base64'),
             genTime: tsRes.tstInfo?.genTime,
             hashAlgorithm: tsRes.tstInfo?.hashAlgorithm,
             tsaSubject: tsRes.tsaCert?.subject,
