@@ -12,7 +12,7 @@ Requires Node.js `>= 20.0.0`. Ships dual **ESM + CJS** builds with full TypeScri
 
 ## Upgrading from 0.8.0 to 0.9.0
 
-- **Validation results:** handle `NOT_YET_VALID` in exhaustive `EtsiSubIndication` switches and XML consumers. A trusted proof conclusively before signer certificate issuance yields `TOTAL_FAILED / NOT_YET_VALID`. A proof before ordinary intermediate CA revocation can instead preserve validity.
+- **Validation results:** handle `NOT_YET_VALID` in exhaustive `EtsiSubIndication` switches and XML consumers. For a cryptographically valid signature with a verified signer chain, a trusted proof conclusively before signer certificate issuance yields `TOTAL_FAILED / NOT_YET_VALID`. A proof before ordinary intermediate CA revocation can instead preserve validity.
 - **Strict revocation checks:** with `requireRevocationData: true`, supply evidence for the TSA and its intermediates as well as the signer chain. Missing evidence can leave `status` indeterminate even when `valid` is true. Refresh OCSP responses **before** `nextUpdate`, not at it.
 - **Timestamp consumers:** use `timestamp.genTime` for the reported document timestamp time. Only a passing document timestamp exposes `bestSignatureTime`. With an explicit `validationDate`, a qualifying renewal and fresh issuer-signed OCSP can restore an expired TSA's original proof time. See [historical validation limits](#offline-eu-dss-interoperability).
 
