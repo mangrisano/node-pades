@@ -8,7 +8,7 @@ import {
     parseCmsSignedData,
     type ParsedCmsSignedData,
     type ParsedTstInfo,
-    verifyCmsCrypto,
+    checkCmsCrypto,
     verifyEssCertId,
     verifyTimestampToken,
 } from '../cms/parser.js';
@@ -591,7 +591,8 @@ function verifyDocTimestampSignature(
         errors.length === 0 && coverage.byteRangeGapValid && coverage.coversWholeDocument && tsRes.valid;
     const etsi = deriveEtsiStatus({
         valid: isValid,
-        invalidTimestampFormat: !tsRes.valid && !tsRes.failedCheck,
+        invalidSignatureFormat: !tsRes.valid && !tsRes.failedCheck,
+        cryptoPolicyRejected: tsRes.failedCheck === 'policy',
         integrityValid: tsRes.failedCheck !== 'digest',
         cryptoValid: tsRes.valid,
         coversWholeDocument: coverage.coversWholeDocument,
@@ -638,6 +639,7 @@ function verifyCmsPadesSignature(
     const subsequentDocTsPoe = docProof?.genTime;
     let integrityValid = false;
     let cryptoValid = false;
+    let cryptoPolicyRejected = false;
     let essCertIdValid = false;
     let signerCertInfo: SignatureVerificationDetail['signerCertificate'];
     let chainTrusted: boolean | undefined;
@@ -818,11 +820,17 @@ function verifyCmsPadesSignature(
         }
 
         // 2. Verify cryptographic signature over SignedAttributes
-        cryptoValid = verifyCmsCrypto(cms, coverage.signedBytes, {
+        const cryptoResult = checkCmsCrypto(cms, coverage.signedBytes, {
             allowWeakAlgorithms: ctx.options.allowWeakAlgorithms,
         });
-        reportEvidence.cryptoChecked = true;
-        if (!cryptoValid) {
+        cryptoValid = cryptoResult === true;
+        cryptoPolicyRejected = cryptoResult === 'policy';
+        reportEvidence.cryptoChecked = typeof cryptoResult === 'boolean';
+        if (cryptoPolicyRejected) {
+            errors.push('CMS algorithm or key rejected by policy');
+        } else if (cryptoResult === 'format') {
+            errors.push('Invalid CMS signature parameters');
+        } else if (!cryptoValid) {
             errors.push('Cryptographic signature verification failed');
         }
 
@@ -1022,6 +1030,8 @@ function verifyCmsPadesSignature(
 
     const etsi = deriveEtsiStatus({
         valid: sigValid,
+        cryptoPolicyRejected,
+        invalidSignatureFormat: reportEvidence?.cryptoChecked === false && !cryptoPolicyRejected,
         integrityValid,
         cryptoValid,
         coversWholeDocument: coverage.coversWholeDocument,
@@ -1420,7 +1430,8 @@ function classifyEidasQualification(cert: ParsedCertificate): EidasQualification
 
 function deriveEtsiStatus(input: {
     valid: boolean;
-    invalidTimestampFormat?: boolean;
+    invalidSignatureFormat?: boolean;
+    cryptoPolicyRejected?: boolean;
     integrityValid: boolean;
     cryptoValid: boolean;
     coversWholeDocument: boolean;
@@ -1467,11 +1478,11 @@ function deriveEtsiStatus(input: {
         return { status: 'TOTAL_FAILED', subIndication: 'FORMAT_FAILURE' };
     }
     // 2. Cryptographic algorithm constraints (weak hash/key)
-    if (input.errors.some((e) => e.includes('Weak SHA-1') || e.includes('weak SHA-1'))) {
+    if (input.cryptoPolicyRejected || input.errors.some((e) => e.includes('Weak SHA-1') || e.includes('weak SHA-1'))) {
         return { status: 'INDETERMINATE', subIndication: 'CRYPTO_CONSTRAINTS_FAILURE' };
     }
     // 3. Digest / cryptographic signature verification failures
-    if (input.invalidTimestampFormat) {
+    if (input.invalidSignatureFormat) {
         return { status: 'TOTAL_FAILED', subIndication: 'FORMAT_FAILURE' };
     }
     if (!input.integrityValid) {

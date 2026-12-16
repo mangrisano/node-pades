@@ -8,6 +8,8 @@ import {
     type VerificationResult,
 } from '../src/index.js';
 import { extractSignedBytes } from '../src/pdf/incremental.js';
+import { encodeOid } from '../src/asn1/der.js';
+import { OID } from '../src/asn1/oids.js';
 import { extractExistingSignatures, parsePdfDocument } from '../src/pdf/parser.js';
 import {
     createClassicPdf, createMockRevocationProvider, createMockTsaClient, createTestPki, type TestPki,
@@ -144,6 +146,30 @@ describe('ETSI TS 119 102-2 V1.4.1', () => {
                 .toBe(digest(token));
             expect(xpath(xml, `${stamp}/*[local-name()="TimeStampValue"]`))
                 .toBe(report.signatures[tag === 'DocTimeStamp' ? 2 : 1]!.timestamp!.genTime!.toISOString());
+        }
+    });
+
+    it('distinguishes prohibited algorithms from executed signature checks', async () => {
+        const stamped = await signPdf(signed, {
+            level: 'B-LTA', tsa: createMockTsaClient(pki), revocationProvider: createMockRevocationProvider(pki),
+            signer: createPemSigner({
+                certificate: pki.ecSignerCertPem, privateKey: pki.ecSignerKeyPem, certificateChain: [pki.rootCertPem],
+            }),
+        });
+        for (const source of [signed, stamped]) {
+            const pdf = Buffer.from(source);
+            const sig = extractExistingSignatures(parsePdfDocument(pdf)).at(-1)!;
+            const offset = sig.contentsDer.lastIndexOf(encodeOid(OID.SHA256_WITH_RSA));
+            expect(offset).toBeGreaterThan(0);
+            pdf.write(encodeOid(OID.SHA1_WITH_RSA).toString('hex'), sig.contentsSpan![0] + 1 + offset * 2);
+            const report = verifyPdf(pdf, { trustedCertificates: [pki.rootCertPem] });
+            expect(report.signatures.at(-1)).toMatchObject({
+                valid: false, status: 'INDETERMINATE', subIndication: 'CRYPTO_CONSTRAINTS_FAILURE',
+            });
+            const xml = formatValidationReportXml(report);
+            validate(xml);
+            checkStatus(xml, report);
+            expect(xpath(xml, `count(${signatures}[last()]//*[text()="urn:node-pades:constraint:cryptographic-verification"])`)).toBe('0');
         }
     });
 

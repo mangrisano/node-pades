@@ -586,34 +586,43 @@ export function verifyCmsCrypto(
     detachedContent?: Buffer,
     options?: { allowWeakAlgorithms?: boolean },
 ): boolean {
+    return checkCmsCrypto(parsed, detachedContent, options) === true;
+}
+
+/** A boolean means Node actually verified the signature; other results are preconditions. */
+export function checkCmsCrypto(
+    parsed: ParsedCmsSignedData,
+    detachedContent?: Buffer,
+    options?: { allowWeakAlgorithms?: boolean },
+): boolean | 'policy' | 'format' {
     const cert = parsed.signerCertificate;
     const si = parsed.signerInfo;
     if (!cert || !si.digestAlgorithm) {
-        return false;
+        return 'format';
     }
 
     if (!options?.allowWeakAlgorithms) {
         if (si.digestAlgorithm === 'sha1' || si.signatureAlgorithmOid === OID.SHA1_WITH_RSA) {
-            return false;
+            return 'policy';
         }
         if (!isPublicKeyStrongEnough(cert)) {
-            return false;
+            return 'policy';
         }
     }
 
     const pubKey = cert.x509.publicKey;
     if (!isSignatureAlgorithmConsistent(si.signatureAlgorithmOid, si.digestAlgorithm, pubKey.asymmetricKeyType)) {
-        return false;
+        return 'format';
     }
 
     // RFC 5652 §11.1: when signedAttrs are present, content-type attribute MUST match encapContentInfo.eContentType
     if (si.signedAttrsRawSet && si.contentTypeAttrOid !== parsed.encapContentTypeOid) {
-        return false;
+        return 'format';
     }
 
     const dataToVerify = si.signedAttrsRawSet ?? parsed.encapContent ?? detachedContent;
     if (!dataToVerify) {
-        return false;
+        return 'format';
     }
 
     if (si.signatureAlgorithmOid === OID.ED25519 || si.signatureAlgorithmOid === OID.ED448) {
@@ -629,28 +638,28 @@ export function verifyCmsCrypto(
             for (const p of si.signatureAlgorithmParams.children) {
                 if (p.tagClass === 2 && p.tagNumber === 0 && p.children[0]?.children[0]) {
                     const parsedHash = oidToHashName(decodeOid(p.children[0]!.children[0]!));
-                    if (!parsedHash) return false;
+                    if (!parsedHash) return 'format';
                     pssHashAlg = parsedHash;
                 } else if (p.tagClass === 2 && p.tagNumber === 1 && p.children[0]?.children[0]) {
                     const mgfOid = decodeOid(p.children[0]!.children[0]!);
-                    if (mgfOid !== OID.MGF1) return false;
+                    if (mgfOid !== OID.MGF1) return 'format';
                     const mgfParam = p.children[0]!.children[1];
                     if (mgfParam?.tag === TAG.SEQUENCE && mgfParam.children[0]) {
                         const parsedMgfHash = oidToHashName(decodeOid(mgfParam.children[0]!));
-                        if (!parsedMgfHash) return false;
+                        if (!parsedMgfHash) return 'format';
                         mgfHashAlg = parsedMgfHash;
                     }
                 } else if (p.tagClass === 2 && p.tagNumber === 2 && p.children[0]) {
                     const parsedSalt = Number(decodeIntegerBigInt(p.children[0]!));
                     if (!Number.isSafeInteger(parsedSalt) || parsedSalt < 0) {
-                        return false;
+                        return 'format';
                     }
                     saltLength = parsedSalt;
                 }
             }
         }
         if (pssHashAlg !== si.digestAlgorithm || mgfHashAlg !== si.digestAlgorithm) {
-            return false;
+            return 'format';
         }
         return cryptoVerify(
             si.digestAlgorithm,
@@ -784,7 +793,7 @@ export function verifyTimestampToken(
     tsaCert?: ParsedCertificate;
     error?: string;
     ekuNotCritical?: boolean;
-    failedCheck?: 'digest' | 'signature';
+    failedCheck?: 'digest' | 'signature' | 'policy';
 } {
     try {
         const cms = parseCmsSignedData(tokenDer);
@@ -911,16 +920,18 @@ export function verifyTimestampToken(
         }
 
         // 6. Check cryptographic signature of TSA
-        const cryptoOk = verifyCmsCrypto(cms, undefined, {
+        const cryptoOk = checkCmsCrypto(cms, undefined, {
             allowWeakAlgorithms: options?.allowWeakAlgorithms,
         });
-        if (!cryptoOk) {
+        if (cryptoOk !== true) {
             return {
                 valid: false,
                 tstInfo,
                 tsaCert: cms.signerCertificate,
-                failedCheck: 'signature',
-                error: 'Timestamp cryptographic signature verification failed',
+                failedCheck: cryptoOk === false ? 'signature' : cryptoOk === 'policy' ? 'policy' : undefined,
+                error: cryptoOk === 'policy' ? 'Timestamp algorithm or key rejected by policy'
+                    : cryptoOk === 'format' ? 'Invalid timestamp CMS signature parameters'
+                    : 'Timestamp cryptographic signature verification failed',
             };
         }
 

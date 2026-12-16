@@ -96,5 +96,5 @@ jobs:
             - run: npm run test:xml -- --reporter=default --reporter=json --outputFile.json=tests/xml/target/results.json
             - name: Require the complete XML validation matrix
               run: |
-                  jq -e '.success and .numPassedTests >= 9 and .numPassedTests == .numTotalTests' \
+                  jq -e '.success and .numPassedTests >= 10 and .numPassedTests == .numTotalTests' \
                       tests/xml/target/results.json

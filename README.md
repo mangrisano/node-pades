@@ -205,6 +205,7 @@ The suite uses the unmodified [ETSI TS 119 102-2 V1.4.1 schema](https://www.etsi
 Consumers should select the main verdict under `SignatureValidationStatus`, not the first `MainIndication` anywhere in the XML: individual constraints also have indications. `GENERIC` and `OUT_OF_BOUNDS_NOT_REVOKED` use the V1.4.1 `CUSTOM` URI with the original code in `urn:node-pades:sub-indication`. Unsigned documents produce `TOTAL_FAILED / FORMAT_FAILURE` without a synthetic signature identifier. These checks cover the tested fields, not exhaustive reporting of all signature attributes, constraints or validation objects.
 
 For document timestamps, a mismatched ESS certificate reference now yields `FORMAT_FAILURE` rather than `HASH_FAILURE`. A digest mismatch yields `HASH_FAILURE`, while a failed TSA signature check yields `SIG_CRYPTO_FAILURE`.
+CMS algorithm or key policy rejection before signature verification yields `INDETERMINATE / CRYPTO_CONSTRAINTS_FAILURE`, not a failed cryptographic check.
 
 ### Offline PDF/A preservation
 
