@@ -736,10 +736,21 @@ export function appendDssIncrementalUpdate(
 }
 
 export function isPdf20Document(doc: ParsedPdfDocument, catalogBody = getObjectBody(doc, doc.rootRef.objNum)): boolean {
-    const head = doc.pdf.subarray(0, Math.min(doc.pdf.length, 32)).toString('latin1');
-    if (/%PDF-2\.\d/.test(head)) return true;
+    const head = doc.pdf.subarray(0, 9).toString('latin1');
+    if (/^%PDF-2\.\d[\r\n]/.test(head)) return true;
     const catVersion = catalogBody && resolveValue(doc, extractDictEntry(catalogBody, 'Version'))?.trim();
     return Boolean(catVersion && /^\/2\.\d$/.test(decodePdfName(catVersion)));
+}
+
+function extensionDictionary(doc: ParsedPdfDocument, parent: string, key: string): string | undefined {
+    const raw = extractDictEntry(parent, key);
+    if (raw === undefined) return undefined;
+    const dict = resolveValue(doc, raw)?.trim();
+    if (dict === 'null') return undefined;
+    if (!dict?.startsWith('<<') || hasDuplicateDictKeys(dict)) {
+        throw new PadesError(`Invalid PDF /${key} dictionary`, { code: 'INVALID_PDF' });
+    }
+    return dict;
 }
 
 function mergePadesExtension(doc: ParsedPdfDocument, catalogBody: string, feature: 'Sig' | 'DSS' | 'DocTimeStamp'): string {
@@ -747,25 +758,19 @@ function mergePadesExtension(doc: ParsedPdfDocument, catalogBody: string, featur
         return catalogBody;
     }
     // EN 319 142-1 §5.6.1: ADBE 8 covers both validation data and CAdES without duplicate ESIC keys.
-    const raw = extractDictEntry(catalogBody, 'Extensions');
-    const extensions = raw ? resolveValue(doc, raw) : '<< >>';
-    if (!extensions?.startsWith('<<') || hasDuplicateDictKeys(extensions)) {
-        throw new PadesError('Invalid PDF /Extensions dictionary', { code: 'INVALID_PDF' });
-    }
+    const extensions = extensionDictionary(doc, catalogBody, 'Extensions') ?? '<< >>';
     const key = feature === 'Sig' ? 'ESIC' : 'ADBE';
     const level = feature === 'Sig' ? 2 : 8;
-    const current = extractDictEntry(extensions, key);
-    if (current) {
-        const existing = resolveValue(doc, current);
-        const base = existing && resolveValue(doc, extractDictEntry(existing, 'BaseVersion'));
-        const value = existing && resolveValue(doc, extractDictEntry(existing, 'ExtensionLevel'));
-        if (!existing?.startsWith('<<') || hasDuplicateDictKeys(existing) ||
-            !base || decodePdfName(base) !== '/1.7' || !value || !/^\+?\d+$/.test(value)) {
+    const existing = extensionDictionary(doc, extensions, key);
+    if (existing) {
+        const base = resolveValue(doc, extractDictEntry(existing, 'BaseVersion'));
+        const value = resolveValue(doc, extractDictEntry(existing, 'ExtensionLevel'));
+        if (!base || decodePdfName(base) !== '/1.7' || !value || !/^\+?\d+$/.test(value)) {
             throw new PadesError(`Invalid or incompatible /${key} extension`, { code: 'INVALID_PDF' });
         }
         if (Number(value) >= level) return catalogBody;
     }
-    const entry = `<< /BaseVersion /1.7 /ExtensionLevel ${level} >>`;
+    const entry = setDictEntry(existing ?? '<< /BaseVersion /1.7 >>', 'ExtensionLevel', String(level));
     return setDictEntry(catalogBody, 'Extensions', setDictEntry(extensions, key, entry));
 }
 

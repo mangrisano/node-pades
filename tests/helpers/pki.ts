@@ -438,7 +438,7 @@ export function createMockRevocationProvider(pki: TestPki): RevocationProvider {
 /**
  * Builds a minimal, valid classic PDF 1.4 document with an uncompressed xref table.
  */
-export function createClassicPdf(): Buffer {
+export function createClassicPdf(header = '%PDF-1.4\n'): Buffer {
     const objects = [
         '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
         '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n',
@@ -447,7 +447,6 @@ export function createClassicPdf(): Buffer {
         '5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n',
     ];
 
-    const header = '%PDF-1.4\n';
     const offsets: number[] = [];
     let body = header;
     for (const obj of objects) {

@@ -1121,7 +1121,7 @@ describe('node-pades', () => {
     });
 
     it('indexes complete PDF 1.7 timestamp Contents across successive archival renewals', async () => {
-        let pdf = await signPdf(pdfLibXrefStreamPdf, {
+        let pdf = await signPdf(createClassicPdf('%PDF-1.7\n%PDF-2.0\n'), {
             signer: baselineSigner(), level: 'B-LTA', tsa, revocationProvider, docTimestampLength: 8192,
         });
         for (const signatureLength of [12288, 16384]) {
@@ -1145,7 +1145,7 @@ describe('node-pades', () => {
     it('declares combined PDF 1.7 extensions without losing unrelated catalog entries', async () => {
         const doc = await PDFDocument.create();
         doc.addPage();
-        const vendor = { BaseVersion: '1.7', ExtensionLevel: 3 };
+        const vendor = { BaseVersion: '1.7', ExtensionLevel: 3, URL: 'Preserved' };
         const existing = doc.context.obj({ TEST: vendor, ADBE: doc.context.register(doc.context.obj(vendor)) });
         doc.catalog.set(PDFName.of('Extensions'), doc.context.register(existing));
         const bt = await signPdf(Buffer.from(await doc.save()), { signer: baselineSigner(), level: 'B-T', tsa });
@@ -1156,8 +1156,20 @@ describe('node-pades', () => {
             const ext = extensions(pdf)!;
             expect(hasDuplicateDictKeys(ext)).toBe(false);
             expect(extractDictEntry(ext, 'TEST')).toContain('/ExtensionLevel 3');
-            expect(extractDictEntry(ext, 'ADBE')).toContain('/ExtensionLevel 8');
+            const adobe = extractDictEntry(ext, 'ADBE')!;
+            expect(extractDictEntry(adobe, 'ExtensionLevel')).toBe('8');
+            expect(extractDictEntry(adobe, 'URL')).toBe('/Preserved');
         }
+    });
+
+    it.each([null, { ESIC: null, ADBE: null }])('treats null extension entries as absent: %j', async (value) => {
+        const doc = await PDFDocument.create();
+        doc.addPage();
+        doc.catalog.set(PDFName.of('Extensions'), value === null ? doc.context.obj(null) : doc.context.obj(value));
+        const pdf = await signPdf(Buffer.from(await doc.save()), {
+            signer: baselineSigner(), level: 'B-LT', tsa, revocationProvider,
+        });
+        expect(extractDictEntry(extensions(pdf)!, 'ADBE')).toContain('/ExtensionLevel 8');
     });
 
     it('rejects malformed extension data instead of discarding existing declarations', async () => {
