@@ -115,6 +115,11 @@ export function findDictStart(text: string, fromIndex = 0): number {
     return -1;
 }
 
+export function isPdfNull(text: string): boolean {
+    const start = skipWhitespaceAndComments(text, 0);
+    return text.startsWith('null', start) && skipWhitespaceAndComments(text, start + 4) === text.length;
+}
+
 function scanDictEntries(dictText: string): Array<[string, string]> {
     const entries: Array<[string, string]> = [];
     const start = findDictStart(dictText);

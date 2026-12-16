@@ -26,7 +26,7 @@ import {
     type PdfRef,
 } from './parser.js';
 import { detectPdfAInfo } from './pdfa.js';
-import { decodePdfName, findDictStart, hasDuplicateDictKeys } from './dict.js';
+import { decodePdfName, findDictStart, hasDuplicateDictKeys, isPdfNull } from './dict.js';
 
 const BYTERANGE_PLACEHOLDER = '[0 0000000000 0000000000 0000000000]';
 
@@ -685,7 +685,7 @@ export function appendDssIncrementalUpdate(
         if (vriOcsps.length > 0) vriFields.push(`/OCSP [${vriOcsps.join(' ')}]`);
         if (vriCrls.length > 0) vriFields.push(`/CRL [${vriCrls.join(' ')}]`);
         const resolvedTimestamp = timestamp && resolveValue(doc, timestamp);
-        vriFields.push(resolvedTimestamp && resolvedTimestamp !== 'null' ? `/TS ${timestamp}` : `/TU ${tuDateStr}`);
+        vriFields.push(resolvedTimestamp && !isPdfNull(resolvedTimestamp) ? `/TS ${timestamp}` : `/TU ${tuDateStr}`);
 
         const vriEntryObjNum = allocateObjNum();
         newObjects.push({
@@ -750,7 +750,7 @@ function extensionDictionary(doc: ParsedPdfDocument, parent: string, key: string
     const raw = extractDictEntry(parent, key);
     if (raw === undefined) return undefined;
     const dict = resolveValue(doc, raw)?.trim();
-    if (dict === 'null') return undefined;
+    if (dict && isPdfNull(dict)) return undefined;
     if (!dict || findDictStart(dict) < 0 || hasDuplicateDictKeys(dict)) {
         throw new PadesError(`Invalid PDF /${key} dictionary`, { code: 'INVALID_PDF' });
     }

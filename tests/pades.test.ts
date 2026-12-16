@@ -2602,7 +2602,7 @@ keyUsage = critical, nonRepudiation
         expect(extractDictEntry(entry, 'Type')).toBe('/VRI');
         expect(extractDictEntry(entry, 'TU')).toBeUndefined();
         const nullObj = origTailDoc.maxObjNum + 1;
-        const nullBody = `\n${nullObj} 0 obj\nnull\nendobj\n`;
+        const nullBody = `\n${nullObj} 0 obj\n% optional timestamp\nnull % absent\nendobj\n`;
         const nullVri = updatedVriBody.replace(`/TS ${certStreamRef.objNum} 0 R`, `/TS ${nullObj} 0 R`);
         const vriBody = `${vriEntryRef!.objNum} 0 obj\n${nullVri}\nendobj\n`;
         const nullTail = nullBody + vriBody +
