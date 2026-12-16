@@ -10,6 +10,15 @@ npm install node-pades
 
 Requires Node.js `>= 20.0.0`. Ships dual **ESM + CJS** builds with full TypeScript declarations (`.d.ts` / `.d.cts`).
 
+## Upgrading from 0.7.0 to 0.8.0
+
+- **Profile detection:** `adbe.pkcs7.detached` signatures can still pass verification but no longer report a PAdES Baseline level. Handle absent `detectedLevel` and `overallLevel` for non-Baseline and mixed documents. Use `status` for the validation decision.
+- **Time and revocation:** a signature timestamp at or after revocation alone no longer establishes `TOTAL_FAILED / REVOKED`. Without sufficient proof, expect `INDETERMINATE / REVOKED_NO_POE`, not a valid signature. Handle the new `TIMESTAMP_ORDER_FAILURE` in exhaustive sub-indication switches. See [temporal validation](#offline-eu-dss-interoperability).
+- **XML consumers:** select `MainIndication` under `SignatureValidationStatus`, not the first occurrence. Reports now include constraint results and evidence references when available. Unsigned PDFs still fail without a synthetic signature identifier. See [XML changes and status mappings](#offline-xml-validation).
+- **PDF generation:** corrected PDF 1.7 extension declarations and PDF 1.x timestamp VRI keys affect newly generated revisions. Existing signatures do not need to be regenerated to use the verifier.
+
+Node.js 20 remains the minimum. The [independent validation tools](#validation-evidence) are test-only; the package has no runtime dependencies.
+
 ## Features
 
 - **All PAdES conformance levels**: `B-B`, `B-T` (RFC 3161), `B-LT` (`/DSS` + `/VRI` with `/TU` + per-certificate OCSP/CRL + configurable OCSP `CertID` SHA-1/SHA-2 & RFC 8954 Nonce + delegated OCSP responder recursion + AIA `caIssuers`), `B-LTA` (`DocTimeStamp` `/ETSI.RFC3161` + `extendLta()` archival renewal)

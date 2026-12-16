@@ -1,5 +1,6 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it, onTestFailed } from 'vitest';
@@ -33,10 +34,16 @@ function validate(xml: string, expectedError?: string) {
     else expect(result.stderr.trim()).toBe('- validates');
 }
 
+let pki: TestPki;
+let lastXml: string | undefined;
+
 function xpath(xml: string, expression: string): string {
-    return execFileSync('xmllint', ['--nonet', '--xpath', `string(${expression})`, '-'], {
-        ...xmlOptions, input: xml,
-    }).replace(/\n$/, '');
+    const file = resolve(pki.dir, 'report.xml');
+    if (xml !== lastXml) {
+        writeFileSync(file, xml);
+        lastXml = xml;
+    }
+    return execFileSync('xmllint', ['--nonet', '--xpath', `string(${expression})`, file], xmlOptions).replace(/\n$/, '');
 }
 
 function checkStatus(xml: string, report: VerificationResult) {
@@ -58,11 +65,11 @@ function digest(data: Buffer) {
 }
 
 describe('ETSI TS 119 102-2 V1.4.1', () => {
-    let pki: TestPki;
     let signed: Buffer;
     let verified: VerificationResult;
     beforeAll(async () => {
         pki = createTestPki();
+        lastXml = undefined;
         signed = await signPdf(createClassicPdf(), {
             level: 'B-B', fieldName: 'Approval <A>&"1"',
             signer: createPemSigner({
