@@ -1,6 +1,6 @@
 # node-pades
 
-Zero-dependency Node.js TypeScript library for **PAdES** (**B-B**, **B-T**, **B-LT**, **B-LTA**) PDF digital signatures compliant with **ETSI EN 319 142-1 / 142-2**, **ETSI EN 319 102-1**, **ETSI TS 119 102-2 (XML Validation Reports)**, **ETSI TS 119 312**, **ETSI EN 319 412-5 (eIDAS QCStatements)**, **ETSI TS 119 612 (EU Trusted Lists)**, **ISO 32000-1 / ISO 32000-2**, **ISO 19005 (PDF/A-safe)**, **RFC 5652**, **RFC 5035**, **RFC 3161 / 5816**, **RFC 6960 / 8954**, **RFC 5280**, and **RFC 8419**.
+Zero-dependency Node.js TypeScript library for signing and verifying **PAdES** (**B-B**, **B-T**, **B-LT**, **B-LTA**) PDFs. See the [standards matrix](#standards--interoperability-matrix) for supported features and the [validation evidence](#validation-evidence) for what independent tools check.
 
 ## Installation
 
@@ -35,6 +35,22 @@ Requires Node.js `>= 20.0.0`. Ships dual **ESM + CJS** builds with full TypeScri
 `detectedLevel` describes the Baseline profile of an `ETSI.CAdES.detached` signature, not its validation status. Adobe CMS signatures remain verifiable, but neither the API nor the XML report assigns them a Baseline level. With `adbe.pkcs7.detached`, `level` selects the signing steps only. `overallLevel` is the lowest common level across non-timestamp signatures and is absent for mixed Adobe/CAdES documents.
 
 For PDF 1.7, CAdES uses ESIC level 2 and validation updates use ADBE level 8. Timestamp VRI keys include the full padded `/Contents` value on PDF 1.x. PDF 2.0 uses native validation structures.
+
+### Validation evidence
+
+The [CI workflow](.github/workflows/ci.yml) uses synthetic documents and an ephemeral PKI. The following counts are minimums, not a claim of exhaustive conformance. Each job requires a successful process and a [complete Vitest report](tests/require-passed.jq) with every reported case passing. A skipped test fails the job even if the count still exceeds the minimum.
+
+| Suite | Minimum | Positive evidence | Negative control or limit |
+| --- | ---: | --- | --- |
+| [Core](tests/pades.test.ts), Node 20/22/24 | 58 | Signing, verification, incremental updates, VRI keys, PDF extensions | Modified content, invalid certificates and mixed Adobe/Baseline classifications |
+| [Poppler / OpenSSL](tests/interop.ts) | 4 | Approval signatures at four levels and RFC 3161 archive token | Poppler does not establish trust; modified approval covered separately by DSS |
+| [EU DSS](tests/dss.ts) | 18 | RSA and EC, OCSP and CRL, multiple signatures, renewal and reverse signing | Missing trust or evidence, revocation boundaries, modified approval under a valid timestamp |
+| [veraPDF](tests/verapdf.ts) | 12 | Same-profile preservation across 11 PDF/A profiles | Missing catalog metadata must fail the expected PDF/A-2 rule |
+| [ETSI XML](tests/xml.ts) | 10 | Official TS 119 102-2 V1.4.1 XSD, digest and reference checks | Missing verdict, contradictory status and rejected certificate bindings |
+
+These tests do not certify a real signer, establish Trusted List authenticity, assess every algorithm against ETSI TS 119 312 at a given date, or prove full compliance with every clause of the listed standards. For external validation, run the [development commands](#interactive-demos--development-scripts) after the respective setup steps. Compare case names and verdicts, not PDF bytes: certificates and times change on each run.
+
+For a discrepancy, record the commit, tool versions, UTC time, policy, test name, synthetic PDF SHA-256, revision and signature, applicable requirement, expected and observed results. Keep only the affected case's sanitized diagnostic summary; never upload the PKI directory, keys or source documents.
 
 ## Quick Start: Local PEM Signer (3 lines)
 

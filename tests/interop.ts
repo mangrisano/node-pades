@@ -49,7 +49,7 @@ describe('Poppler interoperability', () => {
 
         const pdfPath = join(pki.dir, `interop-${level}.pdf`);
         writeFileSync(pdfPath, signedPdf);
-        const result = spawnSync('pdfsig', ['-nocert', '-no-ocsp', pdfPath], { encoding: 'utf8' });
+        const result = spawnSync('pdfsig', ['-nocert', '-no-ocsp', pdfPath], { encoding: 'utf8', timeout: 10000 });
         if (result.error) {
             throw result.error;
         }
@@ -87,7 +87,7 @@ describe('Poppler interoperability', () => {
                 contentPath,
                 '-CAfile',
                 join(pki.dir, 'root.crt'),
-            ]);
+            ], { timeout: 10000 });
         }
     });
 });

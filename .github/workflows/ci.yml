@@ -21,11 +21,13 @@ jobs:
                   cache: npm
             - run: npm ci
             - run: npm run typecheck
-            - run: npm test
+            - run: npm test -- --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/results.json"
+            - run: jq -se --argjson minimum 58 -f tests/require-passed.jq "$RUNNER_TEMP/results.json"
             - run: npm run build
 
     interop:
         runs-on: ubuntu-latest
+        timeout-minutes: 10
 
         steps:
             - uses: actions/checkout@v4
@@ -36,7 +38,8 @@ jobs:
             - run: sudo apt-get update
             - run: sudo apt-get install --yes --no-install-recommends poppler-utils
             - run: npm ci
-            - run: npm run test:interop
+            - run: npm run test:interop -- --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/results.json"
+            - run: jq -se --argjson minimum 4 -f tests/require-passed.jq "$RUNNER_TEMP/results.json"
 
     dss:
         runs-on: ubuntu-latest
@@ -53,11 +56,8 @@ jobs:
                   java-version: '21'
             - run: npm ci
             - run: npm run dss:setup
-            - run: npm run test:dss -- --reporter=default --reporter=json --outputFile.json=tests/dss/target/results.json
-            - name: Require the complete DSS matrix
-              run: |
-                  jq -e '.success and .numPassedTests >= 18 and .numPassedTests == .numTotalTests' \
-                      tests/dss/target/results.json
+            - run: npm run test:dss -- --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/results.json"
+            - run: jq -se --argjson minimum 18 -f tests/require-passed.jq "$RUNNER_TEMP/results.json"
 
     verapdf:
         runs-on: ubuntu-latest
@@ -74,11 +74,8 @@ jobs:
                   java-version: '21'
             - run: npm ci
             - run: npm run verapdf:setup
-            - run: npm run test:verapdf -- --reporter=default --reporter=json --outputFile.json=tests/verapdf/target/results.json
-            - name: Require all PDF/A profiles and the negative control
-              run: |
-                  jq -e '.success and .numPassedTests >= 12 and .numPassedTests == .numTotalTests' \
-                      tests/verapdf/target/results.json
+            - run: npm run test:verapdf -- --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/results.json"
+            - run: jq -se --argjson minimum 12 -f tests/require-passed.jq "$RUNNER_TEMP/results.json"
 
     xml:
         runs-on: ubuntu-latest
@@ -93,8 +90,5 @@ jobs:
             - run: sudo apt-get install --yes --no-install-recommends libxml2-utils
             - run: npm ci
             - run: npm run xml:setup
-            - run: npm run test:xml -- --reporter=default --reporter=json --outputFile.json=tests/xml/target/results.json
-            - name: Require the complete XML validation matrix
-              run: |
-                  jq -e '.success and .numPassedTests >= 10 and .numPassedTests == .numTotalTests' \
-                      tests/xml/target/results.json
+            - run: npm run test:xml -- --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/results.json"
+            - run: jq -se --argjson minimum 10 -f tests/require-passed.jq "$RUNNER_TEMP/results.json"
