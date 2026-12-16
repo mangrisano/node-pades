@@ -463,6 +463,10 @@ export function createClassicPdf(header = '%PDF-1.4\n'): Buffer {
         '5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n',
     ];
 
+    return assembleClassicPdf(header, objects);
+}
+
+export function assembleClassicPdf(header: string, objects: string[], trailerEntries = ''): Buffer {
     const offsets: number[] = [];
     let body = header;
     for (const obj of objects) {
@@ -475,6 +479,6 @@ export function createClassicPdf(header = '%PDF-1.4\n'): Buffer {
     for (const off of offsets) {
         xref += `${String(off).padStart(10, '0')} 00000 n \n`;
     }
-    const trailer = `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+    const trailer = `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R ${trailerEntries}>>\nstartxref\n${xrefOffset}\n%%EOF\n`;
     return Buffer.from(body + xref + trailer, 'latin1');
 }

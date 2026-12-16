@@ -58,3 +58,24 @@ jobs:
               run: |
                   jq -e '.success and .numPassedTests >= 18 and .numPassedTests == .numTotalTests' \
                       tests/dss/target/results.json
+
+    verapdf:
+        runs-on: ubuntu-latest
+        timeout-minutes: 10
+        steps:
+            - uses: actions/checkout@v6
+            - uses: actions/setup-node@v6
+              with:
+                  node-version: 22
+                  cache: npm
+            - uses: actions/setup-java@v5
+              with:
+                  distribution: temurin
+                  java-version: '21'
+            - run: npm ci
+            - run: npm run verapdf:setup
+            - run: npm run test:verapdf -- --reporter=default --reporter=json --outputFile.json=tests/verapdf/target/results.json
+            - name: Require all PDF/A profiles and the negative control
+              run: |
+                  jq -e '.success and .numPassedTests >= 12 and .numPassedTests == .numTotalTests' \
+                      tests/verapdf/target/results.json
