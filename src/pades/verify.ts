@@ -1483,7 +1483,7 @@ function deriveEtsiStatus(input: {
         return { status: 'TOTAL_FAILED', subIndication: 'FORMAT_FAILURE' };
     }
     // A completed digest comparison is conclusive even when policy later blocks signature verification.
-    if (input.digestMismatch) {
+    if (input.digestMismatch && !input.invalidSignatureFormat) {
         return { status: 'TOTAL_FAILED', subIndication: 'HASH_FAILURE' };
     }
     // 2. Cryptographic algorithm constraints (weak hash/key)

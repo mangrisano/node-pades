@@ -178,6 +178,12 @@ describe('ETSI TS 119 102-2 V1.4.1', () => {
                 valid: false, integrityValid: false, status: 'TOTAL_FAILED', subIndication: 'HASH_FAILURE',
             });
             checkStatus(formatValidationReportXml(modified), modified);
+            if (source === signed) {
+                pdf.write(encodeOid(OID.SHA384_WITH_RSA).toString('hex'), sig.contentsSpan![0] + 1 + offset * 2);
+                expect(verifyPdf(pdf, { trustedCertificates: [pki.rootCertPem] }).signatures[0]).toMatchObject({
+                    status: 'TOTAL_FAILED', subIndication: 'FORMAT_FAILURE',
+                });
+            }
         }
     });
 
