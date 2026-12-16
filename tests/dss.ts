@@ -5,7 +5,7 @@ import { delimiter, join } from 'node:path';
 import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { PDFDocument } from 'pdf-lib';
-import { addDocTimestamp, createPemSigner, extendLta, formatValidationReportXml, parseCertificate, parseCmsSignedData, signPdf, verifyPdf } from '../src/index.js';
+import { addDocTimestamp, addLtv, createPemSigner, extendLta, formatValidationReportXml, parseCertificate, parseCmsSignedData, signPdf, verifyPdf } from '../src/index.js';
 import { extractExistingSignatures, parsePdfDocument } from '../src/pdf/parser.js';
 import { extractSignedBytes } from '../src/pdf/incremental.js';
 import {
@@ -47,7 +47,7 @@ describe('EU DSS offline validation', () => {
     afterAll(() => pki?.cleanup());
 
     async function validate(pdf: Buffer, externalCrl: boolean, trusted = true,
-        inspect?: { chain: 'chain' | 'tsa'; validationDate: Date }) {
+        inspect?: { chain: 'chain' | 'tsa' | 'history'; validationDate: Date }) {
         const file = join(pki.dir, 'sample.pdf');
         writeFileSync(file, pdf);
         const root = trusted ? 'root.crt' : 'untrusted.crt';
@@ -286,6 +286,96 @@ describe('EU DSS offline validation', () => {
     describe('archive continuity', () => {
         let first: TestPki;
         beforeAll(() => { first = createShortLivedTsa(pki); });
+
+        it.each([
+            { inclusion: 'early', issued: 0 },
+            { inclusion: 'late', issued: 0 },
+            { inclusion: 'unsealed', issued: 0 },
+            { inclusion: 'absent', issued: 0 },
+            { inclusion: 'late', issued: 15 },
+            { inclusion: 'late', issued: 25 },
+            { inclusion: 'late-renewal', issued: 0 },
+        ])('historical TSA OCSP: $inclusion, issued at $issued seconds', async ({ inclusion, issued }) => {
+            const start = Math.ceil(Date.now() / 1000) * 1000 + 5000;
+            const at = (seconds: number) => new Date(start + seconds * 1000);
+            const renewal = 48 * 3600;
+            const nextUpdate = 72 * 3600;
+            const oldNextUpdate = issued === 0 ? nextUpdate : 60;
+            const original = createMockTsaClient(first, { genTime: at(0), stepSeconds: 10 });
+            const signer = createSignedOcspResponse(pki, pki.rsaSignerCertPem, 'good', at(0), at(nextUpdate));
+            const current = createSignedOcspResponse(pki, pki.tsaCertPem, 'good', at(0), at(nextUpdate));
+            const old = createSignedOcspResponse(pki, first.tsaCertPem, 'good', at(issued), at(oldNextUpdate));
+            // Construct incomplete revisions without relaxing verification.
+            const evidence = (...ocsps: Buffer[]) => ({
+                strictLtv: false,
+                revocationProvider: {
+                    async collectValidationData(certs: Buffer[]) {
+                        return { certs, crls: [], ocsps: [signer, ...ocsps] };
+                    },
+                },
+            });
+            const lt = await signPdf(createClassicPdf(), {
+                ...options(), signingDate: at(0), level: 'B-LT', tsa: original, ...evidence(),
+            });
+            let pdf = await addDocTimestamp(lt, { tsa: original });
+            const lateRenewal = inclusion === 'late-renewal';
+            if (!lateRenewal) {
+                pdf = await extendLta(pdf, {
+                    tsa: createMockTsaClient(pki, { genTime: at(20) }),
+                    ...(inclusion === 'early' ? evidence(current, old) : evidence(current)),
+                });
+            }
+            const absent = inclusion === 'absent';
+            const sealed = !absent && inclusion !== 'unsealed';
+            pdf = await extendLta(pdf, {
+                tsa: createMockTsaClient(pki, { genTime: at(renewal) }),
+                ...(sealed ? evidence(current, old) : evidence(current)),
+            });
+            if (inclusion === 'unsealed') pdf = await addLtv(pdf, evidence(current, old));
+            const validationDate = at(renewal + 5);
+            const { report, lines } = await validate(pdf, false, true, { chain: 'history', validationDate });
+            const basic = absent ? 'INDETERMINATE CERTIFICATE_CHAIN_GENERAL_FAILURE'
+                : 'INDETERMINATE OUT_OF_BOUNDS_NOT_REVOKED';
+            const archive = absent || lateRenewal ? basic : 'PASSED null';
+            const control = absent ? '-' : validationDate.getTime();
+            const renewals = lateRenewal ? [renewal] : [20, renewal];
+            const best = lateRenewal ? renewal : absent ? 20 : 0;
+            expect(lines, createHash('sha256').update(pdf).digest('hex')).toEqual([
+                'policy IGNORE -',
+                approval(absent ? 'B-T' : 'B-LTA'),
+                `best Signature1 ${at(best).getTime()}`,
+                'evidence Mario Rossi RSA OCSP GOOD -', 'evidence NodePades Test TSA OCSP GOOD -',
+                'revocation OCSP true', 'revocation OCSP true',
+                `freshness NodePades Test TSA ${start} ${at(nextUpdate).getTime()} PASSED null`,
+                ...(absent ? [] : [
+                    'evidence Short TSA OCSP GOOD -', 'revocation OCSP true',
+                    `freshness Short TSA ${at(issued).getTime()} ${at(oldNextUpdate).getTime()} PASSED null`,
+                ]),
+                `timestamp SIGNATURE_TIMESTAMP true true true 1 0 0 ${start}`,
+                `timestamp DOCUMENT_TIMESTAMP true true true 1 1 1 ${at(10).getTime()}`,
+                `validation SIGNATURE_TIMESTAMP ${start} ${basic}`,
+                `validation DOCUMENT_TIMESTAMP ${at(10).getTime()} ${basic}`,
+                `archive ${start} ${archive} ${control}`,
+                `archive ${at(10).getTime()} ${archive} ${control}`,
+                ...renewals.flatMap((offset, i) => {
+                    const coversOld = offset === renewal ? sealed : inclusion === 'early';
+                    const time = at(offset).getTime();
+                    return [
+                        `timestamp DOCUMENT_TIMESTAMP true true true 1 ${i + 2} ${coversOld ? 3 : 2} ${time}`,
+                        `validation DOCUMENT_TIMESTAMP ${time} PASSED null`,
+                        `archive ${time} PASSED null -`,
+                    ];
+                }),
+            ].sort());
+            expect(report).toMatchObject({
+                status: 'INDETERMINATE',
+                signatures: [
+                    { status: 'INDETERMINATE', bestSignatureTime: at(lateRenewal ? renewal : 20) },
+                    { status: 'INDETERMINATE', subIndication: 'OUT_OF_BOUNDS_NO_POE', bestSignatureTime: undefined },
+                    ...renewals.map(offset => ({ isDocTimestamp: true, status: 'TOTAL_PASSED', bestSignatureTime: at(offset) })),
+                ],
+            });
+        });
 
         it.each(['complete', 'missing', 'expired', 'modified'])('checks two renewals: %s', async scenario => {
             const start = Math.ceil(Date.now() / 1000) * 1000 + 5000;
