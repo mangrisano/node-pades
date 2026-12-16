@@ -937,7 +937,8 @@ function verifyCmsPadesSignature(
                     ctx,
                     vriTsDer,
                     cms.signerInfo.signatureValue,
-                    proofs,
+                    // A later DSS update may have added this stream after the approval was timestamped.
+                    { all: [] },
                     vriErrors,
                     warnings,
                     'VRI timestamp',
