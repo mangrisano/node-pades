@@ -1,3 +1,4 @@
+import { hashNameToOid, type CmsHashAlgorithmName } from '../asn1/oids.js';
 import type {
     EidasQualificationLevel,
     EtsiSubIndication,
@@ -31,13 +32,13 @@ const SUB_INDICATION_URI: Record<EtsiSubIndication, string> = {
     TIMESTAMP_ORDER_FAILURE: 'urn:etsi:019102:subindication:TIMESTAMP_ORDER_FAILURE',
     REVOCATION_OUT_OF_BOUNDS_NO_POE: 'urn:etsi:019102:subindication:REVOCATION_OUT_OF_BOUNDS_NO_POE',
     OUT_OF_BOUNDS_NO_POE: 'urn:etsi:019102:subindication:OUT_OF_BOUNDS_NO_POE',
-    OUT_OF_BOUNDS_NOT_REVOKED: 'urn:etsi:019102:subindication:OUT_OF_BOUNDS_NOT_REVOKED',
+    OUT_OF_BOUNDS_NOT_REVOKED: 'urn:etsi:019102:subindication:CUSTOM',
     CRYPTO_CONSTRAINTS_FAILURE: 'urn:etsi:019102:subindication:CRYPTO_CONSTRAINTS_FAILURE',
     NO_CERTIFICATE_CHAIN_FOUND: 'urn:etsi:019102:subindication:NO_CERTIFICATE_CHAIN_FOUND',
     CERTIFICATE_CHAIN_GENERAL_FAILURE: 'urn:etsi:019102:subindication:CERTIFICATE_CHAIN_GENERAL_FAILURE',
     TRY_LATER: 'urn:etsi:019102:subindication:TRY_LATER',
     NO_POE: 'urn:etsi:019102:subindication:NO_POE',
-    GENERIC: 'urn:etsi:019102:subindication:GENERIC',
+    GENERIC: 'urn:etsi:019102:subindication:CUSTOM',
 };
 
 const QUALIFICATION_URI: Record<EidasQualificationLevel, string> = {
@@ -51,10 +52,10 @@ const QUALIFICATION_URI: Record<EidasQualificationLevel, string> = {
  * Escapes XML 1.0 special characters and strips illegal XML 1.0 control characters.
  */
 function escapeXml(raw: string): string {
-    // Strip illegal XML 1.0 C0 control characters (except TAB 0x09, LF 0x0A, CR 0x0D)
-    const clean = raw.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '');
+    const clean = raw.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\uD800-\uDFFF\uFFFE\uFFFF]/gu, '');
     return clean
         .replace(/&/g, '&amp;')
+        .replace(/\r/g, '&#13;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;')
@@ -70,24 +71,116 @@ function formatReportDataItem(typeUri: string, value: string): string {
     ].join('\n');
 }
 
+function formatDigest({ algorithm, value }: { algorithm: CmsHashAlgorithmName; value: string }): string {
+    return `<vr:DigestAlgAndValue><ds:DigestMethod Algorithm="urn:oid:${hashNameToOid(algorithm)}"/>` +
+        `<ds:DigestValue>${escapeXml(value)}</ds:DigestValue></vr:DigestAlgAndValue>`;
+}
+
+function validationObject(objects: Map<string, string>, type: 'certificate' | 'timestamp', digest: string): string {
+    const id = `${type}-${Buffer.from(digest, 'base64').toString('hex')}`;
+    objects.set(id, [
+        `    <vr:ValidationObject id="${id}">`,
+        `      <vr:ObjectType>urn:etsi:019102:validationObject:${type}</vr:ObjectType>`,
+        `      <vr:ValidationObjectRepresentation>${formatDigest({ algorithm: 'sha256', value: digest })}</vr:ValidationObjectRepresentation>`,
+        `    </vr:ValidationObject>`,
+    ].join('\n'));
+    return id;
+}
+
+function formatConstraint(name: string, passed: boolean): string {
+    const status = passed ? 'passed' : 'failed';
+    return [
+        `      <vr:ValidationConstraint>`,
+        `        <vr:ValidationConstraintIdentifier>urn:node-pades:constraint:${name}</vr:ValidationConstraintIdentifier>`,
+        `        <vr:ConstraintStatus><vr:Status>urn:etsi:019102:constraintStatus:applied</vr:Status></vr:ConstraintStatus>`,
+        `        <vr:ValidationStatus><vr:MainIndication>urn:etsi:019102:mainindication:${status}</vr:MainIndication></vr:ValidationStatus>`,
+        `      </vr:ValidationConstraint>`,
+    ].join('\n');
+}
+
+function formatAttributes(sig: SignatureVerificationDetail, objects: Map<string, string>, certId?: string): string {
+    const lines = ['    <vr:SignatureAttributes>'];
+    const refs = sig.reportEvidence?.certificateRefs;
+    if (refs?.length) {
+        lines.push('      <vr:SigningCertificate Signed="true">');
+        for (const [index, ref] of refs.entries()) {
+            if (index === 0 && certId && sig.essCertIdValid) {
+                lines.push(`        <vr:AttributeObject VOReference="${certId}"/>`);
+            } else {
+                lines.push(`        <vr:CertID><ds:DigestMethod Algorithm="urn:oid:${escapeXml(ref.algorithmOid)}"/>` +
+                    `<ds:DigestValue>${escapeXml(ref.value)}</ds:DigestValue></vr:CertID>`);
+            }
+        }
+        lines.push('      </vr:SigningCertificate>');
+    }
+    const time = /^D:(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)Z$/.exec(sig.signingDate ?? '');
+    if (time) {
+        const iso = `${time[1]}-${time[2]}-${time[3]}T${time[4]}:${time[5]}:${time[6]}Z`;
+        if (Number.isFinite(Date.parse(iso)) && new Date(iso).toISOString() === iso.replace('Z', '.000Z') && time[1] !== '0000') {
+            lines.push(`      <vr:SigningTime Signed="true"><vr:Time>${iso}</vr:Time></vr:SigningTime>`);
+        }
+    }
+    if (sig.signaturePolicyOid) {
+        lines.push(`      <vr:SigPolicyIdentifier Signed="true"><vr:SigPolicyId>urn:oid:${escapeXml(sig.signaturePolicyOid)}</vr:SigPolicyId></vr:SigPolicyIdentifier>`);
+    }
+    if (sig.commitmentTypeOid) {
+        lines.push(`      <vr:CommitmentTypeIndication Signed="true"><vr:CommitmentTypeIdentifier>urn:oid:${escapeXml(sig.commitmentTypeOid)}</vr:CommitmentTypeIdentifier></vr:CommitmentTypeIndication>`);
+    }
+    if (sig.reportEvidence?.messageDigest) {
+        lines.push(`      <vr:MessageDigest Signed="true"><vr:Digest>${escapeXml(sig.reportEvidence.messageDigest)}</vr:Digest></vr:MessageDigest>`);
+    }
+    for (const [tag, timestamp] of [
+        ['AllDataObjectsTimeStamp', sig.contentTimestamp],
+        [sig.isDocTimestamp ? 'DocTimeStamp' : 'SignatureTimeStamp', sig.timestamp],
+    ] as const) {
+        if (!timestamp?.genTime) continue;
+        lines.push(`      <vr:${tag} Signed="${tag === 'AllDataObjectsTimeStamp'}">`);
+        if (timestamp.tokenDigest) {
+            const id = validationObject(objects, 'timestamp', timestamp.tokenDigest);
+            lines.push(`        <vr:AttributeObject VOReference="${id}"/>`);
+        }
+        lines.push(`        <vr:TimeStampValue>${timestamp.genTime.toISOString()}</vr:TimeStampValue>`, `      </vr:${tag}>`);
+    }
+    for (const [tag, value] of [
+        ['SubFilter', sig.subFilter], ['Reason', sig.reason], ['Name', sig.name], ['ContactInfo', sig.contactInfo],
+    ]) {
+        if (value) lines.push(`      <vr:${tag} Signed="true"><vr:${tag}Element>${escapeXml(value)}</vr:${tag}Element></vr:${tag}>`);
+    }
+    lines.push(`      <vr:ByteRange>${escapeXml(sig.byteRange.join(' '))}</vr:ByteRange>`, '    </vr:SignatureAttributes>');
+    return lines.join('\n');
+}
+
 function formatSignatureReport(
     sig: SignatureVerificationDetail,
     idx: number,
     validationTimeIso: string,
+    objects: Map<string, string>,
     documentName?: string,
 ): string {
     const lines: string[] = [];
     const sigId = `SIG-${idx + 1}`;
-    // Exact ETSI TS 119 102-2 SignatureValidationReportType xs:sequence order:
-    // SignatureIdentifier -> ValidationTimeInfo -> SignatureAttributes -> SignatureQuality -> SignatureValidationStatus
+    const evidence = sig.reportEvidence;
     lines.push(`  <vr:SignatureValidationReport>`);
     lines.push(`    <vr:SignatureIdentifier id="${sigId}">`);
+    if (evidence?.signature) lines.push(`      ${formatDigest(evidence.signature)}`);
     lines.push(`      <vr:HashOnly>false</vr:HashOnly>`);
     lines.push(`      <vr:DocHashOnly>false</vr:DocHashOnly>`);
     lines.push(`      <vr:DAIdentifier>${escapeXml(sig.fieldName)}</vr:DAIdentifier>`);
     lines.push(`    </vr:SignatureIdentifier>`);
+    const constraints: string[] = [];
+    if (sig.isDocTimestamp && evidence && sig.timestamp) {
+        constraints.push(formatConstraint('timestamp-token', sig.timestamp.valid));
+    } else {
+        if (evidence?.document) constraints.push(formatConstraint('integrity', sig.integrityValid));
+        if (evidence?.cryptoChecked) constraints.push(formatConstraint('cryptographic-verification', sig.cryptoValid));
+    }
+    if (sig.chainTrusted !== undefined) constraints.push(formatConstraint('trusted-chain', sig.chainTrusted));
+    if (constraints.length) {
+        lines.push('    <vr:ValidationConstraintsEvaluationReport>', ...constraints, '    </vr:ValidationConstraintsEvaluationReport>');
+    }
 
-    const bestTimeIso = (sig.bestSignatureTime ?? new Date(validationTimeIso)).toISOString();
+    const bestTimeIso = sig.isDocTimestamp && sig.status !== 'TOTAL_PASSED'
+        ? validationTimeIso : sig.bestSignatureTime?.toISOString() ?? validationTimeIso;
     lines.push(`    <vr:ValidationTimeInfo>`);
     lines.push(`      <vr:ValidationTime>${validationTimeIso}</vr:ValidationTime>`);
     lines.push(`      <vr:BestSignatureTime>`);
@@ -96,21 +189,20 @@ function formatSignatureReport(
     lines.push(`      </vr:BestSignatureTime>`);
     lines.push(`    </vr:ValidationTimeInfo>`);
 
-    if (sig.signaturePolicyOid || sig.commitmentTypeOid) {
-        lines.push(`    <vr:SignatureAttributes>`);
-        if (sig.signaturePolicyOid) {
-            lines.push(`      <vr:SigPolicyIdentifier>`);
-            lines.push(`        <vr:SigPolicyId>urn:oid:${escapeXml(sig.signaturePolicyOid)}</vr:SigPolicyId>`);
-            lines.push(`      </vr:SigPolicyIdentifier>`);
-        }
-        if (sig.commitmentTypeOid) {
-            lines.push(`      <vr:CommitmentTypeIndication>`);
-            lines.push(
-                `        <vr:CommitmentTypeIdentifier>urn:oid:${escapeXml(sig.commitmentTypeOid)}</vr:CommitmentTypeIdentifier>`,
-            );
-            lines.push(`      </vr:CommitmentTypeIndication>`);
-        }
-        lines.push(`    </vr:SignatureAttributes>`);
+    if (evidence?.document) {
+        lines.push(`    <vr:SignersDocument>${formatDigest(evidence.document)}</vr:SignersDocument>`);
+    }
+    let certId: string | undefined;
+    if (sig.signerCertificate) {
+        const digest = Buffer.from(sig.signerCertificate.fingerprint256, 'hex').toString('base64');
+        certId = validationObject(objects, 'certificate', digest);
+    }
+    lines.push(formatAttributes(sig, objects, certId));
+    if (certId && sig.signerCertificate) {
+        lines.push(`    <vr:SignerInformation>`);
+        lines.push(`      <vr:SignerCertificate VOReference="${certId}"/>`);
+        lines.push(`      <vr:Signer>${escapeXml(sig.signerCertificate.subject)}</vr:Signer>`);
+        lines.push(`    </vr:SignerInformation>`);
     }
 
     if (sig.signerCertificate?.eidasQualification) {
@@ -128,6 +220,9 @@ function formatSignatureReport(
     }
 
     const reportDataItems: string[] = [];
+    if (sig.subIndication === 'GENERIC' || sig.subIndication === 'OUT_OF_BOUNDS_NOT_REVOKED') {
+        reportDataItems.push(formatReportDataItem('urn:node-pades:sub-indication', sig.subIndication));
+    }
     if (sig.detectedLevel) {
         reportDataItems.push(formatReportDataItem('urn:node-pades:pades-level', sig.detectedLevel));
     }
@@ -152,6 +247,13 @@ function formatSignatureReport(
         reportDataItems.push(formatReportDataItem('urn:node-pades:validation:warning', warn));
     }
 
+    for (const rev of evidence?.revocations ?? []) {
+        const revokedId = validationObject(objects, 'certificate', Buffer.from(rev.fingerprint256, 'hex').toString('base64'));
+        lines.push(`      <vr:AssociatedValidationReportData><vr:RevocationStatusInformation>`);
+        lines.push(`        <vr:ValidationObjectId VOReference="${revokedId}"/>`);
+        lines.push(`        <vr:RevocationTime>${rev.time.toISOString()}</vr:RevocationTime>`);
+        lines.push(`      </vr:RevocationStatusInformation></vr:AssociatedValidationReportData>`);
+    }
     if (reportDataItems.length > 0) {
         lines.push(`      <vr:AssociatedValidationReportData>`);
         lines.push(`        <vr:AdditionalValidationReportData>`);
@@ -172,35 +274,29 @@ export function formatValidationReportXml(
     options?: FormatValidationReportOptions,
 ): string {
     const validationTimeIso = (options?.validationTime ?? result.validationTime ?? new Date()).toISOString();
-    const signatures =
-        result.signatures.length > 0
-            ? result.signatures
-            : [
-                  {
-                      fieldName: 'NONE',
-                      subFilter: '',
-                      isDocTimestamp: false,
-                      valid: false,
-                      status: 'TOTAL_FAILED' as const,
-                      subIndication: 'FORMAT_FAILURE' as const,
-                      integrityValid: false,
-                      cryptoValid: false,
-                      coversWholeDocument: false,
-                      essCertIdValid: false,
-                      byteRange: [0, 0, 0, 0] as [number, number, number, number],
-                      errors: ['Document contains no digital signatures'],
-                      warnings: [],
-                  },
-              ];
-
-    const body = signatures
-        .map((sig, i) => formatSignatureReport(sig, i, validationTimeIso, options?.documentName))
-        .join('\n');
+    const objects = new Map<string, string>();
+    const body = result.signatures.map((sig, i) =>
+        formatSignatureReport(sig, i, validationTimeIso, objects, options?.documentName));
+    if (!body.length) {
+        body.push(
+            '  <vr:SignatureValidationReport>',
+            '    <vr:SignatureValidationStatus>',
+            `      <vr:MainIndication>${MAIN_INDICATION_URI.TOTAL_FAILED}</vr:MainIndication>`,
+            `      <vr:SubIndication>${SUB_INDICATION_URI.FORMAT_FAILURE}</vr:SubIndication>`,
+            '      <vr:AssociatedValidationReportData><vr:AdditionalValidationReportData>',
+            ...(options?.documentName ? [formatReportDataItem('urn:node-pades:document-name', options.documentName)] : []),
+            formatReportDataItem('urn:node-pades:validation:error', 'Document contains no digital signatures'),
+            '      </vr:AdditionalValidationReportData></vr:AssociatedValidationReportData>',
+            '    </vr:SignatureValidationStatus>',
+            '  </vr:SignatureValidationReport>',
+        );
+    }
+    if (objects.size) body.push('  <vr:SignatureValidationObjects>', ...objects.values(), '  </vr:SignatureValidationObjects>');
 
     return [
         `<?xml version="1.0" encoding="UTF-8"?>`,
-        `<vr:ValidationReport xmlns:vr="${ETSI_VALIDATION_REPORT_NS}">`,
-        body,
+        `<vr:ValidationReport xmlns:vr="${ETSI_VALIDATION_REPORT_NS}" xmlns:ds="http://www.w3.org/2000/09/xmldsig#">`,
+        ...body,
         `</vr:ValidationReport>`,
         '',
     ].join('\n');
