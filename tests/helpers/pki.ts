@@ -235,6 +235,43 @@ extendedKeyUsage = critical, timeStamping
     };
 }
 
+/** Keep the TSA directly under the root while adding a separate issuing CA for the signer. */
+export function createIntermediateSigner(pki: TestPki) {
+    const run = (...args: string[]) => execFileSync('openssl', args, { cwd: pki.dir, stdio: 'pipe' });
+    run('req', '-new', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'issuer.key',
+        '-subj', '/CN=Test Issuing CA', '-out', 'issuer.csr');
+    run('x509', '-req', '-in', 'issuer.csr', '-CA', 'root.crt', '-CAkey', 'root.key',
+        '-set_serial', '0x2001', '-extfile', 'ca.cnf', '-extensions', 'v3_ca', '-out', 'issuer.crt');
+    run('x509', '-req', '-in', 'rsa.csr', '-CA', 'issuer.crt', '-CAkey', 'issuer.key',
+        '-set_serial', '0x2002', '-extfile', 'ca.cnf', '-extensions', 'v3_signer', '-out', 'leaf.crt');
+    const issuer = readFileSync(join(pki.dir, 'issuer.crt'), 'utf8');
+    const certificate = readFileSync(join(pki.dir, 'leaf.crt'), 'utf8');
+    const time = new Date(Math.ceil(Date.now() / 1000) * 1000 + 5000);
+    const utc = (date: Date) => date.toISOString().slice(2, 19).replace(/\D/g, '') + 'Z';
+    const config = readFileSync(join(pki.dir, 'ca.cnf'), 'utf8').replace('$dir/index.txt', '$dir/chain-index.txt');
+    writeFileSync(join(pki.dir, 'chain.cnf'), config);
+    writeFileSync(join(pki.dir, 'chain-index.txt'), '');
+    run('ca', '-batch', '-notext', '-config', 'chain.cnf', '-cert', 'issuer.crt', '-keyfile', 'issuer.key',
+        '-extensions', 'v3_signer', '-startdate', utc(new Date(time.getTime() + 1000)),
+        '-in', 'rsa.csr', '-out', 'future.crt');
+    const futureCertificate = readFileSync(join(pki.dir, 'future.crt'), 'utf8');
+    const ca = parseCertificate(issuer);
+    function crl(authority: 'issuer' | 'root', entry = '') {
+        writeFileSync(join(pki.dir, 'chain-index.txt'), entry);
+        const pem = run('ca', '-config', 'chain.cnf', '-cert', `${authority}.crt`, '-keyfile', `${authority}.key`,
+            '-gencrl', '-crl_lastupdate', utc(new Date(time.getTime() + (authority === 'issuer' ? 1000 : 3000))));
+        return execFileSync('openssl', ['crl', '-outform', 'DER'], { input: pem });
+    }
+    const leafCrl = crl('issuer');
+    return {
+        certificate, futureCertificate, issuer, time, leafCrl, fingerprint256: ca.fingerprint256,
+        issuerCrl(revokedAt?: Date, reason: 'cessationOfOperation' | 'CACompromise' = 'cessationOfOperation') {
+            return crl('root', revokedAt
+                ? `R\t${utc(ca.validTo)}\t${utc(revokedAt)},${reason}\t2001\tunknown\t/CN=Test Issuing CA\n` : '');
+        },
+    };
+}
+
 /**
  * Creates a custom async Signer backed by a PEM private key (simulates HSM/KMS/remote signer).
  */

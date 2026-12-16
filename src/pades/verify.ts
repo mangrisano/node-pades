@@ -641,6 +641,7 @@ function verifyCmsPadesSignature(
     let digestMismatch = false;
     let cryptoValid = false;
     let cryptoPolicyRejected = false;
+    let proofBeforeIssuance = false;
     let essCertIdValid = false;
     let signerCertInfo: SignatureVerificationDetail['signerCertificate'];
     let chainTrusted: boolean | undefined;
@@ -959,6 +960,10 @@ function verifyCmsPadesSignature(
                 chainTrusted = verifiedChain !== undefined;
                 if (!chainTrusted) {
                     errors.push('Signer certificate chain is not trusted');
+                } else if (bestProof && compareTimes(bestProof, { genTime: cms.signerCertificate.validFrom },
+                    bestProof.accuracyMicros ?? 0n) < 0) {
+                    proofBeforeIssuance = true;
+                    errors.push('Trusted signature proof predates signer certificate issuance');
                 }
             } else if (ctx.options.allowUntrusted) {
                 warnings.push('No trustedCertificates provided; certificate chain trust was not verified');
@@ -1033,6 +1038,7 @@ function verifyCmsPadesSignature(
 
     const etsi = deriveEtsiStatus({
         valid: sigValid,
+        proofBeforeIssuance,
         digestMismatch,
         cryptoPolicyRejected,
         invalidSignatureFormat: reportEvidence?.cryptoChecked === false && !cryptoPolicyRejected,
@@ -1308,13 +1314,17 @@ function verifyRevocationAcrossChain(
                 rev.revocationReason === 'keyCompromise' ||
                 rev.revocationReason === 'cACompromise' ||
                 rev.revocationReason === 'aACompromise';
-            // Preserve the reference proof for the whole chain. An earlier proof can also
-            // resolve signer revocation at a later explicit validation date (§5.5.4).
+            // EN 319 102-1 §5.5.4 step 4(a) covers both REVOKED_NO_POE and REVOKED_CA_NO_POE.
+            // A path valid at the explicit validation date need not have existed at proof time.
             const needsRecovery = rev.revocationTime && compareTimes({
                 genTime: rev.revocationTime, subMillis: rev.revocationSubMillis,
             }, { genTime: refDate }, 0n) <= 0;
-            const proof = needsRecovery && cIdx === 0 && verifiedChain && earlierSignerProof &&
-                compareTimes(earlierSignerProof, { genTime: refDate }, earlierSignerProof.accuracyMicros ?? 0n) < 0
+            const uncertainty = earlierSignerProof?.accuracyMicros ?? 0n;
+            const proof = needsRecovery && verifiedChain && earlierSignerProof &&
+                compareTimes(earlierSignerProof, { genTime: refDate }, uncertainty) < 0 &&
+                (cIdx === 0 || verifiedChain.every(cert =>
+                    compareTimes(earlierSignerProof, { genTime: cert.validFrom }, -uncertainty) >= 0 &&
+                    compareTimes(earlierSignerProof, { genTime: cert.validTo }, uncertainty) < 0))
                 ? earlierSignerProof : referenceProof;
             const margin = proof?.accuracyMicros ?? 0n;
             const cutoff = proof?.genTime ?? refDate;
@@ -1434,6 +1444,7 @@ function classifyEidasQualification(cert: ParsedCertificate): EidasQualification
 
 function deriveEtsiStatus(input: {
     valid: boolean;
+    proofBeforeIssuance?: boolean;
     invalidSignatureFormat?: boolean;
     digestMismatch?: boolean;
     cryptoPolicyRejected?: boolean;
@@ -1499,6 +1510,9 @@ function deriveEtsiStatus(input: {
     }
     if (!input.cryptoValid) {
         return { status: 'TOTAL_FAILED', subIndication: 'SIG_CRYPTO_FAILURE' };
+    }
+    if (input.proofBeforeIssuance) {
+        return { status: 'TOTAL_FAILED', subIndication: 'NOT_YET_VALID' };
     }
     // 4. Revocation (ETSI EN 319 102-1 Table 5: REVOKED vs REVOKED_NO_POE vs REVOKED_CA_NO_POE)
     if (input.errors.some((e) => e.includes('is REVOKED'))) {

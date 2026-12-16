@@ -29,6 +29,7 @@ const SUB_INDICATION_URI: Record<EtsiSubIndication, string> = {
     REVOKED: 'urn:etsi:019102:subindication:REVOKED',
     REVOKED_NO_POE: 'urn:etsi:019102:subindication:REVOKED_NO_POE',
     REVOKED_CA_NO_POE: 'urn:etsi:019102:subindication:REVOKED_CA_NO_POE',
+    NOT_YET_VALID: 'urn:etsi:019102:subindication:NOT_YET_VALID',
     TIMESTAMP_ORDER_FAILURE: 'urn:etsi:019102:subindication:TIMESTAMP_ORDER_FAILURE',
     REVOCATION_OUT_OF_BOUNDS_NO_POE: 'urn:etsi:019102:subindication:REVOCATION_OUT_OF_BOUNDS_NO_POE',
     OUT_OF_BOUNDS_NO_POE: 'urn:etsi:019102:subindication:OUT_OF_BOUNDS_NO_POE',
