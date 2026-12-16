@@ -2601,6 +2601,20 @@ keyUsage = critical, nonRepudiation
         expect(extractDictEntry(entry, 'TS')).toBe(`${certStreamRef.objNum} 0 R`);
         expect(extractDictEntry(entry, 'Type')).toBe('/VRI');
         expect(extractDictEntry(entry, 'TU')).toBeUndefined();
+        const nullObj = origTailDoc.maxObjNum + 1;
+        const nullBody = `\n${nullObj} 0 obj\nnull\nendobj\n`;
+        const nullVri = updatedVriBody.replace(`/TS ${certStreamRef.objNum} 0 R`, `/TS ${nullObj} 0 R`);
+        const vriBody = `${vriEntryRef!.objNum} 0 obj\n${nullVri}\nendobj\n`;
+        const nullTail = nullBody + vriBody +
+            `xref\n${vriEntryRef!.objNum} 1\n${String(bbWithLtv.length + nullBody.length).padStart(10, '0')} 00000 n \n` +
+            `${nullObj} 1\n${String(newObjOffset).padStart(10, '0')} 00000 n \n` +
+            `trailer\n<< /Size ${nullObj + 1} /Root ${origTailDoc.rootRef.objNum} 0 R /Prev ${origTailDoc.lastStartXref} >>\n` +
+            `startxref\n${bbWithLtv.length + nullBody.length + vriBody.length}\n%%EOF\n`;
+        const nullTs = Buffer.concat([bbWithLtv, Buffer.from(nullTail, 'latin1')]);
+        const fallback = parsePdfDocument(await addLtv(nullTs, { revocationProvider }));
+        const fallbackEntry = resolveValue(fallback, extractDictEntry(extractDssInfo(fallback).vriDictRaw!, vriDss.vriKeys[0]!))!;
+        expect(extractDictEntry(fallbackEntry, 'TU')).toBeDefined();
+        expect(extractDictEntry(fallbackEntry, 'TS')).toBeUndefined();
     });
 
     it('provides ready-to-use createPemSigner (RSA, RSA-PSS, ECDSA, encrypted key, mismatch guard) and ETSI TS 119 102-2 XML validation report', async () => {

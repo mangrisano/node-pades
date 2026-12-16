@@ -684,7 +684,8 @@ export function appendDssIncrementalUpdate(
         if (vriCerts.length > 0) vriFields.push(`/Cert [${vriCerts.join(' ')}]`);
         if (vriOcsps.length > 0) vriFields.push(`/OCSP [${vriOcsps.join(' ')}]`);
         if (vriCrls.length > 0) vriFields.push(`/CRL [${vriCrls.join(' ')}]`);
-        vriFields.push(timestamp && timestamp !== 'null' ? `/TS ${timestamp}` : `/TU ${tuDateStr}`);
+        const resolvedTimestamp = timestamp && resolveValue(doc, timestamp);
+        vriFields.push(resolvedTimestamp && resolvedTimestamp !== 'null' ? `/TS ${timestamp}` : `/TU ${tuDateStr}`);
 
         const vriEntryObjNum = allocateObjNum();
         newObjects.push({
