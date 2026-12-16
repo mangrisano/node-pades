@@ -2603,7 +2603,7 @@ keyUsage = critical, nonRepudiation
         expect(extractDictEntry(entry, 'TU')).toBeUndefined();
         const nullObj = origTailDoc.maxObjNum + 1;
         const nullBody = `\n${nullObj} 0 obj\n% optional timestamp\nnull % absent\nendobj\n`;
-        const nullVri = updatedVriBody.replace(`/TS ${certStreamRef.objNum} 0 R`, `/TS ${nullObj} 0 R`);
+        const nullVri = updatedVriBody.replace(`/TS ${certStreamRef.objNum} 0 R`, `/TS ${nullObj}\x000 R`);
         const vriBody = `${vriEntryRef!.objNum} 0 obj\n${nullVri}\nendobj\n`;
         const nullTail = nullBody + vriBody +
             `xref\n${vriEntryRef!.objNum} 1\n${String(bbWithLtv.length + nullBody.length).padStart(10, '0')} 00000 n \n` +
