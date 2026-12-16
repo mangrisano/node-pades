@@ -187,6 +187,52 @@ describe('EU DSS offline validation', () => {
         });
     });
 
+    it('checks OCSP nextUpdate with a still-valid TSA on the same B-LTA revision', async () => {
+        const nextUpdate = new Date(date.getTime() + 60000);
+        const ocsps = [
+            createSignedOcspResponse(pki, pki.rsaSignerCertPem, 'good', date, new Date(date.getTime() + 120000)),
+            createSignedOcspResponse(pki, pki.tsaCertPem, 'good', date, nextUpdate),
+        ];
+        const pdf = await signPdf(createClassicPdf(), {
+            ...options(), level: 'B-LTA', tsa: createMockTsaClient(pki, { genTime: date, stepSeconds: 10 }),
+            revocationProvider: {
+                async collectValidationData(certs) {
+                    return { certs, crls: [], ocsps };
+                },
+            },
+        });
+        for (const delta of [-1, 0, 1]) {
+            const validationDate = new Date(nextUpdate.getTime() + delta);
+            const { lines, report } = await validate(pdf, false, true, { chain: 'next-update', validationDate });
+            const fresh = delta < 0;
+            const verdict = fresh ? 'PASSED null' : 'INDETERMINATE TRY_LATER';
+            const docTime = new Date(date.getTime() + 10000);
+            expect(lines, `DSS: nextUpdate offset ${delta} ms`).toEqual([
+                'policy - FAIL', approval('B-LTA'),
+                `best Signature1 ${(fresh ? date : validationDate).getTime()}`,
+                'evidence Mario Rossi RSA OCSP GOOD -', 'evidence NodePades Test TSA OCSP GOOD -',
+                'revocation OCSP true', 'revocation OCSP true',
+                `freshness NodePades Test TSA ${date.getTime()} ${nextUpdate.getTime()} ${verdict}`,
+                signatureTime(),
+                `timestamp DOCUMENT_TIMESTAMP true true true 1 1 2 ${docTime.getTime()}`,
+                `validation SIGNATURE_TIMESTAMP ${date.getTime()} ${verdict}`,
+                `validation DOCUMENT_TIMESTAMP ${docTime.getTime()} ${verdict}`,
+                `archive ${date.getTime()} ${verdict} -`,
+                `archive ${docTime.getTime()} ${verdict} -`,
+            ].sort());
+            const status = fresh ? 'TOTAL_PASSED' : 'INDETERMINATE';
+            expect.soft(report, `node-pades: nextUpdate offset ${delta} ms`).toMatchObject({
+                status,
+                signatures: [date, docTime].map(time => ({
+                    status, bestSignatureTime: fresh ? time : undefined,
+                    subIndication: fresh ? undefined : 'REVOCATION_OUT_OF_BOUNDS_NO_POE',
+                    timestamp: { valid: true, genTime: time },
+                })),
+            });
+            expect(verifyPdf(pdf, { validationDate, trustedCertificates: [pki.rootCertPem] }).status).toBe('TOTAL_PASSED');
+        }
+    });
+
     describe('TSA chain', () => {
         let chain: ReturnType<typeof createIntermediateTsa>;
         let time: Date;
