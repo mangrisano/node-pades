@@ -5,11 +5,12 @@ import { delimiter, join } from 'node:path';
 import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { PDFDocument } from 'pdf-lib';
-import { addDocTimestamp, createPemSigner, extendLta, formatValidationReportXml, parseCmsSignedData, signPdf, verifyPdf } from '../src/index.js';
+import { addDocTimestamp, createPemSigner, extendLta, formatValidationReportXml, parseCertificate, parseCmsSignedData, signPdf, verifyPdf } from '../src/index.js';
 import { extractExistingSignatures, parsePdfDocument } from '../src/pdf/parser.js';
+import { extractSignedBytes } from '../src/pdf/incremental.js';
 import {
     createClassicPdf, createMockRevocationProvider, createMockTsaClient, createSignedOcspResponse,
-    createIntermediateSigner, createIntermediateTsa, createTestPki, type TestPki,
+    createIntermediateSigner, createIntermediateTsa, createShortLivedTsa, createTestPki, type TestPki,
 } from './helpers/pki.js';
 
 const classpath = ['tests/dss/target/classes', 'tests/dss/target/dependency/*'].join(delimiter);
@@ -280,6 +281,91 @@ describe('EU DSS offline validation', () => {
         const { report, lines } = await validate(renewed, false);
         expect(lines).toEqual([approval('B-LTA'), crl, signatureTime(), archive(), archive(2)].sort());
         expect(report).toMatchObject({ overallLevel: 'B-LTA', status: 'TOTAL_PASSED' });
+    });
+
+    describe('archive continuity', () => {
+        let first: TestPki;
+        beforeAll(() => { first = createShortLivedTsa(pki); });
+
+        it.each(['complete', 'missing', 'expired', 'modified'])('checks two renewals: %s', async scenario => {
+            const start = Math.ceil(Date.now() / 1000) * 1000 + 5000;
+            const at = (seconds: number) => new Date(start + seconds * 1000);
+            const original = createMockTsaClient(first, { genTime: at(0), stepSeconds: 10 });
+            const evidence = [pki.rsaSignerCertPem, first.tsaCertPem, pki.tsaCertPem].map(cert =>
+                createSignedOcspResponse(pki, cert, 'good', at(0), at(259200)));
+            const provider = (includeNew: boolean) => ({
+                async collectValidationData(certs: Buffer[]) {
+                    return { certs, crls: [], ocsps: evidence.slice(0, includeNew ? 3 : 2) };
+                },
+            });
+            const lt = await signPdf(createClassicPdf(), {
+                ...options(), signingDate: at(0), level: 'B-LT', tsa: original, revocationProvider: provider(false),
+            });
+            const modified = scenario === 'modified';
+            if (modified) alterContent(lt);
+            let pdf = await addDocTimestamp(lt, { tsa: original });
+            const times = [10, 20, scenario === 'expired' ? 172800 : 30];
+            const stamps: string[] = [];
+            for (const [index, seconds] of times.entries()) {
+                const gap = index === 1 && scenario === 'missing';
+                const expired = index === 2 && scenario === 'expired';
+                const hasNewEvidence = index > 0 && !gap;
+                const previous = pdf;
+                if (index > 0) {
+                    pdf = await extendLta(previous, {
+                        tsa: createMockTsaClient(pki, { genTime: at(seconds) }),
+                        revocationProvider: provider(hasNewEvidence),
+                    });
+                    expect(pdf.subarray(0, previous.length).equals(previous)).toBe(true);
+                }
+                const stamp = extractExistingSignatures(parsePdfDocument(pdf)).at(-1)!;
+                expect(stamp.subFilter).toBe('ETSI.RFC3161');
+                expect(stamp.byteRange[0]).toBe(0);
+                expect(stamp.byteRange[1]).toBeGreaterThanOrEqual(index ? previous.length : lt.length);
+                expect(stamp.byteRange[2] + stamp.byteRange[3]).toBe(pdf.length);
+                const token = join(pki.dir, 'archive.der');
+                const data = join(pki.dir, 'archive.bin');
+                writeFileSync(token, stamp.contentsDer);
+                writeFileSync(data, extractSignedBytes(pdf, stamp.byteRange));
+                execFileSync('openssl', [
+                    'ts', '-verify', '-token_in', '-in', token, '-data', data,
+                    '-CAfile', join(pki.dir, 'root.crt'), '-attime', String(at(seconds).getTime() / 1000),
+                ], { stdio: 'pipe', timeout: 10000 });
+                const validationDate = at(seconds + 5);
+                const { report, lines } = await validate(pdf, false, true, { chain: 'tsa', validationDate });
+                stamps.push(`timestamp DOCUMENT_TIMESTAMP true true true 1 ${index + 1} ${hasNewEvidence ? 3 : 2} ${at(seconds).getTime()}`);
+                const oldStatus = expired ? 'INDETERMINATE OUT_OF_BOUNDS_NOT_REVOKED' : 'PASSED null';
+                expect(lines, createHash('sha256').update(pdf).digest('hex')).toEqual([
+                    modified ? 'signature Signature1 PAdES_BASELINE_LTA TOTAL_FAILED HASH_FAILURE false true' : approval('B-LTA'),
+                    `best Signature1 ${modified ? validationDate.getTime() : start}`,
+                    'evidence Mario Rossi RSA OCSP GOOD -', 'evidence Short TSA OCSP GOOD -',
+                    'revocation OCSP true', 'revocation OCSP true',
+                    ...(hasNewEvidence ? ['evidence NodePades Test TSA OCSP GOOD -', 'revocation OCSP true'] : []),
+                    `timestamp SIGNATURE_TIMESTAMP true true true 1 0 0 ${start}`,
+                    `validation SIGNATURE_TIMESTAMP ${oldStatus}`,
+                    ...stamps, `validation DOCUMENT_TIMESTAMP ${oldStatus}`,
+                    ...stamps.slice(1).map(() => `validation DOCUMENT_TIMESTAMP ${gap
+                        ? 'INDETERMINATE CERTIFICATE_CHAIN_GENERAL_FAILURE' : 'PASSED null'}`),
+                ].sort());
+                expect(report.status).toBe(modified ? 'TOTAL_FAILED' : gap || expired ? 'INDETERMINATE' : 'TOTAL_PASSED');
+                const [signature, ...documents] = report.signatures;
+                expect(signature?.status).toBe(modified ? 'TOTAL_FAILED' : expired ? 'INDETERMINATE' : 'TOTAL_PASSED');
+                if (modified) expect(signature?.subIndication).toBe('HASH_FAILURE');
+                else expect(signature?.bestSignatureTime).toEqual(at(expired ? 20 : 0));
+                expect(documents).toHaveLength(index + 1);
+                for (const [i, doc] of documents.entries()) {
+                    const reason = expired && i === 0 ? 'OUT_OF_BOUNDS_NO_POE' : gap && i === 1 ? 'TRY_LATER' : undefined;
+                    expect(doc).toMatchObject({
+                        isDocTimestamp: true,
+                        signerCertificate: { fingerprint256: parseCertificate(i === 0 ? first.tsaCertPem : pki.tsaCertPem).fingerprint256 },
+                        timestamp: { genTime: at(times[i]!) },
+                        status: reason ? 'INDETERMINATE' : 'TOTAL_PASSED', subIndication: reason,
+                        bestSignatureTime: reason ? undefined : at(times[i]!),
+                    });
+                }
+                if (expired) expect(signature?.timestamp?.error).toContain('at validation time');
+            }
+        });
     });
 
     it('checks ECDSA with embedded OCSP and object streams', async () => {

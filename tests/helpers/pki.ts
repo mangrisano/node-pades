@@ -235,6 +235,19 @@ extendedKeyUsage = critical, timeStamping
     };
 }
 
+export function createShortLivedTsa(pki: TestPki) {
+    const run = (...args: string[]) => execFileSync('openssl', args, { cwd: pki.dir, stdio: 'pipe' });
+    run('req', '-new', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'short.key',
+        '-subj', '/CN=Short TSA', '-out', 'short.csr');
+    run('x509', '-req', '-in', 'short.csr', '-CA', 'root.crt', '-CAkey', 'root.key',
+        '-set_serial', '0x4001', '-days', '1', '-extfile', 'ca.cnf', '-extensions', 'v3_tsa', '-out', 'short.crt');
+    return {
+        ...pki,
+        tsaCertPem: readFileSync(join(pki.dir, 'short.crt'), 'utf8'),
+        tsaKeyPem: readFileSync(join(pki.dir, 'short.key'), 'utf8'),
+    };
+}
+
 function createIntermediateCa(pki: TestPki, name: 'issuer' | 'tsa-issuer') {
     const run = (...args: string[]) => execFileSync('openssl', args, { cwd: pki.dir, stdio: 'pipe' });
     run('req', '-new', '-newkey', 'rsa:2048', '-nodes', '-keyout', `${name}.key`,
