@@ -2,7 +2,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, onTestFailed } from 'vitest';
 import {
     createPemSigner, formatValidationReportXml, parseCmsSignedData, signPdf, verifyPdf,
     type VerificationResult,
@@ -110,6 +110,14 @@ describe('ETSI TS 119 102-2 V1.4.1', () => {
             }),
         });
         const report = verifyPdf(pdf, { trustedCertificates: [pki.rootCertPem] });
+        onTestFailed(() => {
+            console.error('Synthetic XML validation case', {
+                pdfSha256: digest(pdf), validationTime: report.validationTime.toISOString(),
+                signatures: report.signatures.map(({ fieldName, byteRange, status }) => ({
+                    fieldName, revisionEnd: byteRange[2] + byteRange[3], status,
+                })),
+            });
+        });
         expect(report.status).toBe('TOTAL_PASSED');
         expect(report.signatures).toHaveLength(3);
         const xml = formatValidationReportXml(report);
