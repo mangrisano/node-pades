@@ -191,6 +191,8 @@ Poppler (`pdfsig`) checks the approval signature in each generated PDF without c
 
 ### Offline EU DSS interoperability
 
+When both content and signature timestamps are present, the latter must be demonstrably later (RFC 3161 §2.4.2). The verifier uses ordered tokens signed by the same TSA certificate or a separation greater than the sum of both declared accuracies. Without proof of ordering, an otherwise passing signature returns `INDETERMINATE / TIMESTAMP_ORDER_FAILURE`.
+
 The independent [EU DSS](https://ec.europa.eu/digital-building-blocks/sites/display/DIGITAL/Digital+Signature+Service+-+DSS) 6.5.1 suite requires a JDK 21, Maven 3.9 and OpenSSL for development only. After `npm ci`:
 
 ```bash

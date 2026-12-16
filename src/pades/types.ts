@@ -23,6 +23,7 @@ export type EtsiSubIndication =
     | 'REVOKED'
     | 'REVOKED_NO_POE'
     | 'REVOKED_CA_NO_POE'
+    | 'TIMESTAMP_ORDER_FAILURE'
     | 'REVOCATION_OUT_OF_BOUNDS_NO_POE'
     | 'OUT_OF_BOUNDS_NO_POE'
     | 'OUT_OF_BOUNDS_NOT_REVOKED'

@@ -490,13 +490,14 @@ describe('node-pades', () => {
     });
 
     it.each([
-        [-1, true, 'TOTAL_FAILED', 'REVOKED'],
+        [-2, true, 'TOTAL_FAILED', 'REVOKED'],
+        [-1, true, 'INDETERMINATE', 'REVOKED_NO_POE'],
         [0, true, 'INDETERMINATE', 'REVOKED_NO_POE'],
         [1, true, 'TOTAL_PASSED', undefined],
-        [-1, false, 'INDETERMINATE', 'REVOKED_NO_POE'],
+        [-2, false, 'INDETERMINATE', 'REVOKED_NO_POE'],
         [1, false, 'INDETERMINATE', 'REVOKED_NO_POE'],
     ] as const)('compares OCSP revocation at timestamp offset %i seconds, TSA evidence: %s', async (offset, covered, status, subIndication) => {
-        const time = new Date(Math.ceil(Date.now() / 1000) * 1000 + 1000);
+        const time = new Date(Math.ceil(Date.now() / 1000) * 1000 + 2000);
         const revokedAt = new Date(time.getTime() + offset * 1000);
         const pdf = await signPdf(classicPdf, {
             signer: createAsyncTestSigner({
@@ -506,7 +507,9 @@ describe('node-pades', () => {
             signingDate: time,
             strictLtv: covered,
             includeContentTimestamp: true,
-            tsa: createMockTsaClient(pki, { genTime: time }),
+            tsa: createMockTsaClient(pki, {
+                genTime: new Date(time.getTime() - 1000), stepSeconds: 1, ordering: true,
+            }),
             revocationProvider: {
                 async collectValidationData(certs) {
                     const ocsps = [createSignedOcspResponse(pki, pki.rsaSignerCertPem, 'revoked', revokedAt)];
@@ -522,6 +525,28 @@ describe('node-pades', () => {
         expect(result).toMatchObject({
             status, valid: status === 'TOTAL_PASSED',
             signatures: [{ subIndication, revocationStatus: 'revoked', bestSignatureTime: covered ? time : undefined }],
+        });
+    });
+
+    it.each([
+        [0, true, undefined, false],
+        [1, false, undefined, false],
+        [2, false, 1, false],
+        [3, false, 1, true],
+        [1, true, 1, true],
+    ] as const)('checks timestamp separation %i, ordering %s, accuracy %s', async (stepSeconds, ordering, accuracySeconds, valid) => {
+        const pdf = await signPdf(classicPdf, {
+            signer: createAsyncTestSigner({
+                certPem: pki.rsaSignerCertPem, keyPem: pki.rsaSignerKeyPem, chainPems: [pki.rootCertPem],
+            }),
+            level: 'B-T',
+            includeContentTimestamp: true,
+            tsa: createMockTsaClient(pki, { genTime: new Date(), stepSeconds, ordering, accuracySeconds }),
+        });
+        const result = verifyPdf(pdf, { trustedCertificates: [pki.rootCertPem] });
+        expect(result).toMatchObject({
+            valid, status: valid ? 'TOTAL_PASSED' : 'INDETERMINATE',
+            signatures: [{ subIndication: valid ? undefined : 'TIMESTAMP_ORDER_FAILURE' }],
         });
     });
 
@@ -1654,7 +1679,7 @@ describe('node-pades', () => {
         const fullAttrsPdf = await signPdf(classicPdf, {
             signer: rsaSigner,
             level: 'B-T',
-            tsa,
+            tsa: createMockTsaClient(pki, { stepSeconds: 1, ordering: true }),
             includeContentTimestamp: true,
             signaturePolicy: {
                 oid: '2.16.380.1.1.2',

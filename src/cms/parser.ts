@@ -20,6 +20,10 @@ export interface ParsedTstInfo {
     hashedMessage: Buffer;
     serialNumber: bigint;
     genTime: Date;
+    accuracyMicros?: bigint;
+    ordering?: boolean;
+    /** Fractional second digits beyond Date's millisecond precision. */
+    subMillis?: string;
     nonce?: bigint;
 }
 
@@ -715,14 +719,30 @@ export function parseTstInfo(tstInfoDer: Buffer): ParsedTstInfo {
     const serialNumber = decodeIntegerBigInt(seq.children[3]!);
     const genTime = decodeTime(seq.children[4]!);
 
-    // Optional fields after genTime: accuracy (SEQUENCE), ordering (BOOLEAN), nonce (INTEGER)
-    let nonce: bigint | undefined;
-    for (let i = 5; i < seq.children.length; i++) {
-        const child = seq.children[i]!;
-        if (child.tag === TAG.INTEGER) {
-            nonce = decodeIntegerBigInt(child);
-            break;
+    const subMillis = /\.(\d+)/.exec(seq.children[4]!.content.toString('ascii'))?.[1]?.slice(3);
+    let index = 5;
+    let accuracyMicros: bigint | undefined;
+    if (seq.children[index]?.tag === TAG.SEQUENCE) {
+        let previous = -1;
+        for (const part of seq.children[index++]!.children) {
+            const unit = [TAG.INTEGER, 0x80, 0x81].indexOf(part.tag);
+            const value = decodeIntegerBigInt(part);
+            if (unit <= previous || !part.content.length || value < 0n || (unit > 0 && (value < 1n || value > 999n))) {
+                throw new Error('Invalid RFC 3161 Accuracy');
+            }
+            previous = unit;
+            accuracyMicros = (accuracyMicros ?? 0n) + value * [1000000n, 1000n, 1n][unit]!;
         }
+    }
+    let ordering = false;
+    if (seq.children[index]?.tag === TAG.BOOLEAN) {
+        const flag = seq.children[index++]!.content;
+        if (flag.length !== 1 || (flag[0] !== 0 && flag[0] !== 0xff)) throw new Error('Invalid RFC 3161 ordering');
+        ordering = flag[0] === 0xff;
+    }
+    const nonce = seq.children[index]?.tag === TAG.INTEGER ? decodeIntegerBigInt(seq.children[index++]!) : undefined;
+    if (seq.children.slice(index).some(child => child.tagClass !== 2)) {
+        throw new Error('Unexpected RFC 3161 TSTInfo field');
     }
 
     return {
@@ -733,6 +753,9 @@ export function parseTstInfo(tstInfoDer: Buffer): ParsedTstInfo {
         hashedMessage,
         serialNumber,
         genTime,
+        subMillis,
+        accuracyMicros,
+        ordering,
         nonce,
     };
 }

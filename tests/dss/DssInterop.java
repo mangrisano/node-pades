@@ -17,6 +17,7 @@ import java.security.KeyFactory;
 import java.security.Signature;
 import java.security.spec.PKCS8EncodedKeySpec;
 import java.util.Date;
+import java.util.Locale;
 
 public class DssInterop {
     public static void main(String[] args) throws Exception {
@@ -44,7 +45,7 @@ public class DssInterop {
                 sig.isSignatureIntact(), sig.isTrustedChain());
         }
         for (var ts : diagnostic.getTimestampList()) {
-            System.out.printf("timestamp %s %s %s %s %d %d %d %d%n", ts.getType(), ts.isMessageImprintDataIntact(),
+            System.out.printf(Locale.ROOT, "timestamp %s %s %s %s %d %d %d %d%n", ts.getType(), ts.isMessageImprintDataIntact(),
                 ts.isSignatureValid(), ts.isTrustedChain(), ts.getTimestampedSignatures().size(),
                 ts.getTimestampedTimestamps().size(), ts.getTimestampedRevocations().size(),
                 ts.getProductionTime().getTime());

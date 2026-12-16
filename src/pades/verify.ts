@@ -6,6 +6,7 @@ import {
     computeCmsDigest,
     isPublicKeyStrongEnough,
     parseCmsSignedData,
+    type ParsedTstInfo,
     verifyCmsCrypto,
     verifyEssCertId,
     verifyTimestampToken,
@@ -614,6 +615,8 @@ function verifyCmsPadesSignature(
     let timestampDetail: TimestampVerificationDetail | undefined;
     let contentTimestampDetail: TimestampVerificationDetail | undefined;
     let trustedContentTime: Date | undefined;
+    let contentProof: TimestampProof | undefined;
+    let timestampOrderFailure = false;
     let signaturePolicyOid: string | undefined;
     let commitmentTypeOid: string | undefined;
     let claimedRoles: string[] | undefined;
@@ -721,6 +724,7 @@ function verifyCmsPadesSignature(
                 'Content timestamp',
             );
             contentTimestampDetail = contentTsCheck.detail;
+            contentProof = contentTsCheck.proof;
             if (contentTsCheck.trusted && contentTimestampDetail.valid) {
                 trustedContentTime = contentTimestampDetail.genTime;
             }
@@ -807,6 +811,10 @@ function verifyCmsPadesSignature(
                 warnings,
             );
             timestampDetail = tsCheck.detail;
+            if (contentProof && tsCheck.proof && !isStrictlyEarlier(contentProof, tsCheck.proof)) {
+                timestampOrderFailure = true;
+                errors.push('Content timestamp is not demonstrably earlier than signature timestamp');
+            }
             embeddedTsTrusted = tsCheck.trusted;
             if (tsCheck.caRevoked) caRevoked = true;
             if (tsCheck.hasStaleEvidence) hasStaleRevocation = true;
@@ -986,6 +994,7 @@ function verifyCmsPadesSignature(
         hasStaleRevocation,
         caRevoked,
         provenAfterRevocation,
+        timestampOrderFailure,
         requireRevocationData: Boolean(ctx.options.requireRevocationData),
         errors,
     });
@@ -1028,6 +1037,25 @@ function verifyCmsPadesSignature(
     };
 }
 
+interface TimestampProof {
+    info: ParsedTstInfo;
+    tsaFingerprint: string;
+}
+
+function isStrictlyEarlier(first: TimestampProof, second: TimestampProof): boolean {
+    const a = first.info;
+    const b = second.info;
+    const ordered = a.ordering && b.ordering && first.tsaFingerprint === second.tsaFingerprint;
+    if (!ordered && (a.accuracyMicros === undefined || b.accuracyMicros === undefined)) return false;
+    const margin = ordered ? 0n : a.accuracyMicros! + b.accuracyMicros!;
+    const micros = (info: ParsedTstInfo) => BigInt(info.genTime.getTime()) * 1000n +
+        BigInt((info.subMillis ?? '').padEnd(3, '0').slice(0, 3));
+    const delta = micros(b) - micros(a) - margin;
+    if (delta !== 0n) return delta > 0n;
+    const tail = (info: ParsedTstInfo) => (info.subMillis ?? '').slice(3).replace(/0+$/, '');
+    return tail(b) > tail(a);
+}
+
 function verifyEmbeddedSignatureTimestamp(
     ctx: VerificationContext,
     tokenDer: Buffer,
@@ -1038,6 +1066,7 @@ function verifyEmbeddedSignatureTimestamp(
     label = 'Signature timestamp',
 ): {
     detail: TimestampVerificationDetail;
+    proof?: TimestampProof;
     trusted: boolean;
     caRevoked: boolean;
     hasStaleEvidence: boolean;
@@ -1143,6 +1172,8 @@ function verifyEmbeddedSignatureTimestamp(
             tsaSubject: tsRes.tsaCert?.subject,
             error: tsError,
         },
+        proof: tsValid && tsRes.tstInfo && tsRes.tsaCert
+            ? { info: tsRes.tstInfo, tsaFingerprint: tsRes.tsaCert.fingerprint256 } : undefined,
         trusted: trusted && (!ctx.options.requireRevocationData || (tsaRevocationCovered && !hasStaleEvidence)),
         caRevoked,
         hasStaleEvidence,
@@ -1324,6 +1355,7 @@ function deriveEtsiStatus(input: {
     hasStaleRevocation?: boolean;
     caRevoked?: boolean;
     provenAfterRevocation?: boolean;
+    timestampOrderFailure?: boolean;
     requireRevocationData?: boolean;
     errors: string[];
 }): { status: EtsiValidationStatus; subIndication?: EtsiSubIndication } {
@@ -1379,6 +1411,9 @@ function deriveEtsiStatus(input: {
             return { status: 'INDETERMINATE', subIndication: 'REVOKED_NO_POE' };
         }
         return { status: 'TOTAL_FAILED', subIndication: 'REVOKED' };
+    }
+    if (input.timestampOrderFailure) {
+        return { status: 'INDETERMINATE', subIndication: 'TIMESTAMP_ORDER_FAILURE' };
     }
     // 5. Trust chain
     if (input.chainTrusted === false || input.errors.some((e) => e.includes('No trustedCertificates'))) {

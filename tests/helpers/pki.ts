@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
     encodeAlgorithmIdentifier,
+    encodeBoolean,
     encodeContext,
     encodeGeneralizedTime,
     encodeInteger,
@@ -269,16 +270,22 @@ export function createAsyncTestSigner(options: {
  * Creates an in-memory RFC 3161 TSA client that produces real, cryptographically valid
  * DER-encoded TimeStampTokens signed by the test TSA certificate.
  */
-export function createMockTsaClient(pki: TestPki, options?: { genTime?: Date }): TsaClient {
+export function createMockTsaClient(pki: TestPki, options?: {
+    genTime?: Date;
+    stepSeconds?: number;
+    accuracySeconds?: number;
+    ordering?: boolean;
+}): TsaClient {
     const tsaCert = parseCertificate(pki.tsaCertPem);
     const rootCert = parseCertificate(pki.rootCertPem);
+    let count = 0;
 
     return {
         async getTimestampToken(digest: Buffer, hashAlgorithm: HashAlgorithmName): Promise<Buffer> {
             const hashAlgId = encodeAlgorithmIdentifier(hashNameToOid(hashAlgorithm));
             const messageImprint = encodeSequence([hashAlgId, encodeOctetString(digest)]);
             const serial = randomBytes(8);
-            const genTime = options?.genTime ?? new Date();
+            const genTime = new Date((options?.genTime?.getTime() ?? Date.now()) + count++ * (options?.stepSeconds ?? 0) * 1000);
 
             const tstInfoDer = encodeSequence([
                 encodeInteger(1),
@@ -286,6 +293,8 @@ export function createMockTsaClient(pki: TestPki, options?: { genTime?: Date }):
                 messageImprint,
                 encodeInteger(serial),
                 encodeGeneralizedTime(genTime),
+                ...(options?.accuracySeconds !== undefined ? [encodeSequence([encodeInteger(options.accuracySeconds)])] : []),
+                ...(options?.ordering ? [encodeBoolean(true)] : []),
             ]);
 
             const tstDigest = createHash(hashAlgorithm).update(tstInfoDer).digest();
