@@ -30,7 +30,7 @@ Requires Node.js `>= 20.0.0`. Ships dual **ESM + CJS** builds with full TypeScri
 | **ETSI EN 319 102-1 & TS 119 102-2** | 3-valued `status` + Table 5 `subIndication`, trusted POE, `formatValidationReportXml()` V1.4.1 XML reports |
 | **ETSI TS 119 612 & EN 319 412-5** | EU Trusted Lists (`parseEtsiTrustedList`, `ServiceHistory`, `QualificationElement`/`PolicySet`, `CA/QC` vs `TSA/QTST`) & `QCStatements` (`QES` / `QSeal` / `AdES-QC` / `AdES`) |
 | **RFC 5280 / 6960 / 8954 / 3161** | `NameConstraints`, Base + Delta CRL (`removeFromCRL`, IDP `[0]` CDP matching), OCSP SHA-1/SHA-2 + Nonce, RFC 3161 TSA |
-| **ISO 32000-1 / 2.0 & ISO 19005 (PDF/A)** | Classic xref + xref/object streams, `/DocMDP`, `/FieldMDP` + `/Lock`, PDF/A-1/2/3/4 safe appearances, OpenSSL CMS verified in CI |
+| **ISO 32000-1 / 2.0 & ISO 19005 (PDF/A)** | Classic xref + xref/object streams, `/DocMDP`, `/FieldMDP` + `/Lock`, [PDF/A preservation checks with veraPDF](#offline-pdfa-preservation), OpenSSL CMS verified in CI |
 
 `detectedLevel` describes the Baseline profile of an `ETSI.CAdES.detached` signature, not its validation status. Adobe CMS signatures remain verifiable, but neither the API nor the XML report assigns them a Baseline level. With `adbe.pkcs7.detached`, `level` selects the signing steps only. `overallLevel` is the lowest common level across non-timestamp signatures and is absent for mixed Adobe/CAdES documents.
 
@@ -188,6 +188,24 @@ npm run demo:ui     # Launch local interactive visual signature placer at http:/
 ```
 
 Poppler (`pdfsig`) checks the approval signature in each generated PDF without checking certificate trust or revocation. OpenSSL verifies the B-LTA document timestamp against the test CA. These checks do not independently validate the embedded signature timestamp, DSS revocation evidence or full ETSI profile conformance.
+
+### Offline PDF/A preservation
+
+Use a JDK 21, `curl` and `unzip` after `npm ci`. These tools are not runtime dependencies.
+
+```bash
+npm run verapdf:setup # Fetch and verify veraPDF Greenfield 1.30.4 and Noto Sans
+npm run test:verapdf  # Validate local synthetic samples offline, without a GUI
+```
+
+The test uses the [veraPDF CLI](https://verapdf.org/software/) and [Noto Sans Regular (SIL OFL 1.1)](https://github.com/notofonts/noto-fonts/blob/ffebf8c1ee449e544955a7e813c54f9b73848eac/LICENSE). Neither is shipped in the npm package.
+
+| Explicit veraPDF profiles | Signed samples checked against the same profile as the original |
+| --- | --- |
+| 1a, 1b | B-B invisible, embedded Unicode text, flattened RGBA image; B-T invisible |
+| 2a, 2b, 2u, 3a, 3b, 3u, 4, 4e, 4f | Same cases plus incremental B-LT, B-LTA and archival renewal |
+
+Each positive report must have zero failed rules and checks. A PDF/A-2b sample missing catalog metadata must fail ISO 19005-2:2011 clause 6.6.2.1, test 1. `verifyPdf` separately checks the signatures. These are preservation tests on minimal fixtures, not certification of arbitrary documents, accessibility or visual fidelity. `pdfA: true` controls signature appearance; it does not convert ordinary PDFs into PDF/A.
 
 ### Offline EU DSS interoperability
 
