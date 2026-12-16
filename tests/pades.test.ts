@@ -484,6 +484,45 @@ describe('node-pades', () => {
         expect(revokedRes.valid).toBe(false);
         expect(revokedRes.signatures[0]!.revocationStatus).toBe('revoked');
         expect(revokedRes.signatures[0]!.revocationSource).toBe('crl');
+        expect(revokedRes).toMatchObject({
+            status: 'INDETERMINATE', signatures: [{ subIndication: 'REVOKED_NO_POE' }],
+        });
+    });
+
+    it.each([
+        [-1, true, 'TOTAL_FAILED', 'REVOKED'],
+        [0, true, 'INDETERMINATE', 'REVOKED_NO_POE'],
+        [1, true, 'TOTAL_PASSED', undefined],
+        [-1, false, 'INDETERMINATE', 'REVOKED_NO_POE'],
+        [1, false, 'INDETERMINATE', 'REVOKED_NO_POE'],
+    ] as const)('compares OCSP revocation at timestamp offset %i seconds, TSA evidence: %s', async (offset, covered, status, subIndication) => {
+        const time = new Date(Math.ceil(Date.now() / 1000) * 1000 + 1000);
+        const revokedAt = new Date(time.getTime() + offset * 1000);
+        const pdf = await signPdf(classicPdf, {
+            signer: createAsyncTestSigner({
+                certPem: pki.rsaSignerCertPem, keyPem: pki.rsaSignerKeyPem, chainPems: [pki.rootCertPem],
+            }),
+            level: 'B-LT',
+            signingDate: time,
+            strictLtv: covered,
+            includeContentTimestamp: true,
+            tsa: createMockTsaClient(pki, { genTime: time }),
+            revocationProvider: {
+                async collectValidationData(certs) {
+                    const ocsps = [createSignedOcspResponse(pki, pki.rsaSignerCertPem, 'revoked', revokedAt)];
+                    if (covered) ocsps.push(createSignedOcspResponse(pki, pki.tsaCertPem, 'good', time));
+                    return { certs, crls: [], ocsps };
+                },
+            },
+        });
+        const result = verifyPdf(pdf, {
+            trustedCertificates: [pki.rootCertPem], validationDate: new Date(time.getTime() + 2000),
+            requireRevocationData: true,
+        });
+        expect(result).toMatchObject({
+            status, valid: status === 'TOTAL_PASSED',
+            signatures: [{ subIndication, revocationStatus: 'revoked', bestSignatureTime: covered ? time : undefined }],
+        });
     });
 
     it('verifies cryptographically signed BasicOCSPResponse (good & revoked) from /DSS', async () => {

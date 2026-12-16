@@ -352,6 +352,7 @@ export function createSignedOcspResponse(
     pki: TestPki,
     subjectCertPem: string,
     status: 'good' | 'revoked',
+    now = new Date(),
 ): Buffer {
     const subjectCert = parseCertificate(subjectCertPem);
     const issuerCert = parseCertificate(pki.rootCertPem);
@@ -367,7 +368,6 @@ export function createSignedOcspResponse(
         subjectCert.serialNumberDer,
     ]);
 
-    const now = new Date();
     const certStatus =
         status === 'good'
             ? Buffer.from([0x80, 0x00]) // [0] IMPLICIT NULL
